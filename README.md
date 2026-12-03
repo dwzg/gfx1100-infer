@@ -1,5 +1,7 @@
 # gfx1100-infer
 
+[![build](https://github.com/dwzg/gfx1100-infer/actions/workflows/build.yml/badge.svg)](https://github.com/dwzg/gfx1100-infer/actions/workflows/build.yml)
+
 A from-scratch LLM inference engine for the AMD Radeon RX 7900 XTX (Navi 31, `gfx1100`),
 built on Vulkan compute. No ROCm, no llama.cpp, no ML framework: it reads GGUF files directly
 and runs the model with its own compute kernels.
@@ -18,21 +20,22 @@ on:
 | Card at stock settings, tokens per second | gfxi | llama.cpp (Vulkan) |
 |---|---|---|
 | **Qwen 3.8 27B** (`UD-Q4_K_XL`, 15.4 GiB of weights) | | |
-| Generation | 45.6 | 43.3 |
-| Prompt of 512 tokens, each engine at its best batch size | 1,234 | 1,034 |
-| Prompt of 30,000 tokens, average | 1,020 | 866 |
-| Prompt in batches of 4 / 8 / 16 (what a guess or the end of a prompt is) | 160 / 253 / 316 | 158 / 230 / 212 |
-| Generation where the reply copies from the context (rewriting a file) | 259 with lookup, 44 without, the same text | not measured |
+| Generation | 46.9 | 43.3 |
+| Generation, 30,000 tokens in | 41.5 | 38.4 |
+| Prompt of 512 tokens, each engine at its best batch size | 1,240 | 1,034 |
+| Prompt of 30,000 tokens, average | 1,032 | 879 |
+| Prompt in batches of 4 / 8 / 16 (what a guess or the end of a prompt is) | 166 / 263 / 328 | 158 / 230 / 212 |
+| Generation where the reply copies from the context (rewriting a file) | 267 with lookup, 45 without, the same text | not measured |
 | Load, file in the page cache | 2.8 s | 4.2 s |
 | **Inkling 2 Mini** (`UD-Q4_K_M`, 15.0 GiB of weights) | | |
 | Generation | 87.7 | 78.9 |
 | Prompt, a 5,318-token text | 3,243 | 2,003 |
 | Prompt, a 29,790-token text | 2,499 | 1,796 |
+| Generation, 30,000 tokens in | 76.8 | 62.8 |
 | Generation where the reply copies from the context | 149 with lookup, 81 without | not measured |
 | Load, file in the page cache | 3.2 s | 4.0 s |
 
-llama.cpp is build b12930, except the 30,000-token prompt and the load of the first model
-(b11541). All rows, how they were measured, and the ones at other batch sizes and depths are
+llama.cpp is build b12930, except the load of the first model (b11541). All rows, how they were measured, and the ones at other batch sizes and depths are
 in [Performance](docs/performance.md).
 
 Two things to know before relying on it:
@@ -100,7 +103,7 @@ Every command, the setup for Claude Code and how to get the most context out of 
 | [Using gfxi](docs/usage.md) | The command line, Claude Code against the server, context and memory |
 | [What works](docs/status.md) | The state of each part: models, formats, caches, server |
 | [Performance](docs/performance.md) | Both engines side by side, the card's settings, the kernels on their own |
-| [Lab notes](docs/lab-notes.md) | What bringing it up on real hardware turned up, in 23 notes: what was slow or wrong, why, and what was tried and did not help |
+| [Lab notes](docs/lab-notes.md) | What bringing it up on real hardware turned up, in 24 notes: what was slow or wrong, why, and what was tried and did not help |
 | [Design](docs/design.md) | How the engine uses the card, the weight layouts, the two model families |
 | [Verification](docs/verification.md) | What was checked against what, with the results, and what was not checked |
 | [Next](docs/roadmap.md) | What is open |

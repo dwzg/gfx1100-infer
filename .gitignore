@@ -1,3 +1,4 @@
 build*/
 *.spv
 __pycache__/
+.claude/scheduled_tasks.lock

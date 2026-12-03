@@ -1,0 +1,37 @@
+name: build
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    # Builds the engine and compiles every compute kernel to SPIR-V, with both compilers, and
+    # starts the binary on Mesa's CPU Vulkan driver. The runners have no GPU and no model files:
+    # the comparisons against the CPU reference and the speeds are measured on the card
+    # (docs/verification.md).
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        cxx: [g++, clang++]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install the build requirements
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends cmake ninja-build libvulkan-dev glslang-tools mesa-vulkan-drivers clang
+      - name: Configure
+        run: cmake -S . -B build -G Ninja -DCMAKE_CXX_COMPILER=${{ matrix.cxx }} -DGFX_NATIVE=OFF
+      - name: Build
+        run: cmake --build build
+      - name: Start it on the CPU driver
+        run: build/gfxi devices
