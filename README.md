@@ -121,5 +121,7 @@ tests/        decoder, tokenizer, chat-format, server and end-to-end tests
 docs/         the documents above
 ```
 
-`src/core/iq3s_grid.inc` is the IQ3_S codebook, a constant of that GGUF format, with values taken
-from ggml (MIT licence).
+## Licence
+
+[MIT](LICENSE). `src/core/iq3s_grid.inc` is the IQ3_S codebook, a constant of that GGUF format,
+with values taken from ggml, also MIT ([third-party notice](THIRD_PARTY.md)).
