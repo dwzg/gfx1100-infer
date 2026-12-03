@@ -1,0 +1,3 @@
+# Commits that only reformat; `git blame --ignore-revs-file .git-blame-ignore-revs` skips them
+# (GitHub's blame view does by itself).
+1096437454285230b19d8ae302e710a87884adc9
