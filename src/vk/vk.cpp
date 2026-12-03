@@ -1,3 +1,4 @@
+#include "core/env.h"
 #include "vk.h"
 
 #include <atomic>
@@ -53,7 +54,7 @@ std::vector<std::string> Device::list_devices() {
 
 Device::Device(const std::string &select_in) {
     std::string select = select_in;
-    if (const char *e = getenv("GFX_DEVICE"); e && *e) select = e;
+    if (const char *e = env(Env::DEVICE); e && *e) select = e;
 
     VkApplicationInfo app{VK_STRUCTURE_TYPE_APPLICATION_INFO};
     app.pApplicationName = "gfx1100-infer"; app.apiVersion = VK_API_VERSION_1_3;
@@ -110,7 +111,7 @@ Device::Device(const std::string &select_in) {
     caps_.max_storage_range = props.limits.maxStorageBufferRange; caps_.storage_align = props.limits.minStorageBufferOffsetAlignment;
     // Testing aid: Mesa's CPU driver reports a 128 MiB limit but works beyond it, and some tests
     // need buffers that only a real GPU's limit allows.
-    if (const char *e = getenv("GFX_MAX_BINDING_MIB")) caps_.max_storage_range = strtoull(e, nullptr, 10) << 20;
+    if (const char *e = env(Env::MAX_BINDING_MIB)) caps_.max_storage_range = strtoull(e, nullptr, 10) << 20;
     caps_.fp16 = f12.shaderFloat16; caps_.int8 = f12.shaderInt8; caps_.int16 = f2.features.shaderInt16;
     caps_.storage8 = f12.storageBuffer8BitAccess; caps_.storage16 = f11.storageBuffer16BitAccess;
     caps_.int_dot = f13.shaderIntegerDotProduct; caps_.int_dot_4x8_mixed_accel = p13.integerDotProduct4x8BitPackedMixedSignednessAccelerated;
@@ -404,10 +405,10 @@ const Pipeline *Device::pipeline(const std::string &shader, const std::vector<ui
     // fine (0 of 32), so this is protection against a marginal card, not a driver workaround; it
     // costs nothing overall. GFX_WAVE=64 brings the old behaviour back for comparison.
     if (subgroup == 0) {
-        if (const char *e = getenv("GFX_WAVE")) subgroup = (uint32_t)atoi(e);
+        if (const char *e = env(Env::WAVE)) subgroup = (uint32_t)atoi(e);
         else if (caps_.subgroup_size_control && caps_.min_subgroup <= 32 && caps_.max_subgroup >= 32) subgroup = 32;
         // GFX_WAVE64=a,b: waves of 64 for the kernels whose name contains one of these (testing aid).
-        if (const char *e = getenv("GFX_WAVE64")) {
+        if (const char *e = env(Env::WAVE64)) {
             std::string t;
             for (const char *c = e;; c++) { if (*c == ',' || !*c) { if (!t.empty() && shader.find(t) != std::string::npos) subgroup = 64; t.clear(); if (!*c) break; } else t += *c; }
         }
@@ -460,7 +461,7 @@ std::string Device::describe_pipeline(const std::string &shader, const std::vect
 
 // ---- Program ----
 
-Program::Program(Device &dev) : dev_(dev), profile_(dev.profiling() || getenv("GFX_TRACE")) {
+Program::Program(Device &dev) : dev_(dev), profile_(dev.profiling() || env(Env::TRACE)) {
     VkCommandBufferAllocateInfo ai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
     ai.commandPool = dev_.pool_; ai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY; ai.commandBufferCount = 1;
     check(vkAllocateCommandBuffers(dev_.dev_, &ai, &cmd_), "vkAllocateCommandBuffers");
@@ -557,7 +558,7 @@ void Program::prepare(const Pipeline *p, const std::vector<Binding> &bindings, c
 static bool skipped(const std::string &name) {
     static const std::vector<std::string> pats = [] {
         std::vector<std::string> v;
-        if (const char *e = getenv("GFX_SKIP")) { std::string t; for (const char *c = e;; c++) { if (*c == ',' || !*c) { if (!t.empty()) v.push_back(t); t.clear(); if (!*c) break; } else t += *c; } }
+        if (const char *e = env(Env::SKIP)) { std::string t; for (const char *c = e;; c++) { if (*c == ',' || !*c) { if (!t.empty()) v.push_back(t); t.clear(); if (!*c) break; } else t += *c; } }
         return v;
     }();
     for (const std::string &pat : pats) if (name.find(pat) != std::string::npos) return true;
@@ -620,7 +621,7 @@ void Program::run() {
         check(vkWaitForFences(dev_.dev_, 1, &fence_, VK_TRUE, UINT64_MAX), "vkWaitForFences");
         check(vkResetFences(dev_.dev_, 1, &fence_), "vkResetFences");
     };
-    static const bool trace = getenv("GFX_TRACE") != nullptr;   // debugging aid: name every step before it runs
+    static const bool trace = env(Env::TRACE) != nullptr;   // debugging aid: name every step before it runs
     for (size_t i = 0; i < segs_.size(); i++) {
         if (trace) { fprintf(stderr, "[step %zu/%zu %s]\n", i, segs_.size(), seg_names_[i].c_str()); fflush(stderr); }
         auto t0 = std::chrono::steady_clock::now();

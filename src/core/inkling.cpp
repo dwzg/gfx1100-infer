@@ -1,3 +1,4 @@
+#include "core/env.h"
 #include "inkling.h"
 
 #include <algorithm>
@@ -161,7 +162,7 @@ InklingDesc describe_inkling(const GGUF &g) {
     return d;
 }
 
-InklingRef::InklingRef(const GGUF &g, const InklingDesc &desc, int n_ctx, int n_threads) : g_(g), d_(desc), n_ctx_(n_ctx) {
+InklingRef::InklingRef(const GGUF &g, const InklingDesc &desc, int n_ctx, int n_threads) : d_(desc), n_ctx_(n_ctx) {
     pool_ = std::make_unique<ThreadPool>(n_threads < 1 ? 1 : n_threads);
     const size_t kv = (size_t)n_ctx_ * d_.n_head_kv * d_.head_dim;
     k_cache_.assign(d_.n_slots(), Vec(kv)); v_cache_.assign(d_.n_slots(), Vec(kv));
@@ -324,7 +325,7 @@ InklingRef::Vec InklingRef::layer(int slot, int ip, const Vec &in, std::vector<V
     // is scaled); a sink with logit zero takes part in the softmax and contributes nothing.
     Vec att((size_t)nh * hd, 0.0f);
     const float scale = 1.0f / std::sqrt((float)hd);
-    static const bool debug = getenv("GFX_INK_DEBUG") != nullptr;
+    static const bool debug = env(Env::INK_DEBUG) != nullptr;
     std::vector<float> dbg_sink(nh), dbg_self(nh), dbg_prev(nh);
     pool_->run(nh, [&](size_t h) {
         const int kvh = (int)h / G, count = pos - first + 1;

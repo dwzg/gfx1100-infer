@@ -8,6 +8,10 @@ if(NOT CMAKE_BUILD_TYPE)
   set(CMAKE_BUILD_TYPE Release)
 endif()
 add_compile_options(-Wall -Wextra -Wno-unused-parameter -Wno-missing-field-initializers)
+option(GFX_WERROR "Treat compiler warnings as errors (the CI builds do)" OFF)
+if(GFX_WERROR)
+  add_compile_options(-Werror)
+endif()
 option(GFX_NATIVE "Optimise the CPU code for this machine" ON)
 if(GFX_NATIVE)
   add_compile_options(-march=native)
@@ -146,5 +150,11 @@ add_library(gfxserver STATIC
   src/server/server.cpp)
 target_link_libraries(gfxserver PUBLIC gfxgpu Threads::Threads)
 
-add_executable(gfxi src/tools/main.cpp)
+add_executable(gfxi
+  src/tools/main.cpp
+  src/tools/common.cpp
+  src/tools/inspect.cpp
+  src/tools/generate.cpp
+  src/tools/verify.cpp
+  src/tools/bench.cpp)
 target_link_libraries(gfxi PRIVATE gfxserver)

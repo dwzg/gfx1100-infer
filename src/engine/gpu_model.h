@@ -9,6 +9,7 @@
 #include <string>
 #include <vector>
 
+#include "core/env.h"
 #include "core/inkling.h"
 #include "core/model.h"
 #include "vk/vk.h"
@@ -246,7 +247,7 @@ class GpuModel {
     // on the undervolted card that broke the denser kernels they stayed bit-identical over twenty
     // runs of a 1,513-token prompt (they wait for memory most of the time). 0 leaves the choice
     // to GFX_WAVE.
-    static uint32_t wave_single() { return getenv("GFX_WAVE") ? 0u : 64u; }
+    static uint32_t wave_single() { return env(Env::WAVE) ? 0u : 64u; }
     bool wmma_ = false;                    // device has the matrix instructions and they are allowed
     bool attn_wmma_ = false;               // attention of a batch on them as well (half-precision cache; attn_score_w / attn_vsum_w)
     static constexpr uint32_t k_attn_tile = 16;   // queries scored together there

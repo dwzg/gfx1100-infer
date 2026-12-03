@@ -40,7 +40,6 @@ class RefModel {
     void linear_attention(int il, int slot, const float *h, float *out);
     void eval_one(int32_t token);
 
-    const GGUF &g_;
     ModelDesc d_;
     int n_ctx_, n_past_ = 0;
     bool stream_ = false;                          // decode matrix rows on use instead of keeping them (large models)

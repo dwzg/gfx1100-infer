@@ -1,0 +1,77 @@
+// Environment switches. Every GFX_* variable the engine reads is listed here once, with what it
+// does; the code asks for it by name (gfx::env(Env::NO_WMMA)), so a switch that is not in the
+// table does not compile, `gfxi switches` prints the table, and a GFX_* variable that is set but
+// not in it (a typo) is reported at start-up.
+//
+// Options a user is meant to set are command-line options of gfxi. What is here are selectors
+// (which device), fallbacks to older or portable kernels kept for comparison and verification,
+// tuning aids for measurements, and debugging aids.
+#pragma once
+#include <cstdlib>
+
+namespace gfx {
+
+// X(name without the GFX_ prefix, kind, what it does)
+#define GFX_ENV_SWITCHES(X) \
+    X(DEVICE,            "select",   "Vulkan device to use: an index or a part of its name") \
+    X(MAX_BINDING_MIB,   "select",   "largest buffer range to bind, in MiB (Mesa's CPU driver needs it for Inkling's expert buffers)") \
+    X(WAVE,              "tuning",   "wave size for every kernel (32 or 64) instead of the engine's choice per kernel") \
+    X(WAVE64,            "tuning",   "comma-separated parts of kernel names that run in waves of 64") \
+    X(NO_WMMA,           "fallback", "no matrix-instruction kernels: prompts on the portable batched kernels") \
+    X(WMMA_EMU,          "testing",  "the matrix-instruction path with the instruction replaced by plain arithmetic (any device)") \
+    X(WMMA_MIN,          "tuning",   "smallest batch that takes the matrix instructions (default 17, Inkling 8)") \
+    X(NO_ATTN_WMMA,      "fallback", "batch attention on the one-position-per-lane kernels") \
+    X(NO_ATTN_WMMA8,     "fallback", "the same for the 8-bit cache only") \
+    X(ATTN_OLD,          "fallback", "a single query on the multi-query attention kernels") \
+    X(NO_SEG,            "fallback", "matrix products not split into column segments") \
+    X(SEG_TARGET,        "tuning",   "workgroups a single-token product is split for (default 320; three times that for table formats)") \
+    X(BSEG_TARGET,       "tuning",   "the same for the portable batched kernels: \"plain\" or \"plain,table\"") \
+    X(TILE,              "tuning",   "tokens per workgroup of the portable batched kernels (2 to 8, or 16)") \
+    X(TILE_POW2,         "fallback", "tiles of 2, 4, 8 and 16 tokens only, as before every size had its kernel") \
+    X(ROWS,              "fallback", "1: one row per lane in the portable batched kernels") \
+    X(ROWS_MIN,          "tuning",   "rows from which a matrix takes two rows per lane (default 4096)") \
+    X(ROWS_TILES,        "tuning",   "tile sizes that take two rows per lane, each between spaces (\" 4 8 \")") \
+    X(NO_PAIR,           "fallback", "gate and up products without the fused activation") \
+    X(NO_HPAD,           "fallback", "half-precision input rows without padding (a whole number of pages apart)") \
+    X(NORM_OLD,          "fallback", "the first normalisation kernel") \
+    X(DN_OLD,            "fallback", "the delta-net update with its state in memory") \
+    X(DN_GATE_PSUM,      "fallback", "the delta-net gates' partial results summed in steps of their own") \
+    X(GUESS_REDO,        "fallback", "a wrong guess is taken back by processing the kept tokens again") \
+    X(SCORES_BUDGET,     "testing",  "bytes of attention score scratch (bounds how many queries are scored together)") \
+    X(VSUM_REPEAT,       "testing",  "run the attention value sum this many times (measurement)") \
+    X(PAGE,              "testing",  "tokens per page of the attention cache") \
+    X(PAGE_REVERSE,      "testing",  "hand cache pages out from the top") \
+    X(NO_VERIFY,         "testing",  "skip the check of uploaded weights and of the matrix-instruction kernels at start-up") \
+    X(INK_NO_XW,         "fallback", "Inkling: expert products on the portable tile kernels") \
+    X(INK_XW_MIN,        "tuning",   "Inkling: tiles of 16 pairs from which an expert takes the matrix instructions (default 2)") \
+    X(INK_XW_NOPAD,      "fallback", "Inkling: leftover pairs of an expert on the portable kernels instead of a padded tile") \
+    X(INK_NO_FULL_WMMA,  "fallback", "Inkling: full-context layers' batch attention on the portable kernels") \
+    X(INK_NO_ATTN_WMMA,  "fallback", "Inkling: window layers' batch attention on the portable kernels") \
+    X(INK_TABLE_OLD,     "fallback", "Inkling: position-bias tables computed in the prepare kernel") \
+    X(INK_SEG,           "tuning",   "Inkling: split its matrix products into column segments") \
+    X(INK_DEBUG,         "debug",    "Inkling CPU reference: print intermediate values") \
+    X(XW_TRACE,          "debug",    "print the start-up check of the expert kernels") \
+    X(TRACE,             "debug",    "name every dispatch before it runs (the last name before a GPU reset is the kernel that hung)") \
+    X(SKIP,              "debug",    "comma-separated kernel names whose dispatches are left out") \
+    X(LOAD_TIMES,        "debug",    "print where the load time goes")
+
+enum class Env {
+#define X(name, kind, doc) name,
+    GFX_ENV_SWITCHES(X)
+#undef X
+    count_
+};
+
+struct EnvSwitch { const char *name, *kind, *doc; };
+inline const EnvSwitch &env_switch(Env e) {
+    static const EnvSwitch table[] = {
+#define X(name, kind, doc) {"GFX_" #name, kind, doc},
+        GFX_ENV_SWITCHES(X)
+#undef X
+    };
+    return table[(int)e];
+}
+// The variable's value, or null if it is not set.
+inline const char *env(Env e) { return std::getenv(env_switch(e).name); }
+
+}  // namespace gfx

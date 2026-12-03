@@ -6,6 +6,7 @@
 #include <cstring>
 #include <stdexcept>
 
+#include "core/env.h"
 #include "core/quant.h"
 #include "gpu_model.h"
 #include "core/threads.h"
@@ -88,7 +89,7 @@ GpuModel::GpuModel(Device &dev, const GGUF &g, const InklingDesc &desc, int n_ct
     init_batching(batch, allow_wmma);
     // The layers that attend to everything take a batch's attention on the matrix instructions as the
     // other architectures do (eval_batch divides the queries up; GFX_INK_NO_FULL_WMMA=1: the portable kernels).
-    attn_wmma_ = wmma_ && !wmma_emu_ && D.head_dim % 64 == 0 && D.n_head / D.n_head_kv <= 6 && batch_ >= (int)k_attn_tile && D.n_full_slots() > 0 && !getenv("GFX_INK_NO_FULL_WMMA");
+    attn_wmma_ = wmma_ && !wmma_emu_ && D.head_dim % 64 == 0 && D.n_head / D.n_head_kv <= 6 && batch_ >= (int)k_attn_tile && D.n_full_slots() > 0 && !env(Env::INK_NO_FULL_WMMA);
 
     const uint32_t n = D.n_embd, ne = D.n_expert, nff = D.n_ff;
     auto ones = [&](size_t count) { std::vector<float> v(count, 1.0f); Buffer b = dev_.alloc(count * 4); dev_.upload(b, v.data(), count * 4); return b; };
@@ -196,7 +197,7 @@ GpuModel::GpuModel(Device &dev, const GGUF &g, const InklingDesc &desc, int n_ct
     // for one another, and the fewer sub-batches of queries the better (a 30,000-token text: 2,010 tok/s with
     // 64 MiB, 2,278 with 256, 2,309 with 512).
     uint64_t budget = 4 * k_scores_budget;
-    if (const char *e = getenv("GFX_SCORES_BUDGET")) budget = strtoull(e, nullptr, 10);   // testing aid
+    if (const char *e = env(Env::SCORES_BUDGET)) budget = strtoull(e, nullptr, 10);   // testing aid
     const uint64_t per_query = 4ull * D.n_head * std::max<uint64_t>(stride_, k.ring), limit = std::min<uint64_t>(budget, dev_.caps().max_storage_range);
     q_batch_ = (int)std::max<uint64_t>(1, std::min<uint64_t>(batch_, limit / per_query));
     part_stride_ = (uint32_t)(std::max<uint64_t>((uint64_t)n_ctx_ / page_, k.ring_segs) * HQ);
@@ -213,7 +214,7 @@ GpuModel::GpuModel(Device &dev, const GGUF &g, const InklingDesc &desc, int n_ct
     if (B > 1) {
         k.tinfo = scratch(32 * ((B * U + 15) / 16 + 3ull * D.n_expert) + 4 * (B * U / 128 + D.n_expert + 1)); k.xind = scratch(64); k.qof = scratch(B * U); k.xy = scratch(places * 2 * nff);
         k.tok = scratch(places);
-        if (wmma_ && !wmma_emu_ && B >= 32 && !getenv("GFX_INK_NO_XW")) {
+        if (wmma_ && !wmma_emu_ && B >= 32 && !env(Env::INK_NO_XW)) {
             k.xg = dev_.alloc(2ull * places * (n + k_hpad) + 64); dev_.fill_zero(k.xg);
             k.acth = dev_.alloc(2ull * places * (nff + k_hpad) + 64); dev_.fill_zero(k.acth);
         }
@@ -232,7 +233,7 @@ GpuModel::GpuModel(Device &dev, const GGUF &g, const InklingDesc &desc, int n_ct
 void GpuModel::verify_xw() {
     Ink &k = *ink_;
     const InklingDesc &D = k.d;
-    if (const char *e = getenv("GFX_INK_XW_MIN")) k.xw_min = (uint32_t)std::max(1, atoi(e));
+    if (const char *e = env(Env::INK_XW_MIN)) k.xw_min = (uint32_t)std::max(1, atoi(e));
     std::vector<uint32_t> seen;
     std::string ok_names, bad_names;
     for (const Ink::Layer &l : k.layers) for (uint32_t down = 0; down < 2; down++) {
@@ -267,7 +268,7 @@ void GpuModel::verify_xw() {
             double num = 0, den = 0;
             for (size_t i = 0; i < y1.size(); i++) { double d = (double)y2[i] - y1[i]; num += d * d; den += (double)y1[i] * y1[i]; }
             ok = den > 0 && std::isfinite(num) && std::sqrt(num / den) < 5e-3;
-            if (getenv("GFX_XW_TRACE")) fprintf(stderr, "[experts on the matrix instructions, %s: relative difference %.2e]\n", name.c_str(), den > 0 ? std::sqrt(num / den) : -1.0);
+            if (env(Env::XW_TRACE)) fprintf(stderr, "[experts on the matrix instructions, %s: relative difference %.2e]\n", name.c_str(), den > 0 ? std::sqrt(num / den) : -1.0);
         } catch (const std::exception &) {}
         if (ok) { k.xw_ok.push_back(key); ok_names += std::string(ok_names.empty() ? "" : ", ") + name; }
         else bad_names += std::string(bad_names.empty() ? "" : ", ") + name;
@@ -320,7 +321,7 @@ void GpuModel::ink_guess_fix(int kept, const Buffer &shadow) {
 bool GpuModel::ink_guess_keep() {
     Ink &k = *ink_;
     if (k.keep.valid()) return true;
-    if (getenv("GFX_GUESS_REDO")) return false;
+    if (env(Env::GUESS_REDO)) return false;
     k.keep_ch = (uint32_t)(k.slots[0].hist.size / 4 / (k.d.n_conv - 1));   // channels of a slot's histories
     for (const Ink::Slot &sl : k.slots) if (sl.hist.size != k.slots[0].hist.size) return false;
     k.keep = dev_.alloc(4ull * k.slots.size() * guess_max() * k.keep_ch);
@@ -347,7 +348,7 @@ void GpuModel::record_inkling(Program &p, uint32_t N, bool all_logits, uint32_t 
     // attention projections 42 us instead of 98, a single token's 8 instead of 16), but the
     // five of a layer run side by side as they are, and adding the parts up is a step that the
     // next one waits for. In a whole pass it was 1% slower (1,413 against 1,430 tok/s).
-    seg_ = getenv("GFX_INK_SEG") != nullptr;
+    seg_ = env(Env::INK_SEG) != nullptr;
     Ink &k = *ink_;
     const InklingDesc &D = k.d;
     const uint32_t n = D.n_embd, hd = D.head_dim, nh = D.n_head, nkv = D.n_head_kv, nr = D.n_rel, nc = D.n_conv, B = batch_cap_;
@@ -359,7 +360,7 @@ void GpuModel::record_inkling(Program &p, uint32_t N, bool all_logits, uint32_t 
     // its sub-batches of queries as the kernels read them (first query, queries, places per
     // score row, floats per query of partial sums).
     const bool full_w = halves && attn_wmma_ && attn_subs > 0 && k.qh.valid();   // the layers that attend to everything
-    const bool attn_w = halves && !kv8_ && k.qh.valid() && hd % 64 == 0 && G <= 6 && k.ring % 32 == 0 && k.ring <= 4096 && (uint32_t)D.window + 64 <= k.ring && D.window <= 4032 && !getenv("GFX_INK_NO_ATTN_WMMA");
+    const bool attn_w = halves && !kv8_ && k.qh.valid() && hd % 64 == 0 && G <= 6 && k.ring % 32 == 0 && k.ring <= 4096 && (uint32_t)D.window + 64 <= k.ring && D.window <= 4032 && !env(Env::INK_NO_ATTN_WMMA);
     Buffer rsub = dummy_;
     if (attn_w) {
         std::vector<uint32_t> subs;
@@ -466,7 +467,7 @@ void GpuModel::record_inkling(Program &p, uint32_t N, bool all_logits, uint32_t 
         conv(k.vraw, k.vcv, HK, l.v_conv, sl, HK, l.window ? nullptr : &k.vtaps, nkv, nullptr, false);
 
         // A batch's position-bias tables are a kernel of their own (ink_table.comp).
-        const bool table_apart = N > 1 && nr == 16 && !getenv("GFX_INK_TABLE_OLD");
+        const bool table_apart = N > 1 && nr == 16 && !env(Env::INK_TABLE_OLD);
         PcPrep pp{hd, nh, nkv, nr, (l.window ? 2u : 1u) | (table_apart ? 4u : 0u), D.qk_clip, D.rel_clip, D.norm_eps, l.window ? k.ring : stride_, page_shift_, k.ring, l.extent};
         p.dispatch(p_prep, {R(k.qraw), R(k.kcv), R(k.vcv), R(k.rraw), R(l.q_clip), R(l.rel_clip), R(ctl_), W(k.q), W(table_apart ? dummy_ : k.table), W(sl.kc), W(sl.vc), R(pt_), R(l.rel_bias), R(k.sink),
                             W(table_apart ? k.relv : dummy_)}, &pp, sizeof pp, std::max(nh, nkv), N);
@@ -559,7 +560,7 @@ void GpuModel::record_inkling(Program &p, uint32_t N, bool all_logits, uint32_t 
             auto xw_ok = [&](const PackFormat *f, uint32_t down) { return std::find(k.xw_ok.begin(), k.xw_ok.end(), 2 * f->type + down) != k.xw_ok.end(); };
             const bool xw = halves && k.xg.valid() && xw_ok(l.gu_fmt, 0) && xw_ok(l.dn_fmt, 1);
             struct { uint32_t n_pairs, used, n_expert, gx0, gx1, gx2, o8, o4, ow, wmin, gw0, gw2, gxg, flags; } pg{N * U, U, ne, gstride / 64, (nff + 63) / 64, dstride / 64, o8, o4, ow, xw ? k.xw_min : 0xFFFFu,
-                                                                                                                rows / 32, n / 32, ((n + 7) / 8 + 63) / 64, getenv("GFX_INK_XW_NOPAD") ? 1u : 0u};
+                                                                                                                rows / 32, n / 32, ((n + 7) / 8 + 63) / 64, env(Env::INK_XW_NOPAD) ? 1u : 0u};
             if (pg.n_pairs > 16384) throw std::runtime_error("internal: batch too large for the expert sort");
             p.dispatch(dev_.pipeline("ink_group"), {R(k.ids), W(k.tinfo), W(k.xind), W(k.qof), W(k.tok)}, &pg, sizeof pg, 1);
             const Buffer groups = k.tinfo.sub(4ull * ow, 4ull * 4 * (N * U / 128 + ne + 1));

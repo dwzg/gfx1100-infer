@@ -28,7 +28,7 @@ static inline float silu(float x) { return x / (1.0f + std::exp(-x)); }
 static inline float sigmoid(float x) { return 1.0f / (1.0f + std::exp(-x)); }
 static inline float softplus(float x) { return x > 20.0f ? x : std::log1p(std::exp(x)); }
 
-RefModel::RefModel(const GGUF &g, const ModelDesc &desc, int n_ctx, int n_threads) : g_(g), d_(desc), n_ctx_(n_ctx) {
+RefModel::RefModel(const GGUF &g, const ModelDesc &desc, int n_ctx, int n_threads) : d_(desc), n_ctx_(n_ctx) {
     pool_ = std::make_unique<ThreadPool>(n_threads < 1 ? 1 : n_threads);
     int n_attn = 0, n_rec = 0;
     for (const auto &l : d_.layers) slot_.push_back(l.recurrent ? n_rec++ : n_attn++);

@@ -116,7 +116,7 @@ src/vk/       Vulkan device, memory, pipelines, recorded programs
 src/engine/   GPU weight layouts, the GPU engine, the conversation cache
 src/shaders/  compute kernels (GLSL)
 src/server/   Messages API server: prompt formatting, reply parsing, HTTP
-src/tools/    gfxi command line
+src/tools/    gfxi command line, one file per group of commands
 tests/        decoder, tokenizer, chat-format, server and end-to-end tests
 docs/         the documents above
 ```

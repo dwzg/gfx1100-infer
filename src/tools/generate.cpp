@@ -1,0 +1,358 @@
+// gfxi: run, chat and serve.
+#include <cinttypes>
+#include <cstdio>
+#include <cstdlib>
+#include <chrono>
+#include <cmath>
+#include <cstring>
+#include <functional>
+#include <thread>
+#include <tuple>
+#include <algorithm>
+#include <map>
+#include <memory>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+#include "core/env.h"
+#include "core/chat.h"
+#include "core/gguf.h"
+#include "core/inkling.h"
+#include "core/lookup.h"
+#include "core/model.h"
+#include "core/quant.h"
+#include "core/threads.h"
+#include "core/ref.h"
+#include "core/sampler.h"
+#include "core/unicode.h"
+#include "engine/context.h"
+#include "engine/gpu_model.h"
+#include "engine/pack.h"
+#include "server/prompt.h"
+#include "server/reply.h"
+#include "server/server.h"
+#include "vk/vk.h"
+#include "core/tokenizer.h"
+
+#include "tools/commands.h"
+
+using namespace gfx;
+
+int cmd_run(int argc, char **argv) {
+    if (argc < 1) {
+        fprintf(stderr, "usage: gfxi run <model.gguf> -p <prompt | @file> [-n tokens] [--chat [--system S] [--no-think]] [--temp T] [--top-k K] [--top-p P]\n"
+                        "                [--seed S] [--ctx N|max] [--reserve GiB] [--threads N] [--device gpu|cpu|<name>] [--kv8] [--batch N] [--logits out.f32]\n"
+                        "                [--save-state file] [--load-state file]   keep / reuse a processed prompt\n"
+                        "                [--lookup N]   guess the next tokens where the last N repeat something in the context (GPU; same output, faster on copied text)\n");
+        return 2;
+    }
+    std::string prompt, logits_path, save_path, load_path, system_prompt, device = "gpu"; bool think = true; int n_predict = 64, n_ctx = 0, threads = (int)std::thread::hardware_concurrency(); bool chat = false, kv8 = false, ctx_max = false; double reserve_gib = 0.25; int batch = 0, lookup_n = 0;
+    SamplerParams sp; sp.temperature = 0;
+    for (int i = 1; i < argc; i++) {
+        std::string a = argv[i];
+        auto next = [&]() -> const char * { if (i + 1 >= argc) throw std::runtime_error("missing value for " + a); return argv[++i]; };
+        if (a == "-p") prompt = read_arg_text(next());
+        else if (a == "-n") n_predict = atoi(next());
+        else if (a == "--chat") chat = true;
+        else if (a == "--system") system_prompt = read_arg_text(next());
+        else if (a == "--no-think") think = false;
+        else if (a == "--temp") sp.temperature = (float)atof(next());
+        else if (a == "--top-k") sp.top_k = atoi(next());
+        else if (a == "--top-p") sp.top_p = (float)atof(next());
+        else if (a == "--seed") sp.seed = strtoull(next(), nullptr, 10);
+        else if (a == "--ctx") { std::string v = next(); if (v == "max") ctx_max = true; else n_ctx = atoi(v.c_str()); }
+        else if (a == "--reserve") reserve_gib = atof(next());
+        else if (a == "--threads") threads = atoi(next());
+        else if (a == "--logits") logits_path = next();
+        else if (a == "--device") device = next();
+        else if (a == "--kv8") kv8 = true;
+        else if (a == "--batch") batch = atoi(next());
+        else if (a == "--save-state") save_path = next();
+        else if (a == "--load-state") load_path = next();
+        else if (a == "--lookup") lookup_n = atoi(next());
+        else throw std::runtime_error("unknown option " + a);
+    }
+    if ((!save_path.empty() || !load_path.empty()) && device == "cpu") throw std::runtime_error("saved contexts need the GPU path");
+    GGUF g; g.open(argv[0]);
+    const bool inkling = is_inkling(g);
+    ModelDesc desc; InklingDesc idesc;
+    if (inkling) { idesc = describe_inkling(g); desc.name = idesc.name; } else desc = describe_model(g);
+    Tokenizer tok(g);
+    if (chat && inkling) {
+        // Inkling's own message format: a system note sets the thinking effort, the model opens its reply itself.
+        prompt = (system_prompt.empty() ? "" : "<|message_system|><|content_text|>" + system_prompt + "<|end_message|>") +
+                 "<|message_system|><|content_text|>Thinking effort level: " + (think ? "0.9" : "0") + "<|end_message|><|message_user|><|content_text|>" + prompt + "<|end_message|>";
+    } else if (chat) {
+        ChatFormat cf = detect_chat_format(g);
+        if (!cf.supported) throw std::runtime_error("this model's chat template (" + cf.name + ") is not supported; pass the full prompt with -p instead");
+        prompt = (system_prompt.empty() ? "" : cf.message("system", system_prompt)) + cf.message("user", prompt) + cf.reply_start(think);
+    }
+    // When continuing a saved context the prompt is appended to it, so no start-of-text token.
+    std::vector<int32_t> ids = tok.encode(prompt, load_path.empty(), true);
+    if (ids.empty() && load_path.empty()) throw std::runtime_error("the prompt is empty");
+    if (n_ctx <= 0 && !load_path.empty()) ctx_max = true;
+    if (n_ctx <= 0) n_ctx = (int)ids.size() + n_predict + 1;
+    std::unique_ptr<RefModel> ref; std::unique_ptr<InklingRef> iref; std::unique_ptr<Device> dev; std::unique_ptr<GpuModel> gpu;
+    std::function<const std::vector<float> &(const int32_t *, int)> eval;
+    if (inkling && device == "cpu") {
+        fprintf(stderr, "[reference CPU path] %s: %d layers in %d cache slots (%d attend to everything), %d of %d experts per token, %d prompt tokens\n", idesc.name.c_str(), idesc.n_layer,
+                idesc.n_slots(), idesc.n_full_slots(), idesc.n_expert_used, idesc.n_expert, (int)ids.size());
+        iref = std::make_unique<InklingRef>(g, idesc, n_ctx, threads);
+        eval = [&](const int32_t *t, int n) -> const std::vector<float> & { return iref->eval(t, n); };
+    } else if (device == "cpu") {
+        fprintf(stderr, "[reference CPU path] %s: %d layers (%d full attention), %d prompt tokens\n", desc.name.c_str(), desc.n_layer, desc.n_attn_layers(), (int)ids.size());
+        ref = std::make_unique<RefModel>(g, desc, n_ctx, threads);
+        eval = [&](const int32_t *t, int n) -> const std::vector<float> & { return ref->eval(t, n); };
+    } else {
+        dev = std::make_unique<Device>(device == "gpu" ? "" : device);
+        fprintf(stderr, "[%s] loading %s ...\n", dev->caps().name.c_str(), desc.name.c_str());
+        gpu = make_engine(*dev, g, ctx_max ? 0 : n_ctx, kv8, reserve_gib, batch);
+        if (dev->caps().coop_matrix) fprintf(stderr, "[matrix instructions verified for: %s]\n", gpu->wmma_report().empty() ? "(disabled)" : gpu->wmma_report().c_str());
+        if ((int)ids.size() >= gpu->n_ctx()) throw std::runtime_error("the prompt (" + std::to_string(ids.size()) + " tokens) does not fit the context (" + std::to_string(gpu->n_ctx()) + ")");
+        fprintf(stderr, "[%s] weights %.2f GiB, context %d tokens (%s cache, %.2f GiB), %zu dispatches and %zu sync points per token, %d prompt tokens\n", dev->caps().name.c_str(),
+                gpu->weight_bytes() / 1073741824.0, gpu->n_ctx(), kv8 ? "8-bit" : "half-precision", gpu->state_bytes() / 1073741824.0, gpu->dispatches_per_token(), gpu->barriers_per_token(), (int)ids.size());
+        eval = [&](const int32_t *t, int n) -> const std::vector<float> & { return gpu->eval(t, n); };
+    }
+    Sampler sampler(sp);
+    std::vector<int32_t> history;
+    if (!load_path.empty()) {
+        auto tl = std::chrono::steady_clock::now();
+        history = gpu->load_state(load_path);
+        fprintf(stderr, "[restored %d tokens of context from %s in %.1f s]\n", gpu->n_past(), load_path.c_str(), seconds_since(tl));
+        if (gpu->n_past() + (int)ids.size() >= gpu->n_ctx()) throw std::runtime_error("the saved context plus the prompt does not fit the context");
+    }
+    auto t0 = std::chrono::steady_clock::now();
+    const std::vector<float> *logits = ids.empty() ? &gpu->logits() : &eval(ids.data(), (int)ids.size());
+    auto t1 = std::chrono::steady_clock::now();
+    if (!save_path.empty()) {
+        history.insert(history.end(), ids.begin(), ids.end());
+        gpu->save_state(save_path, history);
+        fprintf(stderr, "[saved %d tokens of context to %s]\n", gpu->n_past(), save_path.c_str());
+    }
+    if (!logits_path.empty()) {
+        FILE *f = fopen(logits_path.c_str(), "wb");
+        if (!f || fwrite(logits->data(), 4, logits->size(), f) != logits->size()) throw std::runtime_error("cannot write " + logits_path);
+        fclose(f);
+    }
+    std::string pending; int n_gen = 0, n_guessed = 0, n_right = 0, n_guesses = 0;
+    auto emit = [&](int32_t t) {
+        pending += tok.piece(t);
+        size_t ok = utf8_complete_prefix(pending);
+        fwrite(pending.data(), 1, ok, stdout); fflush(stdout); pending.erase(0, ok);
+        n_gen++;
+    };
+    // Speculative decoding by lookup (see core/lookup.h): the sampler is asked for every token
+    // in the same order as without it, so the text is the same.
+    Lookup lookup(lookup_n);
+    const bool guessing = lookup_n > 0 && gpu && gpu->guess_max() > 1;
+    if (guessing) { for (int32_t t : history) lookup.push(t); if (save_path.empty()) for (int32_t t : ids) lookup.push(t); }
+    const int nv = (int)logits->size();
+    int run_len = 4;   // tokens per guess: 4, then twice as many after every guess that held, up to what the engine takes
+    for (int32_t t = sampler.sample(logits->data(), nv); n_gen < n_predict && !tok.is_eog(t);) {
+        emit(t);
+        if (n_gen >= n_predict) break;
+        int32_t group[16] = {t};
+        int n = 1;
+        if (guessing) {
+            n += lookup.guess(t, group + 1, std::min(run_len, gpu->guess_max()) - 1);
+            for (int i = 1; i < n; i++) if (tok.is_eog(group[i]) || n_gen + i > n_predict) { n = i; break; }
+            lookup.push(t);
+        }
+        if (n == 1) { t = sampler.sample(eval(&t, 1).data(), nv); continue; }
+        std::vector<int32_t> out;
+        const int kept = gpu->eval_guess(group, n, [&](const float *lg) { return sampler.sample(lg, nv); }, out);
+        n_guesses++; n_guessed += n - 1; n_right += kept - 1;
+        lookup.result(kept - 1, n - 1);
+        for (int i = 1; i < kept; i++) { emit(group[i]); lookup.push(group[i]); }
+        run_len = kept == n ? std::min(2 * run_len, gpu->guess_max()) : 4;
+        t = out[kept - 1];
+    }
+    if (guessing) fprintf(stderr, "[lookup: %d guesses of %d tokens in all, %d right]\n", n_guesses, n_guessed, n_right);
+    fwrite(pending.data(), 1, pending.size(), stdout); printf("\n");
+    auto t2 = std::chrono::steady_clock::now();
+    double pre = std::chrono::duration<double>(t1 - t0).count(), gen = std::chrono::duration<double>(t2 - t1).count();
+    fprintf(stderr, "[prompt %d tokens in %.2f s, generated %d tokens in %.2f s (%.2f tok/s)]\n", (int)ids.size(), pre, n_gen, gen, n_gen > 1 ? (n_gen - 1) / gen : 0.0);
+    return 0;
+}
+
+// Interactive chat: one line of input per turn, the context is kept between turns.
+int cmd_chat(int argc, char **argv) {
+    if (argc < 1) {
+        fprintf(stderr, "usage: gfxi chat <model.gguf> [--system S] [--no-think] [-n max reply tokens] [--ctx N|max] [--reserve GiB] [--kv8]\n"
+                        "                 [--temp T] [--top-k K] [--top-p P] [--seed S] [--batch N] [--device name]\n"
+                        "                 [--load-state file]   start from a saved context (for example a long document)\n");
+        return 2;
+    }
+    GGUF g; g.open(argv[0]);
+    const bool inkling = is_inkling(g);
+    const std::string model_name = g.get_str("general.name");
+    Tokenizer tok(g);
+    ChatFormat cf = detect_chat_format(g);
+    if (!cf.supported && !inkling) throw std::runtime_error("this model's chat template (" + cf.name + ") is not supported");
+    const ChatTemplate tmpl = ChatTemplate::detect(g);   // used to read Inkling's replies
+    std::string system_prompt, device, load_path; bool think = true, kv8 = false, ctx_max = false; int n_reply = 2048, n_ctx = 8192, batch = 0; double reserve_gib = 0.25;
+    // Sampling defaults: what the model file recommends, if it says.
+    SamplerParams sp;
+    sp.temperature = (float)g.get_float("general.sampling.temp", 0.7); sp.top_k = (int)g.get_int("general.sampling.top_k", 20); sp.top_p = (float)g.get_float("general.sampling.top_p", 0.8);
+    for (int i = 1; i < argc; i++) {
+        std::string a = argv[i];
+        auto next = [&]() -> const char * { if (i + 1 >= argc) throw std::runtime_error("missing value for " + a); return argv[++i]; };
+        if (a == "--system") system_prompt = read_arg_text(next());
+        else if (a == "--no-think") think = false;
+        else if (a == "-n") n_reply = atoi(next());
+        else if (a == "--ctx") { std::string v = next(); if (v == "max") ctx_max = true; else n_ctx = atoi(v.c_str()); }
+        else if (a == "--reserve") reserve_gib = atof(next());
+        else if (a == "--kv8") kv8 = true;
+        else if (a == "--temp") sp.temperature = (float)atof(next());
+        else if (a == "--top-k") sp.top_k = atoi(next());
+        else if (a == "--top-p") sp.top_p = (float)atof(next());
+        else if (a == "--seed") sp.seed = strtoull(next(), nullptr, 10);
+        else if (a == "--batch") batch = atoi(next());
+        else if (a == "--device") device = next();
+        else if (a == "--load-state") { load_path = next(); ctx_max = true; }
+        else throw std::runtime_error("unknown option " + a);
+    }
+    Device dev(device);
+    fprintf(stderr, "[%s] loading %s ...\n", dev.caps().name.c_str(), model_name.c_str());
+    std::unique_ptr<GpuModel> engine = make_engine(dev, g, ctx_max ? 0 : n_ctx, kv8, reserve_gib, batch);
+    GpuModel &gpu = *engine;
+    if (dev.caps().coop_matrix) fprintf(stderr, "[matrix instructions verified for: %s]\n", gpu.wmma_report().empty() ? "(disabled)" : gpu.wmma_report().c_str());
+    Sampler sampler(sp);
+    bool first = true;
+    if (!load_path.empty()) { gpu.load_state(load_path); first = false; fprintf(stderr, "[restored %d tokens of context]\n", gpu.n_past()); }
+    fprintf(stderr, "[context %d tokens, %s cache; temperature %.2f, top-k %d, top-p %.2f; end input (Ctrl-D) to quit]\n", gpu.n_ctx(), kv8 ? "8-bit" : "half-precision",
+            sp.temperature, sp.top_k, sp.top_p);
+    bool reply_open = false;   // the previous reply still needs its closing marker
+    std::string line;
+    for (;;) {
+        fprintf(stderr, "\n> "); fflush(stderr);
+        line.clear();
+        int ch; while ((ch = getchar()) != EOF && ch != '\n') line += (char)ch;
+        if (ch == EOF && line.empty()) break;
+        if (line.empty()) continue;
+        std::string text;
+        if (inkling) {
+            // Inkling's messages: a system note sets the thinking effort; the model opens its reply itself.
+            text = reply_open ? "<|content_model_end_sampling|>" : "";
+            if (first) text += (system_prompt.empty() ? "" : "<|message_system|><|content_text|>" + system_prompt + "<|end_message|>") +
+                               "<|message_system|><|content_text|>Thinking effort level: " + (think ? "0.9" : "0") + "<|end_message|>";
+            text += "<|message_user|><|content_text|>" + line + "<|end_message|>";
+        } else {
+            text = reply_open ? cf.reply_end() : "";
+            if (first && !system_prompt.empty()) text += cf.message("system", system_prompt);
+            text += cf.message("user", line) + cf.reply_start(think);
+        }
+        std::vector<int32_t> ids = tok.encode(text, first && !inkling, true);
+        first = false;
+        if (gpu.n_past() + (int)ids.size() + 1 >= gpu.n_ctx()) { fprintf(stderr, "[the context is full: %d of %d tokens used]\n", gpu.n_past(), gpu.n_ctx()); break; }
+        auto t0 = std::chrono::steady_clock::now();
+        const std::vector<float> *logits = &gpu.eval(ids.data(), (int)ids.size());
+        double t_prompt = seconds_since(t0);
+        std::string pending; int n_gen = 0;
+        auto t1 = std::chrono::steady_clock::now();
+        // Inkling's reply is a series of typed messages; show their text, with the reasoning marked.
+        ReplyParser parser(tmpl, Json::array(), false);
+        std::vector<ReplyEvent> events;
+        auto show = [&] {
+            for (const ReplyEvent &e : events) {
+                if (e.kind == ReplyEvent::ThinkingStart) fputs("[thinking] ", stdout);
+                else if (e.kind == ReplyEvent::ThinkingDelta || e.kind == ReplyEvent::TextDelta) fwrite(e.text.data(), 1, e.text.size(), stdout);
+                else if (e.kind == ReplyEvent::ToolStart) printf("[tool call %s] ", e.text.c_str());
+                else if (e.kind == ReplyEvent::ToolDelta) fwrite(e.text.data(), 1, e.text.size(), stdout);
+                else if (e.kind == ReplyEvent::BlockStop) fputc('\n', stdout);
+            }
+            events.clear(); fflush(stdout);
+        };
+        while (n_gen < n_reply && gpu.n_past() + 1 < gpu.n_ctx()) {
+            int32_t t = sampler.sample(logits->data(), (int)logits->size());
+            if (tok.is_eog(t)) break;
+            if (inkling) { parser.feed(tok.piece(t), events); show(); }
+            else {
+                pending += tok.piece(t);
+                size_t ok = utf8_complete_prefix(pending);
+                fwrite(pending.data(), 1, ok, stdout); fflush(stdout); pending.erase(0, ok);
+            }
+            logits = &gpu.eval(&t, 1); n_gen++;
+        }
+        if (inkling) { parser.finish(true, events); show(); }
+        else { fwrite(pending.data(), 1, pending.size(), stdout); printf("\n"); fflush(stdout); }
+        reply_open = true;
+        fprintf(stderr, "[%d prompt tokens in %.2f s, %d reply tokens at %.1f tok/s, context %d / %d]\n", (int)ids.size(), t_prompt, n_gen,
+                n_gen ? n_gen / seconds_since(t1) : 0.0, gpu.n_past(), gpu.n_ctx());
+    }
+    return 0;
+}
+
+// Messages API server (for Claude Code and other clients of that API).
+int cmd_serve(int argc, char **argv) {
+    if (argc < 1) {
+        fprintf(stderr, "usage: gfxi serve <model.gguf> [--host 127.0.0.1] [--port 8080] [--api-key KEY] [--model-id NAME]\n"
+                        "                  [--ctx N|max] [--reserve GiB] [--kv8] [--batch N] [--device name]\n"
+                        "                  [--think auto|on|off] [--effort low|medium|high] [--drop-thinking]\n"
+                        "                  [--temp T] [--top-k K] [--top-p P] [--client-sampling]\n"
+                        "                  [--conversations N] [--checkpoints N] [--prompt-cache DIR] [--log-prompts] [--dump-requests DIR]\n"
+                        "                  [--lookup N]   guess the next tokens where the last N repeat something in the context (default 4, 0: off)\n");
+        return 2;
+    }
+    ServerOptions so; so.sampling.temperature = 0.6f; so.sampling.top_k = 20; so.sampling.top_p = 0.95f;
+    std::string device; int n_ctx = 0, batch = 0; bool kv8 = false; double reserve_gib = 0.25;
+    for (int i = 1; i < argc; i++) {
+        std::string a = argv[i];
+        auto next = [&]() -> const char * { if (i + 1 >= argc) throw std::runtime_error("missing value for " + a); return argv[++i]; };
+        if (a == "--host") so.host = next();
+        else if (a == "--port") so.port = atoi(next());
+        else if (a == "--api-key") so.api_key = next();
+        else if (a == "--model-id") so.model_id = next();
+        else if (a == "--ctx") { std::string v = next(); n_ctx = v == "max" ? 0 : atoi(v.c_str()); }
+        else if (a == "--reserve") reserve_gib = atof(next());
+        else if (a == "--kv8") kv8 = true;
+        else if (a == "--batch") batch = atoi(next());
+        else if (a == "--device") device = next();
+        else if (a == "--think") { so.think = next(); if (so.think != "auto" && so.think != "on" && so.think != "off") throw std::runtime_error("--think takes auto, on or off"); }
+        else if (a == "--effort") { so.effort = next(); if (so.effort != "low" && so.effort != "medium" && so.effort != "high") throw std::runtime_error("--effort takes low, medium or high"); }
+        else if (a == "--drop-thinking") so.keep_thinking = false;
+        else if (a == "--temp") so.sampling.temperature = (float)atof(next());
+        else if (a == "--top-k") so.sampling.top_k = atoi(next());
+        else if (a == "--top-p") so.sampling.top_p = (float)atof(next());
+        else if (a == "--client-sampling") so.client_sampling = true;
+        else if (a == "--conversations") so.cache.max_conversations = std::max(1, atoi(next()));
+        else if (a == "--checkpoints") so.cache.max_checkpoints = std::max(1, atoi(next()));
+        else if (a == "--log-prompts") so.log_prompts = true;
+        else if (a == "--dump-requests") so.dump_dir = next();
+        else if (a == "--prompt-cache") so.cache.store_dir = next();
+        else if (a == "--prompt-cache-min") so.cache.store_min_tokens = std::max(1, atoi(next()));
+        else if (a == "--lookup") so.lookup = std::max(0, atoi(next()));
+        else throw std::runtime_error("unknown option " + a);
+    }
+    GGUF g; g.open(argv[0]);
+    const std::string model_name = g.get_str("general.name");
+    Tokenizer tok(g);
+    ChatTemplate tmpl = ChatTemplate::detect(g);
+    if (!tmpl.supported) throw std::runtime_error("cannot serve this model: " + tmpl.problem);
+    if (so.model_id == "local") {
+        std::string path = argv[0];
+        size_t slash = path.find_last_of('/'), dot = path.rfind(".gguf");
+        so.model_id = path.substr(slash == std::string::npos ? 0 : slash + 1, dot == std::string::npos ? std::string::npos : dot - (slash == std::string::npos ? 0 : slash + 1));
+    }
+    Device dev(device);
+    fprintf(stderr, "[%s] loading %s ...\n", dev.caps().name.c_str(), model_name.c_str());
+    std::unique_ptr<GpuModel> engine = make_engine(dev, g, n_ctx, kv8, reserve_gib, batch);
+    GpuModel &gpu = *engine;
+    if (dev.caps().coop_matrix) fprintf(stderr, "[matrix instructions verified for: %s]\n", gpu.wmma_report().empty() ? "(disabled)" : gpu.wmma_report().c_str());
+    fprintf(stderr, "[%s] weights %.2f GiB, context %d tokens in %d pages (%s cache, %.2f GiB)\n", dev.caps().name.c_str(), gpu.weight_bytes() / 1073741824.0, gpu.n_ctx(), gpu.pages_total(),
+            kv8 ? "8-bit" : "half-precision", gpu.state_bytes() / 1073741824.0);
+    fprintf(stderr, "[chat format: %s]\n", tmpl.describe().c_str());
+    if (gpu.has_recurrent_state())
+        fprintf(stderr, "[each checkpoint of the state outside the paged caches takes %.0f MiB of main memory; up to %d conversations with %d checkpoints each are kept]\n", gpu.state_size() / 1048576.0,
+                so.cache.max_conversations, so.cache.max_checkpoints + 2);
+    // The context is shared by every conversation the server keeps (the main one, side requests,
+    // subagents), so the window announced to the client leaves some of it free.
+    const int window = gpu.n_ctx() - std::max(std::min(16384, gpu.n_ctx() / 4), gpu.n_ctx() / 8);
+    fprintf(stderr, "\nTo use this server from Claude Code, start it with these settings (in the shell, or in the \"env\" block of ~/.claude/settings.json):\n"
+                    "  ANTHROPIC_BASE_URL=http://%s:%d\n  ANTHROPIC_AUTH_TOKEN=%s\n  ANTHROPIC_MODEL=%s\n  ANTHROPIC_DEFAULT_HAIKU_MODEL=%s\n  CLAUDE_CODE_SUBAGENT_MODEL=%s\n"
+                    "  CLAUDE_CODE_MAX_CONTEXT_TOKENS=%d\n  CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1\n\n",
+            so.host == "0.0.0.0" || so.host == "::" ? "127.0.0.1" : so.host.c_str(), so.port, so.api_key.empty() ? "local" : "<the --api-key value>", so.model_id.c_str(), so.model_id.c_str(),
+            so.model_id.c_str(), window);
+    return serve(gpu, tok, tmpl, so);
+}

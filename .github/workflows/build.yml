@@ -30,8 +30,10 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends cmake ninja-build libvulkan-dev glslang-tools mesa-vulkan-drivers clang
       - name: Configure
-        run: cmake -S . -B build -G Ninja -DCMAKE_CXX_COMPILER=${{ matrix.cxx }} -DGFX_NATIVE=OFF
+        run: cmake -S . -B build -G Ninja -DCMAKE_CXX_COMPILER=${{ matrix.cxx }} -DGFX_NATIVE=OFF -DGFX_WERROR=ON
       - name: Build
         run: cmake --build build
       - name: Start it on the CPU driver
-        run: build/gfxi devices
+        run: |
+          build/gfxi devices
+          build/gfxi switches

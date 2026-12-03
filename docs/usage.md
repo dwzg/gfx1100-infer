@@ -25,6 +25,11 @@ build/gfxi kernels matvec_q4_k --code       # the machine code the driver genera
 `run` defaults to greedy decoding; add `--temp 0.7 --top-k 20 --top-p 0.8` to sample.
 `--device cpu` uses the slow scalar reference path. `GFX_DEVICE=<index|name>` picks a Vulkan device.
 
+`gfxi switches` lists the `GFX_*` environment variables the engine reads: fallbacks to older or
+portable kernels kept for comparison, tuning aids for measurements, and debugging aids (the
+table is `src/core/env.h`). A `GFX_*` variable that is set but is not one of them is reported at
+start-up.
+
 ## Claude Code
 
 `gfxi serve` makes the model available over the Anthropic Messages API, which is what Claude Code

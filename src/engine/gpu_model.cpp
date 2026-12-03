@@ -1,8 +1,9 @@
+#include "core/env.h"
 #include "gpu_model.h"
 #include <chrono>
 namespace gfx { double g_t_pack = 0; extern double g_t_sum, g_t_memcpy, g_t_copy;
 static const auto g_t_start = std::chrono::steady_clock::now();
-void load_mark(const char *what) { if (getenv("GFX_LOAD_TIMES")) fprintf(stderr, "[t=%.2f s] %s\n", std::chrono::duration<double>(std::chrono::steady_clock::now() - g_t_start).count(), what); } }   // GFX_LOAD_TIMES=1: the phases of a load
+void load_mark(const char *what) { if (env(Env::LOAD_TIMES)) fprintf(stderr, "[t=%.2f s] %s\n", std::chrono::duration<double>(std::chrono::steady_clock::now() - g_t_start).count(), what); } }   // GFX_LOAD_TIMES=1: the phases of a load
 
 #include <algorithm>
 #include <cmath>
@@ -46,11 +47,11 @@ uint64_t GpuModel::bytes_per_token(const ModelDesc &d, bool kv8) {
 
 GpuModel::GpuModel(Device &dev, const GGUF &g, const ModelDesc &desc, int n_ctx, bool force_fp16, bool kv8, uint64_t reserve_bytes, int batch, bool allow_wmma) : dev_(dev), g_(g), d_(desc), n_ctx_(n_ctx), force_fp16_(force_fp16), kv8_(kv8) {
     load_mark("model constructor entered");
-    dev_.note_uploads(!getenv("GFX_NO_VERIFY"));
+    dev_.note_uploads(!env(Env::NO_VERIFY));
     init_batching(batch, allow_wmma);
     // Attention of a batch on the matrix instructions. The half-precision cache's values are tiles
     // as they are; the 8-bit cache's are multiplied out in shared memory (GFX_NO_ATTN_WMMA8: not for it).
-    attn_wmma_ = wmma_ && !wmma_emu_ && (!kv8_ || !getenv("GFX_NO_ATTN_WMMA8")) && d_.n_attn_layers() > 0 && d_.head_dim % 64 == 0 && d_.n_head / d_.n_head_kv <= 6 && batch_ >= (int)k_attn_tile && !getenv("GFX_NO_ATTN_WMMA");
+    attn_wmma_ = wmma_ && !wmma_emu_ && (!kv8_ || !env(Env::NO_ATTN_WMMA8)) && d_.n_attn_layers() > 0 && d_.head_dim % 64 == 0 && d_.n_head / d_.n_head_kv <= 6 && batch_ >= (int)k_attn_tile && !env(Env::NO_ATTN_WMMA);
 
     layers_.resize(d_.n_layer);
     for (int il = 0; il < d_.n_layer; il++) {
@@ -63,7 +64,7 @@ GpuModel::GpuModel(Device &dev, const GGUF &g, const ModelDesc &desc, int n_ctx,
         // can (same native format), so that the kernel can apply the activation itself.
         const PackFormat *pf = force_fp16_ ? nullptr : pack_format(ld.ffn_gate->type);
         if (pf && ld.ffn_gate->type == ld.ffn_up->type && ld.ffn_gate->dim(0) == ld.ffn_up->dim(0) && ld.ffn_gate->dim(1) == ld.ffn_up->dim(1) && ld.ffn_gate->dim(0) % pf->sb_cols == 0 &&
-            ld.ffn_gate->dim(1) % 16 == 0 && !getenv("GFX_NO_PAIR")) {
+            ld.ffn_gate->dim(1) % 16 == 0 && !env(Env::NO_PAIR)) {
             const TypeInfo *ti = type_info(ld.ffn_gate->type);
             const uint64_t row_bytes = ld.ffn_gate->dim(0) / ti->block_elems * ti->block_bytes, rows = ld.ffn_gate->dim(1);
             std::vector<uint8_t> both(2 * rows * row_bytes);
@@ -114,11 +115,11 @@ void GpuModel::init_batching(int batch, bool allow_wmma) {
     if (d_.n_embd % 16 || d_.n_ff % 16 || d_.head_dim % 16 || (d_.dn_head_dim % 16)) throw std::runtime_error("vector sizes that are not multiples of 16 are not supported");
     bool can_batch = d_.n_embd % 64 == 0 && d_.n_ff % 16 == 0 && (d_.n_head * d_.head_dim) % 16 == 0 && (d_.dn_v_heads * d_.dn_head_dim) % 16 == 0;
     batch_ = can_batch ? std::max(1, std::min(batch, ink_ ? 2048 : 256)) : 1;   // an Inkling batch shares each expert among its tokens: the more tokens, the more share
-    wmma_emu_ = getenv("GFX_WMMA_EMU") != nullptr;   // testing aid, see the kernel source
+    wmma_emu_ = env(Env::WMMA_EMU) != nullptr;   // testing aid, see the kernel source
     wmma_min_ = ink_ ? k_wmma_min_ink : k_wmma_min_tokens;
-    if (const char *e = getenv("GFX_WMMA_MIN")) wmma_min_ = (uint32_t)std::max(2, atoi(e));   // tuning aid
-    wmma_ = allow_wmma && (dev_.caps().coop_matrix || wmma_emu_) && batch_ >= (int)wmma_min_ && !getenv("GFX_NO_WMMA");
-    if (const char *e = getenv("GFX_TILE")) { int t = atoi(e); tile_ = (t >= 2 && t <= 8) || t == 16 ? t : 4; tile_forced_ = true; }   // tuning aid: see `gfxi bench --tile`
+    if (const char *e = env(Env::WMMA_MIN)) wmma_min_ = (uint32_t)std::max(2, atoi(e));   // tuning aid
+    wmma_ = allow_wmma && (dev_.caps().coop_matrix || wmma_emu_) && batch_ >= (int)wmma_min_ && !env(Env::NO_WMMA);
+    if (const char *e = env(Env::TILE)) { int t = atoi(e); tile_ = (t >= 2 && t <= 8) || t == 16 ? t : 4; tile_forced_ = true; }   // tuning aid: see `gfxi bench --tile`
     const int cap_unit = (int)k_wmma_tile;   // whole tiles of tokens: 16, the largest tile of either kind of kernel
     batch_cap_ = (batch_ + cap_unit - 1) / cap_unit * cap_unit;
     if (kv8_ && d_.head_dim % 64) throw std::runtime_error("the 8-bit cache needs a head size that is a multiple of 64");
@@ -153,7 +154,7 @@ void GpuModel::init_context(uint64_t reserve_bytes, uint64_t fixed, int n_caches
     // Pages: 1024 positions, or less for contexts smaller than that. A requested size is rounded
     // up to whole pages.
     page_ = k_page;
-    if (const char *e = getenv("GFX_PAGE")) page_ = (uint32_t)strtoul(e, nullptr, 10);   // testing aid
+    if (const char *e = env(Env::PAGE)) page_ = (uint32_t)strtoul(e, nullptr, 10);   // testing aid
     while (page_ > 64 && page_ > (uint32_t)n_ctx_) page_ /= 2;
     for (page_shift_ = 6; (1u << page_shift_) < page_; page_shift_++) {}
     if ((1u << page_shift_) != page_) throw std::runtime_error("the page size must be a power of two, at least 64");
@@ -162,7 +163,7 @@ void GpuModel::init_context(uint64_t reserve_bytes, uint64_t fixed, int n_caches
     stride_ = (uint32_t)n_ctx_;
     const uint32_t n_pages = (uint32_t)n_ctx_ / page_;
     page_ref_.assign(n_pages, 0);
-    const bool backwards = getenv("GFX_PAGE_REVERSE") != nullptr;   // testing aid: hand pages out from the top
+    const bool backwards = env(Env::PAGE_REVERSE) != nullptr;   // testing aid: hand pages out from the top
     for (uint32_t i = 0; i < n_pages; i++) free_pages_.push_back(backwards ? i : n_pages - 1 - i);
     pt_ = dev_.alloc_host(4ull * n_pages);
     seqs_.resize(1); seqs_[0].live = true;
@@ -178,14 +179,14 @@ void GpuModel::init_context(uint64_t reserve_bytes, uint64_t fixed, int n_caches
 void GpuModel::finish_init() {
     dev_.release_stage();
     load_mark("weights uploaded");
-    if (getenv("GFX_LOAD_TIMES")) fprintf(stderr, "load times: pack %.2f s, checksum %.2f, copy to staging %.2f, copy to the card %.2f\n", g_t_pack, g_t_sum, g_t_memcpy, g_t_copy);
+    if (env(Env::LOAD_TIMES)) fprintf(stderr, "load times: pack %.2f s, checksum %.2f, copy to staging %.2f, copy to the card %.2f\n", g_t_pack, g_t_sum, g_t_memcpy, g_t_copy);
     // What is on the card must be what was sent: every weight buffer is added up there and compared
     // with the sum taken while it was uploaded (20 ms for 15 GB). GFX_NO_VERIFY skips it.
-    if (!getenv("GFX_NO_VERIFY")) {
+    if (!env(Env::NO_VERIFY)) {
         size_t n = 0;
         const size_t bad = dev_.verify_uploads(&n);
         dev_.note_uploads(false);
-        if (getenv("GFX_TRACE")) fprintf(stderr, "[%zu uploaded buffers checked on the card, %zu differ]\n", n, bad);
+        if (env(Env::TRACE)) fprintf(stderr, "[%zu uploaded buffers checked on the card, %zu differ]\n", n, bad);
         if (bad) throw std::runtime_error(std::to_string(bad) + " of " + std::to_string(n) + " weight buffers on the GPU do not hold what was sent to them (memory or transfer errors; check the card's memory clock)");
     }
     load_mark("uploads verified");
@@ -495,7 +496,7 @@ void GpuModel::alloc_activations() {
     // Scores need one row of n_ctx per query head and query token, so queries are scored in
     // sub-batches small enough for the scratch budget.
     uint64_t budget = k_scores_budget;
-    if (const char *e = getenv("GFX_SCORES_BUDGET")) budget = strtoull(e, nullptr, 10);   // testing aid
+    if (const char *e = env(Env::SCORES_BUDGET)) budget = strtoull(e, nullptr, 10);   // testing aid
     const uint64_t per_query = 4ull * nh * stride_, limit = std::min<uint64_t>(budget, dev_.caps().max_storage_range);
     q_batch_ = (int)std::max<uint64_t>(1, std::min<uint64_t>(batch_, limit / per_query));
     if (attn_wmma_) {
@@ -565,7 +566,7 @@ void GpuModel::matmul(Program &p, const Matrix &m, const Vec &x, const Buffer &y
     if (seg_ && !batched && m.fmt && m.chunks.size() == 1) {
         const bool lut = m.fmt->type == T_IQ4_XS || m.fmt->type == T_IQ4_NL || m.fmt->type == T_NVFP4;
         uint32_t target = lut ? 1024 : 320;
-        if (const char *e = getenv("GFX_SEG_TARGET")) target = (uint32_t)atoi(e) * (lut ? 3 : 1);
+        if (const char *e = env(Env::SEG_TARGET)) target = (uint32_t)atoi(e) * (lut ? 3 : 1);
         const uint32_t n_sb = m.n_in / m.fmt->sb_cols, groups = (m.n_out + 63) / 64;
         segs = std::min(n_sb, (target + groups - 1) / groups);
         if (segs > 1) {
@@ -577,7 +578,7 @@ void GpuModel::matmul(Program &p, const Matrix &m, const Vec &x, const Buffer &y
         }
     }
     // Tokens per workgroup of the portable batched kernels: the smallest tile that holds the batch.
-    const uint32_t T = tile_forced_ ? tile_ : n_tokens <= 2 ? 2 : n_tokens <= 8 && !getenv("GFX_TILE_POW2") ? n_tokens : n_tokens <= 4 ? 4 : n_tokens <= 8 ? 8 : 16, Tf = T == 2 ? 2 : 4;
+    const uint32_t T = tile_forced_ ? tile_ : n_tokens <= 2 ? 2 : n_tokens <= 8 && !env(Env::TILE_POW2) ? n_tokens : n_tokens <= 4 ? 4 : n_tokens <= 8 ? 8 : 16, Tf = T == 2 ? 2 : 4;
     const uint32_t tiles = (n_tokens + T - 1) / T, tiles_f = (n_tokens + Tf - 1) / Tf;
     const std::string batched_kernel = T == 4 ? "matmat" : "matmat" + std::to_string(T), batched_f16 = Tf == 2 ? "matmat2_f16" : "matmat_f16";
     uint32_t row0 = 0, flags = m.bias.valid() ? 1u : 0u;
@@ -606,7 +607,7 @@ void GpuModel::matmul(Program &p, const Matrix &m, const Vec &x, const Buffer &y
                 // 89.4 from 480 and 2,000, 87.8 from 240 and 1,024; of 8: 246.7 and 249.4 with 2,560).
                 const uint32_t n_sb = pc.n_sb, waves = groups * tiles;
                 uint32_t target = T >= 8 ? (lut ? 2560 : 1280) : lut ? 2000 : T >= 5 ? 960 : T >= 3 ? 640 : 480;
-                if (const char *e = getenv("GFX_BSEG_TARGET")) { const char *c = strchr(e, ','); target = (uint32_t)atoi(lut && c ? c + 1 : e); }   // tuning aid: "plain,table"
+                if (const char *e = env(Env::BSEG_TARGET)) { const char *c = strchr(e, ','); target = (uint32_t)atoi(lut && c ? c + 1 : e); }   // tuning aid: "plain,table"
                 uint32_t bsegs = seg_ && m.chunks.size() == 1 ? std::min(n_sb, (target + waves - 1) / waves) : 1;
                 // No more parts than the buffer for them holds.
                 bsegs = (uint32_t)std::min<uint64_t>(bsegs, std::max<uint64_t>(1, batch_part_bytes() / (4ull * n_tokens * m.n_out)));
@@ -622,9 +623,9 @@ void GpuModel::matmul(Program &p, const Matrix &m, const Vec &x, const Buffer &y
                 // Two rows per lane for the formats that have the code for it (matvec_q.comp, ROWS;
                 // GFX_ROWS=1 turns it off, GFX_ROWS_TILES limits it to some tile sizes).
                 uint32_t rpl = 1;
-                if (strstr("q4_k q5_k q6_k q8_0 iq4_xs", m.fmt->kernel + 7) && !(getenv("GFX_ROWS") && atoi(getenv("GFX_ROWS")) == 1)) {
-                    const char *tl = getenv("GFX_ROWS_TILES");
-                    const uint32_t rmin = getenv("GFX_ROWS_MIN") ? (uint32_t)atoi(getenv("GFX_ROWS_MIN")) : k_rows2_min;
+                if (strstr("q4_k q5_k q6_k q8_0 iq4_xs", m.fmt->kernel + 7) && !(env(Env::ROWS) && atoi(env(Env::ROWS)) == 1)) {
+                    const char *tl = env(Env::ROWS_TILES);
+                    const uint32_t rmin = env(Env::ROWS_MIN) ? (uint32_t)atoi(env(Env::ROWS_MIN)) : k_rows2_min;
                     if (rows >= rmin && (!tl || strstr(tl, (" " + std::to_string(T) + " ").c_str()))) rpl = 2;
                 }
                 if (rpl > 1) kernel = batched_kernel + "_r2" + (m.fmt->kernel + 6);
@@ -773,7 +774,7 @@ Program &GpuModel::program(int n_tokens, bool all_logits, uint32_t attn_subs, bo
     const uint32_t wq = N == 1 ? wave_single() : 0;
     const Pipeline *p_norm = dev_.pipeline("norm"), *p_soft = dev_.pipeline("attn_soft", {}, wq);
     // A single query has kernels of its own, whose weights and query come through the scalar path.
-    const std::string one = N == 1 && !getenv("GFX_ATTN_OLD") ? "1" : "", k8 = kv8_ ? "_kv8" : "";
+    const std::string one = N == 1 && !env(Env::ATTN_OLD) ? "1" : "", k8 = kv8_ ? "_kv8" : "";
     const Pipeline *p_score = dev_.pipeline("attn_score" + one + k8, {G}, wq);
     const Pipeline *p_vsum = dev_.pipeline("attn_vsum" + one + k8, {(uint32_t)(kv8_ ? hd / 4 : hd / 2), G}, wq);
     const Pipeline *p_combine = dev_.pipeline("attn_combine", {(uint32_t)hd});
@@ -789,11 +790,11 @@ Program &GpuModel::program(int n_tokens, bool all_logits, uint32_t attn_subs, bo
     const uint64_t n16 = (N + k_wmma_tile - 1) / k_wmma_tile * k_wmma_tile;
     p.copy(embd_.sub(0, 4ull * N * n), a.x.sub(0, 4ull * N * n));
     // Normalise `groups` spans of `len` elements into y, with its 16-element block sums.
-    seg_ = !getenv("GFX_NO_SEG");
+    seg_ = !env(Env::NO_SEG);
     watch_sums(p);
     // Returns whether it also wrote y in half precision (asked for with `half`).
     auto norm = [&](const Buffer &xin, const Buffer &add, const Buffer &w, const Buffer &gt, const Vec &y, uint32_t len, uint32_t groups, bool half = false) {
-        if (len % 16 == 0 && len <= 8192 && !gt.valid() && !getenv("GFX_NORM_OLD")) {
+        if (len % 16 == 0 && len <= 8192 && !gt.valid() && !env(Env::NORM_OLD)) {
             // A product still waiting for its partial results to be summed is summed by the norm itself.
             half = half && y.h.valid();
             struct { uint32_t n, segs, seg_stride; float eps; uint32_t flags; } pc{len, add.valid() ? 1u : 0u, 0, d_.norm_eps, half ? 1u : 0u};
@@ -819,7 +820,7 @@ Program &GpuModel::program(int n_tokens, bool all_logits, uint32_t attn_subs, bo
         p.label("norm");
         if (!norm(a.x, il > 0 ? a.a : Buffer{}, l.attn_norm, Buffer{}, a.h, n, N, halves) && halves) to_half(p, a.h, n, n16);
         if (l.recurrent) {
-            const bool dn_reg = S == 128 && !getenv("GFX_DN_OLD");   // the kernels that keep the state in registers
+            const bool dn_reg = S == 128 && !env(Env::DN_OLD);   // the kernels that keep the state in registers
             // A guess (eval_guess): what this layer feeds its state update goes to buffers of its
             // own instead of the shared scratch, so the update can be done again for fewer tokens.
             const bool keep = all_logits && dn_reg && l.g_qkv.valid();
@@ -832,7 +833,7 @@ Program &GpuModel::program(int n_tokens, bool all_logits, uint32_t attn_subs, bo
             // gates' included (a few values each; a guess keeps them in buffers of its own, summed).
             const Parts pm = keep ? Parts{b_mixed, 1, 0} : take_parts(b_mixed), pz = dn_reg ? take_parts(a.z) : Parts{a.z, 1, 0};
             Parts pal{b_alpha, 1, 0}, pbe{b_beta, 1, 0};
-            if (dn_reg && !keep && !getenv("GFX_DN_GATE_PSUM")) {
+            if (dn_reg && !keep && !env(Env::DN_GATE_PSUM)) {
                 auto pending = [&](const Buffer &y) -> const PendingSum * { for (const PendingSum &ps : sums_) if (ps.y.handle == y.handle && ps.y.offset == y.offset) return &ps; return nullptr; };
                 const PendingSum *sa = pending(b_alpha), *sb = pending(b_beta);
                 if (sa && sb && sa->segs == sb->segs && sa->stride == sb->stride && sa->segs <= 256) { pal = take_parts(b_alpha); pbe = take_parts(b_beta); }
@@ -890,7 +891,7 @@ Program &GpuModel::program(int n_tokens, bool all_logits, uint32_t attn_subs, bo
                 p.dispatch(p_soft, {R(ctl_), W(a.scores), W(a.zsum)}, &pf, sizeof pf, nh, nb);
                 PcVsum pv{(uint32_t)hd, (uint32_t)nh, (uint32_t)nkv, stride_, page_, part_stride_, q0};
                 // Stress aid: GFX_VSUM_REPEAT=n runs this step n times (see the note on scalar loads in attn_vsum.comp).
-                for (int rep = 0, reps = getenv("GFX_VSUM_REPEAT") ? atoi(getenv("GFX_VSUM_REPEAT")) : 1; rep < reps; rep++)
+                for (int rep = 0, reps = env(Env::VSUM_REPEAT) ? atoi(env(Env::VSUM_REPEAT)) : 1; rep < reps; rep++)
                     p.dispatch_indirect(p_vsum, {R(l.vc), R(a.scores), R(ctl_), W(a.part), R(pt_)}, &pv, sizeof pv, ind_.sub(32ull * sub + 16, 12));
                 PcCombine pcb{(uint32_t)hd, (uint32_t)nh, page_, d_.q_has_gate ? 1u : 0u, part_stride_, q0, 0};
                 p.dispatch(p_combine, {R(a.part), R(a.zsum), R(a.gate), R(ctl_), W(a.mix.v), W(a.mix.s)}, &pcb, sizeof pcb, nh, nb);
@@ -1021,7 +1022,7 @@ void GpuModel::eval_batch(const int32_t *tokens, int n, bool all_logits, bool no
             memcpy(w, c, sizeof c);
         }
     }
-    if (getenv("GFX_TRACE")) { fprintf(stderr, "[batch of %d at position %u]\n", n, pos0); fflush(stderr); }
+    if (env(Env::TRACE)) { fprintf(stderr, "[batch of %d at position %u]\n", n, pos0); fflush(stderr); }
     program(n, all_logits, attn_subs, no_logits).run();
     seqs_[active_].len += n;
 }
@@ -1085,7 +1086,7 @@ int GpuModel::eval_guess(const int32_t *tokens, int n, const std::function<int32
                 off += b.size;
             }
             shadow_save_->finish(); shadow_load_->finish();
-            if (d_.dn_head_dim == 128 && !getenv("GFX_DN_OLD") && !getenv("GFX_GUESS_REDO"))
+            if (d_.dn_head_dim == 128 && !env(Env::DN_OLD) && !env(Env::GUESS_REDO))
                 for (Layer &l : layers_) if (l.recurrent) {
                     const uint64_t per_token = 4ull * guess_max();
                     l.g_mixed = dev_.alloc(per_token * d_.dn_conv_dim()); l.g_qkv = dev_.alloc(per_token * d_.dn_conv_dim());

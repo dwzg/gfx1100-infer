@@ -100,7 +100,6 @@ class InklingRef {
     Vec layer(int slot, int ip, const Vec &in, std::vector<Vec> &blocks, const Vec *messages);
     void eval_one(int32_t token);
 
-    const GGUF &g_;
     InklingDesc d_;
     int n_ctx_, n_past_ = 0;
     std::unique_ptr<ThreadPool> pool_;
