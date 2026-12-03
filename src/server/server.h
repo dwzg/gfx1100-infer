@@ -27,6 +27,7 @@ struct ServerOptions {
     bool log_prompts = false;         // write every prompt and reply to stderr
     std::string dump_dir;             // if set, every /v1/messages request body is written there (for debugging a client)
     ContextCache::Options cache;
+    int lookup = 4;                   // speculative decoding: guess the next tokens where the last `lookup` repeat something in the context (0: off)
 };
 
 // Serves until interrupted (SIGINT / SIGTERM). Returns a process exit code.

@@ -1,0 +1,68 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+// Softmax over the scores of one query head for a batch on the matrix instructions (Inkling,
+// sliding-window layers): what attn_soft.comp (HALF_OUT) is for the other model, with this
+// model's parts. The scores come unscaled from attn_score_w.comp (RING), one per place of the
+// ring; here they are scaled, the position bias for the distance is added (ink_prep's table,
+// which has the sink's logit subtracted), and a sink with logit zero takes part. Written:
+// exp(score - max) in half precision for attn_vsum_w.comp (RING), and 1 / sum.
+// One workgroup per (head, query). Its lanes walk positions, not places: from 32 past the
+// query back to 32 before its window, which is every place the value sum of the query's tile
+// of 16 reads (the positions of the tile's other queries and the rest of its steps of 16
+// places); outside the query's own window the weight written is zero. The place of a position
+// is found by counting back from the query's. (The first version walked the whole ring, 3,072
+// places for batches of 2,048 with a division per place to find its position: 144 us per call
+// on a 7900 XTX, a twelfth of such a batch.)
+#include "common.glsl"
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+layout(local_size_x = 256) in;
+layout(binding = 0) readonly buffer BCTL { uint pos; } ctl;
+layout(binding = 1) readonly buffer BSC { float sc[]; };      // [query][head][ring]
+layout(binding = 2) writeonly buffer BZ { float z[]; };
+layout(binding = 3) writeonly buffer BSH { float16_t sh[]; }; // [query][head][ring]
+layout(binding = 4) readonly buffer BT { float table[]; };    // [token][head][extent + 1]
+layout(push_constant) uniform PC { uint ring; uint nh; uint tq0; float scale; uint extent; uint window; uint n_batch; } pc;   // window + 64 <= ring, window <= 4032
+shared float red[2][8];
+void main() {
+    uint h = gl_WorkGroupID.x, lq = gl_WorkGroupID.y, tq = pc.tq0 + lq, lid = gl_LocalInvocationID.x;
+    uint sb = (lq * pc.nh + h) * pc.ring, tb = (tq * pc.nh + h) * (pc.extent + 1u), pq = ctl.pos + tq;
+    uint span = pc.window + 64u, nk = (span + 255u) / 256u, x0 = pq % pc.ring + 32u + 2u * pc.ring;
+    float s[16];
+    uint pl[16];
+    float mx = -3.0e38;
+    // four positions per step, their loads issued together
+    for (uint k0 = 0u; k0 < 16u; k0 += 4u) {
+        if (k0 >= nk) { for (uint k = k0; k < k0 + 4u; k++) { s[k] = -3.0e38; pl[k] = 0u; } continue; }
+        for (uint k = k0; k < k0 + 4u; k++) {
+            uint j = lid + 256u * k;                 // position pq + 32 - j
+            uint x = x0 - min(j, span);
+            x -= x >= pc.ring ? pc.ring : 0u; x -= x >= pc.ring ? pc.ring : 0u; x -= x >= pc.ring ? pc.ring : 0u;
+            pl[k] = x;
+            bool ok = j >= 32u && j - 32u < pc.window && j <= pq + 32u;
+            float v = pc.scale * sc[sb + x] + table[tb + min(max(j, 32u) - 32u, pc.extent)];
+            s[k] = ok ? v : -3.0e38;
+            mx = max(mx, s[k]);
+        }
+    }
+    mx = subgroupMax(mx);
+    if (gl_SubgroupInvocationID == 0u) red[0][gl_SubgroupID] = mx;
+    barrier();
+    for (uint g = 0u; g < gl_NumSubgroups; g++) mx = max(mx, red[0][g]);
+    mx = max(mx, 0.0);                     // the sink
+    float sum = 0.0;
+    for (uint k = 0u; k < 16u; k++) {
+        uint j = lid + 256u * k;
+        float e = s[k] > -1.0e38 ? exp(s[k] - mx) : 0.0;
+        if (j < span && j <= pq + 32u) sh[sb + pl[k]] = float16_t(e);
+        sum += e;
+    }
+    sum = subgroupAdd(sum);
+    if (gl_SubgroupInvocationID == 0u) red[1][gl_SubgroupID] = sum;
+    barrier();
+    if (lid == 0u) {
+        float t = exp(-mx);
+        for (uint g = 0u; g < gl_NumSubgroups; g++) t += red[1][g];
+        z[tq * pc.nh + h] = 1.0 / t;
+    }
+}

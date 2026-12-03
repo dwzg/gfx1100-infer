@@ -369,7 +369,14 @@ InklingRef::Vec InklingRef::layer(int slot, int ip, const Vec &in, std::vector<V
     Vec pick(ne);
     for (int e = 0; e < ne; e++) { probs[e] = sigmoid(probs[e]); pick[e] = probs[e] + (rb ? rb[e] : 0.0f); }
     std::partial_sort(order.begin(), order.begin() + used, order.end(), [&](int x, int y) { return pick[x] > pick[y] || (pick[x] == pick[y] && x < y); });
+    // How close the choice was: the gap between the last expert taken and the first one left out.
+    if (used < ne) {
+        std::nth_element(order.begin() + used, order.begin() + used, order.end(), [&](int x, int y) { return pick[x] > pick[y]; });
+        const float gap = pick[order[used - 1]] - pick[order[used]];
+        if (gap < closest_gap_) { closest_gap_ = gap; closest_slot_ = slot; }
+    }
     order.resize(used);
+    if (!forced_.empty()) order = forced_[slot];
     experts_[slot] = order;
     float wsum = 0;
     for (int e : order) wsum += probs[e];
@@ -447,7 +454,7 @@ void InklingRef::eval_one(int32_t token) {
 
 const std::vector<float> &InklingRef::eval(const int32_t *tokens, int n) {
     if (n <= 0) throw std::runtime_error("eval needs at least one token");
-    for (int i = 0; i < n; i++) eval_one(tokens[i]);
+    for (int i = 0; i < n; i++) { eval_one(tokens[i]); forced_.clear(); }
     return logits_;
 }
 

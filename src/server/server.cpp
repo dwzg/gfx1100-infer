@@ -22,6 +22,7 @@
 #include <thread>
 #include <unordered_map>
 
+#include "core/lookup.h"
 #include "core/tokenizer.h"
 #include "engine/gpu_model.h"
 #include "reply.h"
@@ -418,19 +419,48 @@ class Service {
 
             const Clock::time_point t1 = Clock::now();
             bool complete = false;
-            while (!cancelled) {
-                if (n_out >= max_tokens) { stop_reason = "max_tokens"; break; }
-                const int32_t token = sampler.sample(cache_.logits().data(), (int)cache_.logits().size());
-                if (tok_.is_eog(token)) { complete = true; break; }
+            const int nv = (int)cache_.logits().size();
+            // Sample the next token from its logits and do everything with it except give it to
+            // the engine. Negative: the reply ends here, the token (if any) is not to be evaluated.
+            auto step = [&](const float *logits) -> int32_t {
+                if (cancelled) return -1;
+                if (n_out >= max_tokens) { stop_reason = "max_tokens"; return -1; }
+                const int32_t token = sampler.sample(logits, nv);
+                if (tok_.is_eog(token)) { complete = true; return -1; }
                 n_out++;
                 raw.push_back(token);
                 parser.feed(tok_.piece(token), events);
                 deliver();
-                if (parser.stopped()) { stop_reason = "stop_sequence"; stop_sequence = parser.stop_sequence(); break; }
-                if (gone()) { cancelled = true; break; }
+                if (parser.stopped()) { stop_reason = "stop_sequence"; stop_sequence = parser.stop_sequence(); return -1; }
+                if (gone()) { cancelled = true; return -1; }
                 if (stream) es.ping_if_quiet();
-                if (!cache_.push(token)) { stop_reason = "max_tokens"; break; }   // the context is full
+                return token;
+            };
+            // Speculative decoding by lookup (core/lookup.h): where the reply repeats something in
+            // the context, the tokens that followed there are checked together with the certain
+            // one. step() sees every token in the same order either way.
+            Lookup lookup(opt_.lookup);
+            const bool guessing = opt_.lookup > 0;
+            if (guessing) for (int32_t t : b.ids) lookup.push(t);
+            int run_len = 4, n_guesses = 0, n_guessed = 0, n_right = 0;
+            std::vector<int32_t> followed;
+            for (int32_t token = step(cache_.logits().data()); token >= 0;) {
+                int32_t group[16] = {token};
+                int n = 1;
+                if (guessing) {
+                    n += lookup.guess(token, group + 1, run_len - 1);
+                    for (int i = 1; i < n; i++) if (tok_.is_eog(group[i])) { n = i; break; }
+                    lookup.push(token);
+                }
+                followed.clear();
+                if (!cache_.push_guess(group, n, step, followed)) { stop_reason = "max_tokens"; break; }   // the context is full
+                const int kept = (int)followed.size();
+                if (n > 1) { n_guesses++; n_guessed += n - 1; n_right += kept - 1; lookup.result(kept - 1, n - 1); }
+                for (int i = 1; i < kept; i++) lookup.push(group[i]);
+                run_len = n > 1 && kept == n ? std::min(2 * run_len, 16) : 4;   // 4, 8, 16 while the guesses hold (the engine takes up to GpuModel::guess_max)
+                token = followed.back();
             }
+            if (n_guesses) logf("lookup: %d guesses of %d tokens in all, %d right", n_guesses, n_guessed, n_right);
             t_gen = seconds_since(t1);
             parser.finish(complete, events);
             deliver();

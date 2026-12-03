@@ -1,0 +1,19 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+// The half-precision inputs of a batch's expert products on the matrix instructions (Inkling):
+// those read their inputs as tiles of 16 rows a fixed stride apart, so every place of such a tile
+// gets a copy of its token's row (ink_group.comp says which token; a place nothing was put in
+// has whatever was there before, and what comes of it is not read). One workgroup per 512
+// values and place, dispatched indirectly.
+#include "common.glsl"
+layout(local_size_x = 64) in;
+layout(binding = 0) readonly buffer BX { uvec4 xh[]; };       // [token][stride]: eight halves per element
+layout(binding = 1) readonly buffer BP { uint tok[]; };       // [place]
+layout(binding = 2) writeonly buffer BG { uvec4 xg[]; };      // [place][stride]
+layout(push_constant) uniform PC { uint n; uint stride; uint n_tokens; } pc;   // in elements of eight halves
+void main() {
+    uint i = gl_GlobalInvocationID.x, q = gl_WorkGroupID.y;
+    if (i >= pc.n) return;
+    uint t = min(tok[q], pc.n_tokens - 1u);
+    xg[q * pc.stride + i] = xh[t * pc.stride + i];
+}

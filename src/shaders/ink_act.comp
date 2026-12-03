@@ -1,0 +1,30 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+// The experts' activation for a batch (Inkling): from the gate and up halves of a (tile, token)
+// place, stored with their rows interleaved (gate 0, up 0, gate 1, ...), to
+//   act = beta * tanh(gate / beta) * sigmoid(gate) * lb * tanh(up / lb)      (lb <= 0: times up)
+// and its sums over blocks of 16, for the product with the experts' down matrices. One lane per
+// element, one workgroup per 64 elements and place (dispatched indirectly, see ink_group.comp).
+// With h_stride != 0 a half-precision copy is written as well, rows that far apart: the input
+// of the down product on the matrix instructions.
+#include "common.glsl"
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_clustered : require
+layout(local_size_x = 64) in;
+layout(binding = 0) readonly buffer BY { vec2 gu[]; };        // [place][n_ff]: (gate, up)
+layout(binding = 1) writeonly buffer BA { float act[]; };     // [place][n_ff]
+layout(binding = 2) writeonly buffer BS { float acts[]; };    // [place][n_ff / 16]
+layout(binding = 3) writeonly buffer BH { float16_t acth[]; };   // [place][h_stride]
+layout(push_constant) uniform PC { uint n_ff; float beta; float lb; uint h_stride; } pc;   // n_ff: a multiple of 16
+void main() {
+    uint i = gl_GlobalInvocationID.x, q = gl_WorkGroupID.y;
+    bool on = i < pc.n_ff;
+    vec2 v = gu[q * pc.n_ff + (on ? i : 0u)];
+    float a = on ? pc.beta * tanh(v.x / pc.beta) * sigmoid(v.x) * (pc.lb > 0.0 ? pc.lb * tanh(v.y / pc.lb) : v.y) : 0.0;
+    float b = subgroupClusteredAdd(a, 16u);
+    if (!on) return;
+    act[q * pc.n_ff + i] = a;
+    if (pc.h_stride != 0u) acth[q * pc.h_stride + i] = float16_t(clamp(a, -65504.0, 65504.0));
+    if ((i & 15u) == 0u) acts[(q * pc.n_ff + i) >> 4] = b;
+}

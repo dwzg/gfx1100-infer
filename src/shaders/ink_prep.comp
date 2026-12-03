@@ -10,8 +10,11 @@
 //             table[e] = dot(bias[e], r) - sink for e < extent, and -sink for e == extent
 //             (the last entry serves every distance past the table)
 // The cache position is found through the page table, or (flag 2) is the position modulo the
-// size of a ring that only keeps a sliding window.
+// size of a ring that only keeps a sliding window. Flag 4 (a batch): the table is left to
+// ink_table.comp, and the relative vector is written out for it.
 #include "common.glsl"
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
 layout(local_size_x_id = 0) in;   // = head_dim
 layout(binding = 0) readonly buffer BQF { float qraw[]; };
 layout(binding = 1) readonly buffer BKR { float kraw[]; };
@@ -27,6 +30,7 @@ layout(binding = 10) writeonly buffer BVC { uint vc[]; };
 layout(binding = 11) readonly buffer BPT { uint pt[]; };
 layout(binding = 12) readonly buffer BB { float bias[]; };    // [extent][nr]
 layout(binding = 13) readonly buffer BS { float sink[]; };    // [token][head]
+layout(binding = 14) writeonly buffer BRV { float relv[]; };  // [token][head][nr]
 #ifdef KV8
 shared int sq[gl_WorkGroupSize.x];
 #endif
@@ -35,18 +39,7 @@ shared float sv[gl_WorkGroupSize.x];
 shared float red[gl_WorkGroupSize.x];
 shared float srel[gl_WorkGroupSize.x];
 
-// Sum of squares over the workgroup of each lane's v.
-float sumsq(float v) {
-    uint d = gl_LocalInvocationID.x;
-    red[d] = v * v;
-    barrier();
-    if (d == 0u) { float s = 0.0; for (uint i = 0u; i < pc.hd; i++) s += red[i]; red[0] = s; }
-    barrier();
-    float s = red[0];
-    barrier();
-    return s;
-}
-float clipped(float v, float limit) { return v * clamp(limit / (sqrt(sumsq(v)) + 1.0e-6), 0.0, 1.0); }
+shared vec4 sums4[32];   // per wave: the sums of squares of the query, relative, key and value elements
 
 #ifdef KV8
 // Quantise this lane's element with its 32-element block's scale. Returns the scale; the
@@ -72,21 +65,41 @@ void main() {
     uint pos = (pc.flags & 2u) != 0u ? lpos % pc.ring : (pt[lpos >> pc.page_shift] << pc.page_shift) | (lpos & ((1u << pc.page_shift) - 1u));
     bool has_q = g < pc.nh, has_kv = g < pc.nkv;
     float tau = (pc.flags & 1u) != 0u ? ctl.tau[2u * tk] : 1.0;
-    float qv = clipped(has_q ? qraw[(tk * pc.nh + g) * pc.hd + d] * qclip[g * pc.hd + d] : 0.0, pc.qk_clip);
+    // The four lengths over the head are found together: joined per wave, then through shared
+    // memory, one barrier. (One after the other, each with a lane adding up the head's values
+    // and three barriers, the kernel took 20 us on a 7900 XTX.)
+    uint kin = (tk * pc.nkv + g) * pc.hd + d;
+    float qv = has_q ? qraw[(tk * pc.nh + g) * pc.hd + d] * qclip[g * pc.hd + d] : 0.0;
+    float rv = has_q && d < pc.nr ? rraw[(tk * pc.nh + g) * pc.nr + d] * rclip[g * pc.nr + d] : 0.0;
+    float kv = has_kv ? kraw[kin] : 0.0, vv = has_kv ? vraw[kin] : 0.0;
+    vec4 sq4 = vec4(subgroupAdd(qv * qv), subgroupAdd(rv * rv), subgroupAdd(kv * kv), subgroupAdd(vv * vv));
+    if (gl_SubgroupInvocationID == 0u) sums4[gl_SubgroupID] = sq4;
+    barrier();
+    sq4 = vec4(0.0);
+    for (uint w = 0u; w < gl_NumSubgroups; w++) sq4 += sums4[w];
+    qv *= clamp(pc.qk_clip / (sqrt(sq4.x) + 1.0e-6), 0.0, 1.0);
+    rv *= clamp(pc.rel_clip / (sqrt(sq4.y) + 1.0e-6), 0.0, 1.0);
+    kv *= clamp(pc.qk_clip / (sqrt(sq4.z) + 1.0e-6), 0.0, 1.0);
+    vv *= inversesqrt(sq4.w / float(pc.hd) + pc.eps);
     if (has_q) q[(tk * pc.nh + g) * pc.hd + d] = qv * tau;
-    float rv = clipped(has_q && d < pc.nr ? rraw[(tk * pc.nh + g) * pc.nr + d] * rclip[g * pc.nr + d] : 0.0, pc.rel_clip);
+    if ((pc.flags & 4u) != 0u) {
+        if (has_q && d < pc.nr) relv[(tk * pc.nh + g) * pc.nr + d] = rv * tau;
+    } else {
     srel[d] = rv * tau;
     barrier();
-    if (has_q)
-        for (uint e = d; e <= pc.extent; e += pc.hd) {
-            float v = 0.0;
-            if (e < pc.extent) for (uint k = 0u; k < pc.nr; k++) v += bias[e * pc.nr + k] * srel[k];
-            table[(tk * pc.nh + g) * (pc.extent + 1u) + e] = v - sink[tk * pc.nh + g];
-        }
-    uint kin = (tk * pc.nkv + g) * pc.hd + d;
-    float kv = clipped(has_kv ? kraw[kin] : 0.0, pc.qk_clip);
-    float vv = has_kv ? vraw[kin] : 0.0;
-    vv *= inversesqrt(sumsq(vv) / float(pc.hd) + pc.eps);
+    if (has_q) {
+        // four entries of the table per step, their loads issued together; an entry past the end
+        // reads the last one's place and is dropped
+        float sk = sink[tk * pc.nh + g];
+        for (uint e = d; e <= pc.extent; e += 4u * pc.hd)
+            for (uint j = 0u; j < 4u; j++) {
+                uint ej = e + j * pc.hd, ec = min(ej, pc.extent - 1u);
+                float v = 0.0;
+                for (uint k = 0u; k < pc.nr; k++) v += bias[ec * pc.nr + k] * srel[k];
+                if (ej <= pc.extent) table[(tk * pc.nh + g) * (pc.extent + 1u) + ej] = (ej < pc.extent ? v : 0.0) - sk;
+            }
+    }
+    }
 #ifdef KV8
     uint pk = pc.hd / 4u + pc.hd / 64u, vrow = pos * pc.nkv * pk + g * pk;
     quantise8(kv);

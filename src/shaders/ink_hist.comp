@@ -1,0 +1,22 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+// The convolutions' histories of a cache slot after only the first `kept` tokens of a guess
+// (Inkling, eval_guess): a guess that was wrong from some token on has left the histories of all
+// its tokens behind. The history after `kept` tokens is the inputs of the last nh of them, from
+// what the convolutions saw (ink_conv.comp, flag 32) or, further back, from the history before
+// the guess. One lane per channel of the slot.
+#include "common.glsl"
+layout(local_size_x = 64) in;
+layout(binding = 0) readonly buffer BS { float saved[]; };    // [token][n_ch]: the convolutions' inputs of the guess
+layout(binding = 1) readonly buffer BH0 { float old[]; };     // [channel][nh]: the history before the guess
+layout(binding = 2) writeonly buffer BH { float hist[]; };    // [channel][nh]
+layout(binding = 3) readonly buffer BK { uint kept; } k;
+layout(push_constant) uniform PC { uint n_ch; uint nh; } pc;  // nh <= 7
+void main() {
+    uint c = gl_GlobalInvocationID.x;
+    if (c >= pc.n_ch) return;
+    for (uint i = 0u; i < pc.nh; i++) {
+        int t = int(k.kept) - int(pc.nh) + int(i);
+        hist[c * pc.nh + i] = t >= 0 ? saved[uint(t) * pc.n_ch + c] : old[c * pc.nh + uint(int(pc.nh) + t)];
+    }
+}

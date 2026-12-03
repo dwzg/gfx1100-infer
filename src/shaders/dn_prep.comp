@@ -1,32 +1,44 @@
 #version 460
 #extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
 // Linear-attention input stage. One workgroup per (head-sized block of channels, token), one lane
 // per channel: causal depthwise convolution over the last KW projections, SiLU, and L2
 // normalisation of the query and key blocks (the first n_norm blocks).
-// The projections before the batch come from `hist`; dn_hist updates it afterwards.
+// The projections before the batch come from `hist`. flags 1 (a single token only): this kernel
+// also moves the history on; otherwise dn_hist does that afterwards.
+// The projections may still be the partial results of a product whose columns were split over
+// workgroups (segs > 1, `stride` elements apart); they are added up here.
 #include "common.glsl"
 layout(local_size_x_id = 0) in;   // = head_dim
 layout(binding = 0) readonly buffer BM { float mixed[]; };   // [token][channel]
-layout(binding = 1) readonly buffer BH { float hist[]; };    // [channel][KW-1], oldest first
+layout(binding = 1) buffer BH { float hist[]; };             // [channel][KW-1], oldest first
 layout(binding = 2) readonly buffer BCW { float cw[]; };     // [channel][KW]
 layout(binding = 3) writeonly buffer BO { float o[]; };      // [token][channel]
-layout(push_constant) uniform PC { uint n_norm; uint kw; float eps; uint c_total; } pc;
-shared float red[gl_WorkGroupSize.x];
+layout(push_constant) uniform PC { uint n_norm; uint kw; float eps; uint c_total; uint segs; uint stride; uint flags; } pc;
+shared float red[32];             // one partial sum per wave
 
 void main() {
     uint blk = gl_WorkGroupID.x, tk = gl_WorkGroupID.y, lid = gl_LocalInvocationID.x, S = gl_WorkGroupSize.x;
     uint c = blk * S + lid, hw = pc.kw - 1u;
-    float s = 0.0;
+    float s = 0.0, tap[8];
     for (uint i = 0u; i < pc.kw; i++) {
         // tap i reads the projection of token tk - hw + i
-        float v = tk + i >= hw ? mixed[(tk + i - hw) * pc.c_total + c] : hist[c * hw + tk + i];
+        float v = 0.0;
+        if (tk + i >= hw) { uint e = (tk + i - hw) * pc.c_total + c; for (uint g = 0u; g < pc.segs; g++) v += mixed[g * pc.stride + e]; }
+        else v = hist[c * hw + tk + i];
+        tap[i] = v;
         s += v * cw[c * pc.kw + i];
     }
+    if ((pc.flags & 1u) != 0u) for (uint i = 0u; i < hw; i++) hist[c * hw + i] = tap[i + 1u];
     float v = silu(s);
-    red[lid] = v * v;
-    barrier();
-    if (lid == 0u) { float t = 0.0; for (uint i = 0u; i < S; i++) t += red[i]; red[0] = t; }
-    barrier();
-    if (blk < pc.n_norm) v *= inversesqrt(red[0] + pc.eps);
+    if (blk < pc.n_norm) {
+        float part = subgroupAdd(v * v);
+        if (gl_SubgroupInvocationID == 0u) red[gl_SubgroupID] = part;
+        barrier();
+        float t = 0.0;
+        for (uint i = 0u; i < gl_NumSubgroups; i++) t += red[i];
+        v *= inversesqrt(t + pc.eps);
+    }
     o[tk * pc.c_total + c] = v;
 }

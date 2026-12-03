@@ -31,6 +31,7 @@ const uint32_t *pack_table(const PackFormat &f, uint32_t *count);
 // Transcode rows [row0, row0 + rows) of a matrix with n_in columns into the plane-major layout.
 // `rows_pad` (>= rows, a multiple of 64) is the plane stride; padding rows are zero.
 // out must hold (n_in / sb_cols) * sb_words * rows_pad words.
-void pack_rows(const PackFormat &f, const uint8_t *src, uint32_t n_in, uint64_t row0, uint32_t rows, uint32_t rows_pad, uint32_t *out);
+// Returns the sum of the words written (for Device::upload_staged).
+uint32_t pack_rows(const PackFormat &f, const uint8_t *src, uint32_t n_in, uint64_t row0, uint32_t rows, uint32_t rows_pad, uint32_t *out);
 
 }  // namespace gfx

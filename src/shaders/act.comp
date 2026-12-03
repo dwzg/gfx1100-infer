@@ -1,0 +1,57 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+// Feed-forward activation: act = silu(g) * u. One lane per block of 16 elements, which issues all
+// of its loads before it computes (a loop over the elements waits for memory once per element:
+// 10 ms of a 130 ms batch of 128 tokens for a 27B model, against 2 for this).
+// PAIRED: g and u alternate in one buffer (g0, u0, g1, u1, ...), as a matrix that holds the gate
+// and up projections with their rows interleaved produces them.
+// The inputs may still be the partial results of a product whose columns were split over
+// workgroups (segs > 1, `stride` elements apart); they are added up here instead of in a step of
+// their own. Outputs, by flags: 1 = act and its sums over blocks of 16 (for the portable
+// kernels), 2 = act in half precision (for the matrix-instruction kernels).
+#include "common.glsl"
+layout(local_size_x = 64) in;
+layout(binding = 0) readonly buffer BG { vec4 g[]; };
+layout(binding = 1) readonly buffer BU { vec4 u[]; };
+layout(binding = 2) writeonly buffer BY { vec4 y[]; };
+layout(binding = 3) writeonly buffer BYS { float ys[]; };
+layout(binding = 4) writeonly buffer BYH { uvec4 yh[]; };   // eight halves per element
+layout(push_constant) uniform PC { uint n; uint flags; uint g_segs; uint g_stride; uint u_segs; uint u_stride; uint row; } pc;   // row: elements per token
+vec4 silu4(vec4 x) { return x / (1.0 + exp(-x)); }
+uvec2 halves(vec4 v) { v = clamp(v, vec4(-65504.0), vec4(65504.0)); return uvec2(packHalf2x16(v.xy), packHalf2x16(v.zw)); }
+void main() {
+    uint blk = gl_GlobalInvocationID.x;
+    if (16u * blk >= pc.n) return;
+    vec4 G[4], U[4];
+#ifdef PAIRED
+    vec4 p[8];
+    for (uint k = 0u; k < 8u; k++) p[k] = g[8u * blk + k];
+    for (uint s = 1u; s < pc.g_segs; s++) {
+        uint o = s * (pc.g_stride >> 2) + 8u * blk;
+        for (uint k = 0u; k < 8u; k++) p[k] += g[o + k];
+    }
+    for (uint k = 0u; k < 4u; k++) { G[k] = vec4(p[2u * k].xz, p[2u * k + 1u].xz); U[k] = vec4(p[2u * k].yw, p[2u * k + 1u].yw); }
+#else
+    for (uint k = 0u; k < 4u; k++) { G[k] = g[4u * blk + k]; U[k] = u[4u * blk + k]; }
+    for (uint s = 1u; s < pc.g_segs; s++) {
+        uint o = s * (pc.g_stride >> 2) + 4u * blk;
+        for (uint k = 0u; k < 4u; k++) G[k] += g[o + k];
+    }
+    for (uint s = 1u; s < pc.u_segs; s++) {
+        uint o = s * (pc.u_stride >> 2) + 4u * blk;
+        for (uint k = 0u; k < 4u; k++) U[k] += u[o + k];
+    }
+#endif
+    vec4 v[4];
+    for (uint k = 0u; k < 4u; k++) v[k] = silu4(G[k]) * U[k];
+    if ((pc.flags & 1u) != 0u) {
+        for (uint k = 0u; k < 4u; k++) y[4u * blk + k] = v[k];
+        vec4 t = v[0] + v[1] + v[2] + v[3];
+        ys[blk] = t.x + t.y + t.z + t.w;
+    }
+    if ((pc.flags & 2u) != 0u) {
+        uint hb = 2u * blk + ((16u * blk) / pc.row) * (H_PAD >> 3);   // each token's row is followed by H_PAD unused elements
+        yh[hb] = uvec4(halves(v[0]), halves(v[1]));
+        yh[hb + 1u] = uvec4(halves(v[2]), halves(v[3]));
+    }
+}

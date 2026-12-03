@@ -1,0 +1,36 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+// The position bias by distance for the tokens of a batch (Inkling): for every head of a token
+//   table[e] = dot(bias[e], r) - sink for e < extent, and -sink for e == extent,
+// with r the head's relative vector as ink_prep.comp left it (flag 4). One lane per distance,
+// one workgroup per 64 distances and token: a lane loads its row of the bias once and multiplies
+// it into all the token's heads, whose vectors are the same for every lane and come through
+// the scalar path, four heads at a time. (In ink_prep.comp, a workgroup per head and token with
+// the vector read from shared memory for every product, the table was most of 1.4 ms per
+// layer for a batch of 2,048 on a 7900 XTX.)
+#include "common.glsl"
+layout(local_size_x = 64) in;
+layout(binding = 0) readonly buffer BB { vec4 bias[]; };      // [extent][16], four per element
+layout(binding = 1) readonly buffer BR { float relv[]; };     // [token][head][16]
+layout(binding = 2) readonly buffer BS { float sink[]; };     // [token][head]
+layout(binding = 3) writeonly buffer BT { float table[]; };   // [token][head][extent + 1]
+layout(push_constant) uniform PC { uint nh; uint extent; } pc;
+void main() {
+    uint e = gl_GlobalInvocationID.x, tk = gl_WorkGroupID.y;
+    if (e > pc.extent) return;
+    uint ec = min(e, pc.extent - 1u);
+    vec4 b0 = bias[ec * 4u], b1 = bias[ec * 4u + 1u], b2 = bias[ec * 4u + 2u], b3 = bias[ec * 4u + 3u];
+    for (uint h0 = 0u; h0 < pc.nh; h0 += 4u) {
+        float v[4], sk[4];
+        for (uint j = 0u; j < 4u; j++) {
+            uint h = min(h0 + j, pc.nh - 1u), r = (tk * pc.nh + h) * 16u;
+            v[j] = (b0.x * relv[r] + b0.y * relv[r + 1u] + b0.z * relv[r + 2u] + b0.w * relv[r + 3u])
+                 + (b1.x * relv[r + 4u] + b1.y * relv[r + 5u] + b1.z * relv[r + 6u] + b1.w * relv[r + 7u])
+                 + (b2.x * relv[r + 8u] + b2.y * relv[r + 9u] + b2.z * relv[r + 10u] + b2.w * relv[r + 11u])
+                 + (b3.x * relv[r + 12u] + b3.y * relv[r + 13u] + b3.z * relv[r + 14u] + b3.w * relv[r + 15u]);
+            sk[j] = sink[tk * pc.nh + h];
+        }
+        for (uint j = 0u; j < 4u; j++)
+            if (h0 + j < pc.nh) table[(tk * pc.nh + h0 + j) * (pc.extent + 1u) + e] = (e < pc.extent ? v[j] : 0.0) - sk[j];
+    }
+}

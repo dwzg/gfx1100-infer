@@ -8,7 +8,21 @@
 layout(local_size_x_id = 0) in;                  // data words per head row
 layout(constant_id = 1) const uint G = 1u;       // query heads per value head
 layout(binding = 0) readonly buffer BVC { uint vc[]; };
-layout(binding = 1) readonly buffer BSC { float sc[]; };    // exp(score - max), [query head][n_ctx]
+// `volatile` is deliberate, and so is not marking this buffer readonly. Without it the driver reads
+// the weights - the same for every lane - through the scalar path, six loads per iteration of the
+// loop below. On a 7900 XTX with RADV 26.3 that made the kernel hang about once in 300 to 1600
+// dispatches of a 64-query batch (the kernel driver then resets the GPU after 2 s; it never
+// happened with one query). With vector loads there was no hang in 47,000 dispatches. The cause is
+// not understood; GFX_VSUM_REPEAT and GFX_TRACE are what found it.
+// SCALAR_W (the build for a single query, attn_vsum1): the weights do go through the scalar path.
+// It hung only with many queries, on a card that was undervolted at the time, and it is what
+// lets this kernel run at the speed of the memory: 30,000 positions of 16 layers in 1.43 ms
+// instead of 1.89 (half-precision cache), 0.97 instead of 1.94 (8-bit cache).
+#ifdef SCALAR_W
+layout(binding = 1) readonly buffer BSC { vec4 sc[]; };
+#else
+layout(binding = 1) volatile buffer BSC { vec4 sc[]; };     // exp(score - max), [query head][n_ctx], read four positions at a time
+#endif
 layout(binding = 2) readonly buffer BCTL { uint pos; } ctl;
 layout(binding = 3) writeonly buffer BP { float part[]; };  // [segment][query head][hd]
 #ifndef RING
@@ -20,6 +34,17 @@ layout(push_constant) uniform PC { uint hd; uint nh; uint nkv; uint n_ctx; uint 
 #else
 #define VPW 2u
 #endif
+// Positions per step, their loads issued together. With scalar weights more of them pay: 8 for
+// the half-precision cache (1.67 ms with 4, 1.43 with 8, 1.52 with 16), 16 for the 8-bit cache
+// (1.73, 1.28, 0.97).
+#if defined(NP16)
+#define NP 16u
+#elif defined(NP8)
+#define NP 8u
+#else
+#define NP 4u
+#endif
+#define NV (NP / 4u)
 
 void main() {
     uint sg = gl_WorkGroupID.x, kvh = gl_WorkGroupID.y, lq = gl_WorkGroupID.z, tq = pc.tq0 + lq, w = gl_LocalInvocationID.x;
@@ -32,25 +57,40 @@ void main() {
 #endif
     float acc[G * VPW];
     for (uint i = 0u; i < G * VPW; i++) acc[i] = 0.0;
+    // Four positions per step, their loads issued together; a wave otherwise waits for memory once
+    // per position. Steps past the end read the last position again, with weight zero.
 #ifdef KV8
     uint pk = pc.hd / 4u + pc.hd / 64u, rv = pc.nkv * pk;
-    for (uint t = t0; t < t1; t++) {
-        uint rb = (c0 + t) * rv + kvh * pk;
-        int wv = int(vc[rb + w]);
-        float bs = unpackHalf2x16(vc[rb + pc.hd / 4u + (w >> 4)])[(w >> 3) & 1u];
-        vec4 v = vec4(float(bitfieldExtract(wv, 0, 8)), float(bitfieldExtract(wv, 8, 8)), float(bitfieldExtract(wv, 16, 8)), float(wv >> 24)) * bs;
-        for (uint g = 0u; g < G; g++) {
-            float p = sc[sb + g * pc.n_ctx + t];
-            acc[g * 4u] += p * v.x; acc[g * 4u + 1u] += p * v.y; acc[g * 4u + 2u] += p * v.z; acc[g * 4u + 3u] += p * v.w;
+    for (uint t = t0; t < t1; t += NP) {
+        int wv[NP]; uint ws[NP]; vec4 p[G * NV];
+        for (uint k = 0u; k < NP; k++) {
+            uint rb = (c0 + min(t + k, t1 - 1u)) * rv + kvh * pk;
+            wv[k] = int(vc[rb + w]);
+            ws[k] = vc[rb + pc.hd / 4u + (w >> 4)];
+        }
+        for (uint g = 0u; g < G; g++)
+            for (uint j = 0u; j < NV; j++)   // past the end the buffer holds anything, so select rather than multiply
+                p[g * NV + j] = mix(vec4(0.0), sc[(sb + g * pc.n_ctx + t + 4u * j) >> 2], lessThan(uvec4(t + 4u * j) + uvec4(0u, 1u, 2u, 3u), uvec4(t1)));
+        for (uint k = 0u; k < NP; k++) {
+            float bs = unpackHalf2x16(ws[k])[(w >> 3) & 1u];
+            vec4 v = vec4(float(bitfieldExtract(wv[k], 0, 8)), float(bitfieldExtract(wv[k], 8, 8)), float(bitfieldExtract(wv[k], 16, 8)), float(wv[k] >> 24)) * bs;
+            for (uint g = 0u; g < G; g++) {
+                float q = p[g * NV + (k >> 2)][k & 3u];
+                acc[g * 4u] += q * v.x; acc[g * 4u + 1u] += q * v.y; acc[g * 4u + 2u] += q * v.z; acc[g * 4u + 3u] += q * v.w;
+            }
         }
     }
 #else
     uint pk = pc.hd / 2u, rv = pc.nkv * pk;
-    for (uint t = t0; t < t1; t++) {
-        vec2 v = unpackHalf2x16(vc[(c0 + t) * rv + kvh * pk + w]);
-        for (uint g = 0u; g < G; g++) {
-            float p = sc[sb + g * pc.n_ctx + t];
-            acc[g * 2u] += p * v.x; acc[g * 2u + 1u] += p * v.y;
+    for (uint t = t0; t < t1; t += NP) {
+        uint wv[NP]; vec4 p[G * NV];
+        for (uint k = 0u; k < NP; k++) wv[k] = vc[(c0 + min(t + k, t1 - 1u)) * rv + kvh * pk + w];
+        for (uint g = 0u; g < G; g++)
+            for (uint j = 0u; j < NV; j++)   // past the end the buffer holds anything, so select rather than multiply
+                p[g * NV + j] = mix(vec4(0.0), sc[(sb + g * pc.n_ctx + t + 4u * j) >> 2], lessThan(uvec4(t + 4u * j) + uvec4(0u, 1u, 2u, 3u), uvec4(t1)));
+        for (uint k = 0u; k < NP; k++) {
+            vec2 v = unpackHalf2x16(wv[k]);
+            for (uint g = 0u; g < G; g++) { float q = p[g * NV + (k >> 2)][k & 3u]; acc[g * 2u] += q * v.x; acc[g * 2u + 1u] += q * v.y; }
         }
     }
 #endif

@@ -12,16 +12,28 @@ layout(binding = 3) readonly buffer BCTL { uint pos; } ctl;
 layout(binding = 4) writeonly buffer BMIX { float mix[]; };
 layout(binding = 5) writeonly buffer BMS { float mixs[]; };
 shared float sv[gl_WorkGroupSize.x];
+#ifdef HALF_OUT
+layout(binding = 6) writeonly buffer BMH { float16_t mixh[]; };   // mix in half precision as well, for the matrix-instruction kernels
+layout(binding = 7) readonly buffer BSB { uvec4 subs[]; };        // per sub-batch (pc.tq0 is its index then): first query, queries, -, size of a query's partial sums
+#define TQ0 subs[pc.tq0].x
+#define PST subs[pc.tq0].w
+#else
+#define TQ0 pc.tq0
+#define PST pc.part_stride
+#endif
 layout(push_constant) uniform PC { uint hd; uint nh; uint seg; uint flags; uint part_stride; uint tq0; uint n_seg; } pc;   // n_seg: 0 = as many as the position needs
 
 void main() {
-    uint h = gl_WorkGroupID.x, lq = gl_WorkGroupID.y, tq = pc.tq0 + lq, d = gl_LocalInvocationID.x;
+    uint h = gl_WorkGroupID.x, lq = gl_WorkGroupID.y, tq = TQ0 + lq, d = gl_LocalInvocationID.x;
     uint n_seg = pc.n_seg != 0u ? pc.n_seg : (ctl.pos + tq) / pc.seg + 1u, o = (tq * pc.nh + h) * pc.hd + d;
     float acc = 0.0;
-    for (uint sg = 0u; sg < n_seg; sg++) acc += part[lq * pc.part_stride + (sg * pc.nh + h) * pc.hd + d];
+    for (uint sg = 0u; sg < n_seg; sg++) acc += part[lq * PST + (sg * pc.nh + h) * pc.hd + d];
     acc *= z[tq * pc.nh + h];
     if ((pc.flags & 1u) != 0u) acc *= sigmoid(gate[o]);
     mix[o] = acc;
+#ifdef HALF_OUT
+    mixh[o + tq * H_PAD] = float16_t(clamp(acc, -65504.0, 65504.0));
+#endif
     sv[d] = acc;
     barrier();
     if ((d & 15u) == 0u) { float t = 0.0; for (uint i = 0u; i < 16u; i++) t += sv[d + i]; mixs[o >> 4] = t; }

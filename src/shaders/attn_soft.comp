@@ -2,39 +2,98 @@
 #extension GL_GOOGLE_include_directive : require
 // Softmax over the scores of one query head (one workgroup per head): replaces each score by
 // exp(score - max) and stores 1 / sum.
+// HALF_OUT (for attn_vsum_w.comp): the scores are scaled here, exp(score - max) goes to a second
+// buffer in half precision, and that is zero from the query's own position to the end of the
+// last 16-position tile of the batch of n_q queries.
+// TABLE (with HALF_OUT; Inkling's layers that attend to everything): a bias by the distance
+// between query and position is added to the scaled score, from ink_prep's table, which has the
+// sink's logit subtracted. SINK: a sink with logit zero takes part.
 #include "common.glsl"
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
 layout(local_size_x = 256) in;
 layout(binding = 0) readonly buffer BCTL { uint pos; } ctl;
 layout(binding = 1) buffer BSC { float sc[]; };
 layout(binding = 2) writeonly buffer BZ { float z[]; };
+#ifdef HALF_OUT
+layout(binding = 3) writeonly buffer BSH { float16_t sh[]; };
+layout(binding = 4) readonly buffer BSB { uvec4 subs[]; };   // per sub-batch: first query, queries, length of a score row (see attn_score_w.comp)
+#ifdef TABLE
+layout(binding = 5) readonly buffer BT { float table[]; };    // [token][head][extent + 1]
+layout(push_constant) uniform PC { uint nh; float scale; uint sub; uint extent; } pc;
+#define BIAS(u) table[tb + min(pq - (u), pc.extent)]
+#else
+layout(push_constant) uniform PC { uint nh; float scale; uint sub; } pc;
+#define BIAS(u) 0.0
+#endif
+#define SCALE pc.scale
+#define TQ0 subs[pc.sub].x
+#define N_Q subs[pc.sub].y
+#define ROW subs[pc.sub].z
+#else
 layout(push_constant) uniform PC { uint n_ctx; uint nh; uint tq0; } pc;
-shared float red[256];
+#define BIAS(u) 0.0
+#define SCALE 1.0
+#define TQ0 pc.tq0
+#define ROW pc.n_ctx
+#endif
+shared float red[2][8];   // per wave: the largest score, the sum
 
 void main() {
-    uint h = gl_WorkGroupID.x, lq = gl_WorkGroupID.y, tq = pc.tq0 + lq, lid = gl_LocalInvocationID.x, sb = (lq * pc.nh + h) * pc.n_ctx;
+    uint h = gl_WorkGroupID.x, lq = gl_WorkGroupID.y, tq = TQ0 + lq, lid = gl_LocalInvocationID.x, sb = (lq * pc.nh + h) * ROW;
 #ifdef RING
-    uint n_pos = pc.n_ctx;                 // every place of the ring (places outside the window score -inf)
+    uint n_pos = ROW;                      // every place of the ring (places outside the window score -inf)
 #else
     uint n_pos = ctl.pos + tq + 1u;
 #endif
+#ifdef TABLE
+    uint pq = ctl.pos + tq, tb = (tq * pc.nh + h) * (pc.extent + 1u);
+#endif
+    // A lane takes every 256th position, eight of them per step: the loads of a step are issued
+    // together instead of one waiting for the other (at 100,000 positions that is 49 round trips
+    // to memory per pass instead of 390). Steps past the end read the last position again.
     float mx = -3.0e38;
-    for (uint t = lid; t < n_pos; t += 256u) mx = max(mx, sc[sb + t]);
-    red[lid] = mx;
+    for (uint t = lid; t < n_pos; t += 2048u) {
+        float s8[8];
+        for (uint k = 0u; k < 8u; k++) { uint u = min(t + 256u * k, n_pos - 1u); s8[k] = SCALE * sc[sb + u] + BIAS(u); }
+        mx = max(max(max(mx, s8[0]), max(s8[1], s8[2])), max(max(s8[3], s8[4]), max(max(s8[5], s8[6]), s8[7])));
+    }
+    // joined per wave, then through shared memory (one lane adding up 256 values costs more than the rest of a short pass)
+    mx = subgroupMax(mx);
+    if (gl_SubgroupInvocationID == 0u) red[0][gl_SubgroupID] = mx;
     barrier();
-    if (lid == 0u) { float m = red[0]; for (uint i = 1u; i < 256u; i++) m = max(m, red[i]); red[0] = m; }
-    barrier();
-    mx = red[0];
+    for (uint g = 0u; g < gl_NumSubgroups; g++) mx = max(mx, red[0][g]);
 #ifdef SINK
     mx = max(mx, 0.0);                     // a sink with logit zero takes part in the softmax
 #endif
-    barrier();
     float sum = 0.0;
-    for (uint t = lid; t < n_pos; t += 256u) { float e = exp(sc[sb + t] - mx); sc[sb + t] = e; sum += e; }
-    red[lid] = sum;
+#ifdef HALF_OUT
+    uint n_end = (ctl.pos + TQ0 + N_Q + 15u) & ~15u;
+    for (uint t = lid; t < n_end; t += 2048u) {
+        float s8[8];
+        for (uint k = 0u; k < 8u; k++) { uint u = min(t + 256u * k, n_pos - 1u); s8[k] = SCALE * sc[sb + u] + BIAS(u); }
+        for (uint k = 0u; k < 8u; k++) {
+            uint u = t + 256u * k;
+            if (u < n_pos) { float e = exp(s8[k] - mx); sh[sb + u] = float16_t(e); sum += e; }
+            else if (u < n_end) sh[sb + u] = float16_t(0.0);
+        }
+    }
+#else
+    for (uint t = lid; t < n_pos; t += 2048u) {
+        float s8[8];
+        for (uint k = 0u; k < 8u; k++) s8[k] = sc[sb + min(t + 256u * k, n_pos - 1u)];
+        for (uint k = 0u; k < 8u; k++) {
+            uint u = t + 256u * k;
+            if (u < n_pos) { float e = exp(s8[k] - mx); sc[sb + u] = e; sum += e; }
+        }
+    }
+#endif
+    sum = subgroupAdd(sum);
+    if (gl_SubgroupInvocationID == 0u) red[1][gl_SubgroupID] = sum;
     barrier();
     if (lid == 0u) {
         float s = 0.0;
-        for (uint i = 0u; i < 256u; i++) s += red[i];
+        for (uint g = 0u; g < gl_NumSubgroups; g++) s += red[1][g];
 #ifdef SINK
         s += exp(-mx);
 #endif

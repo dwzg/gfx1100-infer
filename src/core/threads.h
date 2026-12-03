@@ -1,5 +1,6 @@
 // A minimal fork-join thread pool for the CPU reference paths.
 #pragma once
+#include <algorithm>
 #include <condition_variable>
 #include <cstdint>
 #include <functional>
@@ -51,5 +52,18 @@ class ThreadPool {
     const std::function<void(size_t)> *fn_ = nullptr;
     size_t n_ = 0, next_ = 0, active_ = 0; uint64_t gen_ = 0; bool stop_ = false;
 };
+
+// The pool for loading a model: packing weights, adding them up, copying them. A model is some
+// 15 GB that each of these steps reads or writes once, and one thread moves about 3 GB/s of it.
+inline ThreadPool &io_pool() {
+    static ThreadPool pool((int)std::min<unsigned>(16, std::max<unsigned>(1, std::thread::hardware_concurrency())));
+    return pool;
+}
+// fn(begin, end) over [0, n) in pieces of at least `grain`, on the loading pool.
+inline void parallel_ranges(uint64_t n, uint64_t grain, const std::function<void(uint64_t, uint64_t)> &fn) {
+    const uint64_t pieces = std::max<uint64_t>(1, std::min<uint64_t>(64, n / std::max<uint64_t>(1, grain)));
+    if (pieces < 2) { fn(0, n); return; }
+    io_pool().run((size_t)pieces, [&](size_t i) { fn(n * i / pieces, n * (i + 1) / pieces); });
+}
 
 }  // namespace gfx

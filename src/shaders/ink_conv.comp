@@ -1,13 +1,20 @@
 #version 460
 #extension GL_GOOGLE_include_directive : require
-// Short causal convolution with a residual (Inkling), one lane per channel:
+// Short causal convolution with a residual (Inkling), one lane per channel and one workgroup per
+// 64 channels and 8 tokens:
 //   y[t] = (x[t] + sum_i w[i] * x[t - (nc-1) + i] (+ sum_lag taps[t][lag] * x[t - lag])) / sqrt((taps ? 2 : 1) * nc + 1)
-// The last nc-1 inputs of each channel are kept in `hist` between calls (oldest first). The
-// tokens of a batch are walked in order. Flags:
-//   1  input-dependent taps, shared by the channels of a head
+// The last nc-1 inputs of each channel are kept in `hist` between calls (oldest first); the
+// workgroups of the first 8 tokens read them and write the new ones. Flags:
+//   1  input-dependent taps, shared by the channels of a head (nc <= 4)
 //   2  the result is added to `base` (the residual stream)
 //   4  the input is the weighted sum of the chosen experts' outputs, x[t][k] with weights wts[t][k]
-// The output may be the input buffer.
+//  16  (with 4) the experts' outputs are at the places qof[t][k] (see ink_group.comp)
+//  32  the inputs are also written to `keep` (a guess: see ink_hist.comp)
+// The output must not be the input buffer: a token needs the inputs of the nc-1 before it, and
+// nothing else, so the tokens of a batch do not wait for each other. (The first version walked
+// them in order, a lane waiting for memory once per token: 240 us for a batch of 256 on a
+// 7900 XTX.) No branches among the loads (a buffer that is not used is a small one of zeros,
+// read at its start), so that they are issued together.
 #include "common.glsl"
 layout(local_size_x = 64) in;
 layout(binding = 0) readonly buffer BX { float x[]; };        // [token][x_stride]  (flag 4: [token][used][n_ch])
@@ -17,34 +24,68 @@ layout(binding = 3) readonly buffer BT { float taps[]; };     // [token][head][n
 layout(binding = 4) readonly buffer BB { float base[]; };     // [token][n_ch]
 layout(binding = 5) readonly buffer BE { float wts[]; };      // [token][used]
 layout(binding = 6) writeonly buffer BO { float o[]; };       // [token][x_stride]
-layout(push_constant) uniform PC { uint n_ch; uint nc; uint n_tokens; uint x_stride; uint flags; uint per_head; uint taps_stride; uint used; } pc;
+layout(binding = 7) readonly buffer BQ { uint qof[]; };       // [token][used]
+layout(binding = 8) writeonly buffer BK { float keep[]; };    // [token][keep_stride], from this convolution's first channel
+layout(push_constant) uniform PC { uint n_ch; uint nc; uint n_tokens; uint x_stride; uint flags; uint per_head; uint taps_stride; uint used; uint keep_stride; } pc;   // nc <= 8
+
+// input of token t (t >= 0; one past the end reads the last one's place)
+float input_at(uint t, uint c, bool ex) {
+    t = min(t, pc.n_tokens - 1u);
+    if (!ex) return x[t * pc.x_stride + c];
+    float v = 0.0;
+    if ((pc.flags & 16u) != 0u) { for (uint k = 0u; k < pc.used; k++) v += wts[t * pc.used + k] * x[qof[t * pc.used + k] * pc.n_ch + c]; }
+    else for (uint k = 0u; k < pc.used; k++) v += wts[t * pc.used + k] * x[(t * pc.used + k) * pc.n_ch + c];
+    return v;
+}
+
 void main() {
-    uint c = gl_GlobalInvocationID.x;
+    uint c = gl_GlobalInvocationID.x, tb = gl_WorkGroupID.y * 8u;
     if (c >= pc.n_ch) return;
-    float h[8];
     uint nh = pc.nc - 1u;
-    for (uint i = 0u; i < nh; i++) h[i] = hist[c * nh + i];
-    bool dyn = (pc.flags & 1u) != 0u;
+    bool dyn = (pc.flags & 1u) != 0u, ex = (pc.flags & 4u) != 0u, res = (pc.flags & 2u) != 0u;
     float norm = inversesqrt(float((dyn ? 2u : 1u) * pc.nc + 1u));
     uint head = c / pc.per_head;
-    for (uint t = 0u; t < pc.n_tokens; t++) {
-        float cur;
-        if ((pc.flags & 4u) != 0u) {
-            cur = 0.0;
-            for (uint k = 0u; k < pc.used; k++) cur += wts[t * pc.used + k] * x[(t * pc.used + k) * pc.n_ch + c];
-        } else cur = x[t * pc.x_stride + c];
-        float acc = cur * w[c * pc.nc + nh];
-        for (uint i = 0u; i < nh; i++) acc += h[i] * w[c * pc.nc + i];
-        if (dyn) {
-            uint tb = t * pc.taps_stride + head * pc.nc;
-            acc += cur * taps[tb];
-            for (uint lag = 1u; lag < pc.nc; lag++) acc += h[nh - lag] * taps[tb + lag];
-        }
-        for (uint i = 0u; i + 1u < nh; i++) h[i] = h[i + 1u];
-        h[nh - 1u] = cur;
-        float y = (cur + acc) * norm;
-        if ((pc.flags & 2u) != 0u) y += base[t * pc.n_ch + c];
-        o[t * pc.x_stride + c] = y;
+    float wc[8];
+    for (uint i = 0u; i < 8u; i++) wc[i] = w[c * pc.nc + min(i, nh)];
+    // in[j]: the input of token tb - 7 + j, from the history where that is before the batch
+    float in_[15];
+    if (ex) { for (uint j = 0u; j < 15u; j++) in_[j] = tb + j >= 7u ? input_at(tb + j - 7u, c, true) : 0.0; }
+    else    { for (uint j = 0u; j < 15u; j++) in_[j] = tb + j >= 7u ? input_at(tb + j - 7u, c, false) : 0.0; }
+    if (tb == 0u) for (uint i = 0u; i < 7u; i++) { float hv = hist[c * nh + min(i, nh - 1u)]; if (i < nh) in_[7u - nh + i] = hv; }
+    float bs[8];
+    vec4 tp[8];
+    for (uint j = 0u; j < 8u; j++) {
+        uint t = min(tb + j, pc.n_tokens - 1u);
+        bs[j] = base[res ? t * pc.n_ch + c : 0u];
+        uint tq = dyn ? t * pc.taps_stride + head * pc.nc : 0u;
+        tp[j] = vec4(taps[tq], taps[tq + 1u], taps[tq + 2u], taps[tq + 3u]);
     }
-    for (uint i = 0u; i < nh; i++) hist[c * nh + i] = h[i];
+    for (uint j = 0u; j < 8u; j++) {
+        float cur = in_[7u + j];
+        float acc = cur * wc[nh];
+        for (uint i = 0u; i < 7u; i++) acc += i < nh ? in_[7u + j - nh + i] * wc[i] : 0.0;
+        if (dyn) {
+            acc += cur * tp[j][0];
+            for (uint lag = 1u; lag < 4u; lag++) acc += lag < pc.nc ? in_[7u + j - lag] * tp[j][lag] : 0.0;
+        }
+        if (tb + j < pc.n_tokens) {
+            o[(tb + j) * pc.x_stride + c] = (cur + acc) * norm + (res ? bs[j] : 0.0);
+            if ((pc.flags & 32u) != 0u) keep[(tb + j) * pc.keep_stride + c] = cur;
+        }
+    }
+    if (tb != 0u) return;
+    // The new history: the inputs of the last nc-1 tokens, or older history where the batch is shorter.
+    float nw[7];
+    for (uint i = 0u; i < 7u; i++) {
+        int t = int(pc.n_tokens) - int(nh) + int(i);     // token of history entry i
+        float v = 0.0;
+        if (i < nh) {
+            if (t < 0) v = in_[uint(7 + t)];              // still from the old history (loaded above for tb == 0)
+            else if (t < 8) v = in_[uint(7 + t)];
+        }
+        nw[i] = v;
+    }
+    if (ex) { for (uint i = 0u; i < 7u; i++) { int t = int(pc.n_tokens) - int(nh) + int(i); if (i < nh && t >= 8) nw[i] = input_at(uint(t), c, true); } }
+    else    { for (uint i = 0u; i < 7u; i++) { int t = int(pc.n_tokens) - int(nh) + int(i); if (i < nh && t >= 8) nw[i] = input_at(uint(t), c, false); } }
+    for (uint i = 0u; i < nh; i++) hist[c * nh + i] = nw[i];
 }

@@ -4,72 +4,80 @@
 // combined with softmax weights from a learned query. One workgroup per (query, token).
 //   out[q][t] = sum_s p_s * s_hat_s,   s_hat = s / rms(s),   p = softmax_s(s_hat_s . query_q / sqrt(n))
 // With flag 1 the result is RMS-normalised and scaled by w[q] right away, and its sums over
-// blocks of 16 elements are written for the matrix products that follow. Each lane handles
-// whole 16-element blocks.
+// blocks of 16 elements are written for the matrix products that follow.
+// Each lane has one block of 16 elements (n <= 4096), which it loads once and keeps; the sums
+// over the token are joined per wave and then through shared memory, with two barriers in all.
+// (The first version read the streams three times and summed over the lanes with a tree of
+// eighteen barriers: 11 us per call on a 7900 XTX, of which a generated token has 120.)
 #include "common.glsl"
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
 layout(local_size_x = 256) in;
-layout(binding = 0) readonly buffer B0 { float s0[]; };
-layout(binding = 1) readonly buffer B1 { float s1[]; };
-layout(binding = 2) readonly buffer B2 { float s2[]; };
-layout(binding = 3) readonly buffer B3 { float s3[]; };
-layout(binding = 4) readonly buffer B4 { float s4[]; };
-layout(binding = 5) readonly buffer BQ { float query[]; };   // [query][n]
-layout(binding = 6) writeonly buffer BO { float o[]; };      // [query][token slot][n]
-layout(binding = 7) readonly buffer BW { float w[]; };       // [query][n]
+layout(binding = 0) readonly buffer B0 { vec4 s0[]; };
+layout(binding = 1) readonly buffer B1 { vec4 s1[]; };
+layout(binding = 2) readonly buffer B2 { vec4 s2[]; };
+layout(binding = 3) readonly buffer B3 { vec4 s3[]; };
+layout(binding = 4) readonly buffer B4 { vec4 s4[]; };
+layout(binding = 5) readonly buffer BQ { vec4 query[]; };    // [query][n]
+layout(binding = 6) writeonly buffer BO { vec4 o[]; };       // [query][token slot][n]
+layout(binding = 7) readonly buffer BW { vec4 w[]; };        // [query][n]
 layout(binding = 8) writeonly buffer BS { float sums[]; };   // [query][token slot][n / 16]
-layout(push_constant) uniform PC { uint n; uint n_states; uint out_stride; uint flags; float eps; } pc;   // out_stride: elements per query in the output
-shared float red[10][256];
-shared float wgt[5];
-
-float state(uint s, uint i) { return s == 0u ? s0[i] : s == 1u ? s1[i] : s == 2u ? s2[i] : s == 3u ? s3[i] : s4[i]; }
-float mixed(uint i) { float v = 0.0; for (uint s = 0u; s < pc.n_states; s++) v += wgt[s] * state(s, i); return v; }
-#define FOR_MINE for (uint b = 16u * lid; b < pc.n; b += 4096u) for (uint i = b; i < min(b + 16u, pc.n); i++)
+layout(push_constant) uniform PC { uint n; uint n_states; uint out_stride; uint flags; float eps; } pc;   // out_stride: elements per query in the output; n <= 4096, a multiple of 16
+shared float red[11][8];
 
 void main() {
-    uint lid = gl_LocalInvocationID.x, q = gl_WorkGroupID.x, t = gl_WorkGroupID.y, base = t * pc.n;
-    for (uint s = 0u; s < pc.n_states; s++) {
-        float ss = 0.0, dq = 0.0;
-        FOR_MINE { float v = state(s, base + i); ss += v * v; dq += v * query[q * pc.n + i]; }
-        red[2u * s][lid] = ss; red[2u * s + 1u][lid] = dq;
+    uint lid = gl_LocalInvocationID.x, q = gl_WorkGroupID.x, t = gl_WorkGroupID.y, b = 16u * lid;
+    bool have = b < pc.n;
+    uint e4 = have ? (t * pc.n + b) >> 2 : 0u, q4 = have ? (q * pc.n + b) >> 2 : 0u;
+    // This lane's 16 elements of every stream (a stream that is not there is bound to a small
+    // buffer of zeros, of which its first words are read), and its part of the sums over the token.
+    vec4 sv[5][4];
+    float ss[5], dq[5];
+#define LOAD(s, buf) { bool on = have && pc.n_states > s; uint a = on ? e4 : 0u; ss[s] = 0.0; dq[s] = 0.0; \
+        for (uint k = 0u; k < 4u; k++) { vec4 v = on ? buf[a + k] : vec4(0.0); sv[s][k] = v; ss[s] += dot(v, v); dq[s] += dot(v, query[q4 + k]); } }
+    LOAD(0u, s0) LOAD(1u, s1) LOAD(2u, s2) LOAD(3u, s3) LOAD(4u, s4)
+    for (uint s = 0u; s < 5u; s++) {
+        float a = subgroupAdd(ss[s]), d = subgroupAdd(dq[s]);
+        if (gl_SubgroupInvocationID == 0u) { red[2u * s][gl_SubgroupID] = a; red[2u * s + 1u][gl_SubgroupID] = d; }
     }
     barrier();
-    for (uint h = 128u; h > 0u; h >>= 1u) {
-        if (lid < h) for (uint k = 0u; k < 2u * pc.n_states; k++) red[k][lid] += red[k][lid + h];
-        barrier();
+    // every lane works the weights out for itself
+    float wgt[5], sc[5];
+    float mx = -3.0e38;
+    for (uint s = 0u; s < 5u; s++) {
+        float a = 0.0, d = 0.0;
+        for (uint g = 0u; g < gl_NumSubgroups; g++) { a += red[2u * s][g]; d += red[2u * s + 1u][g]; }
+        float inv = inversesqrt(a / float(pc.n) + 1.0e-6);
+        sc[s] = s < pc.n_states ? d * inv * inversesqrt(float(pc.n)) : -3.0e38;
+        mx = max(mx, sc[s]);
+        wgt[s] = inv;
     }
-    if (lid == 0u) {
-        float sc[5]; float mx = -3.0e38;
-        for (uint s = 0u; s < pc.n_states; s++) {
-            float inv = inversesqrt(red[2u * s][0] / float(pc.n) + 1.0e-6);
-            sc[s] = red[2u * s + 1u][0] * inv * inversesqrt(float(pc.n));
-            mx = max(mx, sc[s]);
-            wgt[s] = inv;
-        }
-        float sum = 0.0;
-        for (uint s = 0u; s < pc.n_states; s++) { sc[s] = exp(sc[s] - mx); sum += sc[s]; }
-        for (uint s = 0u; s < pc.n_states; s++) wgt[s] *= sc[s] / sum;   // weight times 1/rms
+    float sum = 0.0;
+    for (uint s = 0u; s < 5u; s++) { sc[s] = s < pc.n_states ? exp(sc[s] - mx) : 0.0; sum += sc[s]; }
+    for (uint s = 0u; s < 5u; s++) wgt[s] *= sc[s] / sum;   // weight times 1/rms
+    vec4 m[4];
+    float m2 = 0.0;
+    for (uint k = 0u; k < 4u; k++) {
+        m[k] = wgt[0] * sv[0][k] + wgt[1] * sv[1][k] + wgt[2] * sv[2][k] + wgt[3] * sv[3][k] + wgt[4] * sv[4][k];
+        m2 += dot(m[k], m[k]);
     }
-    barrier();
+    uint o4 = (q * pc.out_stride + t * pc.n + b) >> 2;
     if ((pc.flags & 1u) == 0u) {
-        FOR_MINE o[q * pc.out_stride + base + i] = mixed(base + i);
+        if (have) for (uint k = 0u; k < 4u; k++) o[o4 + k] = m[k];
         return;
     }
-    float ss = 0.0;
-    FOR_MINE { float v = mixed(base + i); ss += v * v; }
-    red[0][lid] = ss;
+    float tot = subgroupAdd(m2);
+    if (gl_SubgroupInvocationID == 0u) red[10][gl_SubgroupID] = tot;
     barrier();
-    for (uint h = 128u; h > 0u; h >>= 1u) {
-        if (lid < h) red[0][lid] += red[0][lid + h];
-        barrier();
+    float all = 0.0;
+    for (uint g = 0u; g < gl_NumSubgroups; g++) all += red[10][g];
+    float scale = inversesqrt(all / float(pc.n) + pc.eps);
+    if (!have) return;
+    float bsum = 0.0;
+    for (uint k = 0u; k < 4u; k++) {
+        vec4 v = m[k] * scale * w[q4 + k];
+        o[o4 + k] = v;
+        bsum += v.x + v.y + v.z + v.w;
     }
-    float scale = inversesqrt(red[0][0] / float(pc.n) + pc.eps);
-    for (uint b = 16u * lid; b < pc.n; b += 4096u) {
-        float bsum = 0.0;
-        for (uint i = b; i < min(b + 16u, pc.n); i++) {
-            float v = mixed(base + i) * scale * w[q * pc.n + i];
-            o[q * pc.out_stride + base + i] = v;
-            bsum += v;
-        }
-        sums[(q * pc.out_stride + base + b) >> 4] = bsum;
-    }
+    sums[(q * pc.out_stride + t * pc.n + b) >> 4] = bsum;
 }

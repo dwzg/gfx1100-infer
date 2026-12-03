@@ -60,9 +60,18 @@ void main() {
 #else
     // planes per head: hd/2 words of two half-precision values
     uint base = kvh * (pc.hd / 2u);
-    for (uint w = 0u; w < pc.hd / 2u; w++) {
-        vec2 kk = unpackHalf2x16(kc[(base + w) * pc.stride + ct]);
-        for (uint g = 0u; g < G; g++) { uint o = qb + g * pc.hd + 2u * w; s[g] += kk.x * q[o] + kk.y * q[o + 1u]; }
+    // Eight words of the key (16 dimensions) per step, a loop of known length: their loads are
+    // issued together, and the heads take them one after the other, 16 values of the query in
+    // scalar registers at a time. (A word per step waited for memory 64 times per position.)
+    for (uint w = 0u; w < pc.hd / 2u; w += 8u) {
+        vec2 kk[8];
+        for (uint j = 0u; j < 8u; j++) kk[j] = unpackHalf2x16(kc[(base + w + j) * pc.stride + ct]);
+        for (uint g = 0u; g < G; g++) {
+            uint o = qb + g * pc.hd + 2u * w;
+            float a = 0.0, b = 0.0;
+            for (uint j = 0u; j < 8u; j++) { a += kk[j].x * q[o + 2u * j]; b += kk[j].y * q[o + 2u * j + 1u]; }
+            s[g] += a + b;
+        }
     }
 #endif
     uint e = min(dist, pc.extent);

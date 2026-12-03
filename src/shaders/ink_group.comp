@@ -1,0 +1,153 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+// Sorts a batch's (token, expert) pairs by expert (Inkling), one workgroup of 1024 lanes for the
+// batch. The expert products of a batch then read each expert's weights once for all the tokens
+// that chose it (matvec_q.comp, XTILE and XW) instead of once per pair.
+// An expert with c pairs gets c / 16 tiles of 16, and for the r pairs left over a tile of 4
+// (r <= 4), of 8 (r <= 8), one of each (r <= 12) or another of 16: the products are bound by
+// their multiply-adds, and with tiles of 16 alone a third of all places were empty. An expert
+// with at least `wmin` tiles of 16 has those multiplied on the matrix instructions, in groups
+// of up to eight tiles (128 pairs) that share one decoding of its weights; the others' go to the
+// portable kernel, a tile per workgroup. A tile is a run of places,
+//   [tiles of 16 for the matrix instructions][portable tiles of 16][tiles of 8][tiles of 4],
+// each part in the order of the experts; the two products and the activation between them work
+// on places.
+// Written: for every portable tile its expert, how many pairs it holds, its first place and its
+// tokens (32 words per tile, a list per tile size); for every group its expert, its tiles and its
+// first place (4 words); for every pair its place (qof) and for every place its token (tok); and
+// the workgroup counts of the steps that follow, which are dispatched indirectly because the
+// numbers of tiles are only known here.
+// The lanes are [segment of the pairs][expert]: a lane counts its expert's pairs in its segment,
+// and once the counts of all are known walks the segment again and places them. (The first
+// version had one lane per expert walk all the pairs: 190 us for 4,096 of them on a 7900 XTX.)
+#include "common.glsl"
+layout(local_size_x = 1024) in;
+layout(binding = 0) readonly buffer BI { uint ids[]; };       // [token][used]
+layout(binding = 1) writeonly buffer BT { uint tinfo[]; };    // tiles of 16, then of 8 (from o8), then of 4 (from o4), then the groups (from ow)
+layout(binding = 2) writeonly buffer BD { uint ind[]; };      // ten indirect dispatches of four words each
+layout(binding = 3) writeonly buffer BQ { uint qof[]; };      // [token][used]
+layout(binding = 4) writeonly buffer BP { uint tok[]; };      // [place]
+layout(push_constant) uniform PC { uint n_pairs; uint used; uint n_expert; uint gx0; uint gx1; uint gx2; uint o8; uint o4; uint ow; uint wmin; uint gw0; uint gw2; uint gxg; uint flags; } pc;   // n_pairs <= 16384, n_expert <= 256
+shared uint sid4[4096];    // the pairs' experts, four to a word
+shared uint seg[1024];     // [segment][expert]: the expert's pairs in the segment
+shared uint cnt[256];
+shared uvec4 first[256];   // before this expert: tiles of 16 for the matrix instructions, portable ones, tiles of 8, of 4
+shared uint firstg[256];   // groups before this expert
+shared uvec4 total;
+
+uvec3 tiles_of(uint c) {   // tiles of 16, 8 and 4 for c pairs
+    uint r = c & 15u;
+    return uvec3((c >> 4) + uint(r >= 13u), uint(r >= 5u && r <= 12u), uint((r >= 1u && r <= 4u) || (r >= 9u && r <= 12u)));
+}
+// Tiles of 16, 8 and 4 for an expert with c pairs, and whether its tiles of 16 go to the matrix
+// instructions. If they do and its last group of eight has room, what is left over rides along
+// as one more tile of 16, partly empty: there it costs a sixteenth of a decoding, as a tile of
+// its own on the portable kernel a whole one (flag 1 of pc.flags: not so, for comparison).
+uvec4 split(uint c) {
+    uvec3 t = tiles_of(c);
+    bool w = t.x >= pc.wmin;
+    uint full = c >> 4, r = c & 15u;
+    if (w && r > 0u && r < 13u && (full & 7u) != 0u && (pc.flags & 1u) == 0u) t = uvec3(full + 1u, 0u, 0u);
+    return uvec4(t, uint(w));
+}
+// (matrix-instruction tiles, portable tiles of 16, of 8, of 4) and groups
+uvec4 parts_of(uint c, out uint groups) {
+    uvec4 t = split(c);
+    bool w = t.w != 0u;
+    groups = w ? (t.x + 7u) / 8u : 0u;
+    return uvec4(w ? t.x : 0u, w ? 0u : t.x, t.y, t.z);
+}
+
+void main() {
+    uint lid = gl_LocalInvocationID.x, n_words = (pc.n_pairs + 3u) / 4u;
+    for (uint j = 0u; j < 4u; j++) {
+        uint wi = lid + 1024u * j, v = 0u;
+        for (uint b = 0u; b < 4u; b++) v |= (ids[min(4u * wi + b, pc.n_pairs - 1u)] & 255u) << (8u * b);
+        sid4[wi] = v;
+    }
+    barrier();
+    uint sh = pc.n_expert <= 128u ? 7u : 8u, e = lid & ((1u << sh) - 1u), sg = lid >> sh, n_sg = 1024u >> sh;
+    uint w0 = sg * n_words / n_sg, w1 = (sg + 1u) * n_words / n_sg;
+    uint c = 0u;
+    for (uint wi = w0; wi < w1; wi++) {
+        uint v = sid4[wi];
+        for (uint b = 0u; b < 4u; b++) c += uint(4u * wi + b < pc.n_pairs && ((v >> (8u * b)) & 255u) == e);
+    }
+    seg[lid] = c;
+    barrier();
+    uint before = 0u;                      // this expert's pairs in the segments before
+    for (uint s = 0u; s < sg; s++) before += seg[(s << sh) + e];
+    if (sg == n_sg - 1u) cnt[e] = before + c;
+    barrier();
+    if (sg == 0u && e < pc.n_expert) {
+        uvec4 f = uvec4(0u);
+        uint fg = 0u, g;
+        for (uint x = 0u; x < e; x++) { f += parts_of(cnt[x], g); fg += g; }
+        first[e] = f; firstg[e] = fg;
+        if (e == pc.n_expert - 1u) {
+            uvec4 n = f + parts_of(cnt[e], g);
+            fg += g;
+            total = n;
+            uint places = (n.x + n.y) * 16u + n.z * 8u + n.w * 4u;
+            // gate and up product: portable tiles of 16, 8, 4; the activation over all places; the down product;
+            // the two products on the matrix instructions; the copies of their inputs
+            ind[0] = pc.gx0; ind[1] = n.y; ind[2] = 1u; ind[3] = 0u;
+            ind[4] = pc.gx0; ind[5] = n.z; ind[6] = 1u; ind[7] = 0u;
+            ind[8] = pc.gx0; ind[9] = n.w; ind[10] = 1u; ind[11] = 0u;
+            ind[12] = pc.gx1; ind[13] = places; ind[14] = 1u; ind[15] = 0u;
+            ind[16] = pc.gx2; ind[17] = n.y; ind[18] = 1u; ind[19] = 0u;
+            ind[20] = pc.gx2; ind[21] = n.z; ind[22] = 1u; ind[23] = 0u;
+            ind[24] = pc.gx2; ind[25] = n.w; ind[26] = 1u; ind[27] = 0u;
+            ind[28] = pc.gw0; ind[29] = fg; ind[30] = 1u; ind[31] = 0u;
+            ind[32] = pc.gw2; ind[33] = fg; ind[34] = 1u; ind[35] = 0u;
+            ind[36] = pc.gxg; ind[37] = n.x * 16u; ind[38] = 1u; ind[39] = 0u;
+        }
+    }
+    barrier();
+    // The second walk: this lane's pairs get their places, numbered from `before` within the expert.
+    uint base16 = total.x * 16u, base8 = base16 + total.y * 16u, base4 = base8 + total.z * 8u;
+    uint ce = cnt[e], r = ce & 15u, full = ce >> 4, fg = firstg[e];
+    uvec4 f = first[e];
+    uvec4 mine = split(ce);
+    uint n16 = mine.x;
+    bool onw = mine.w != 0u;
+    uint k = before;
+    for (uint wi = w0; wi < w1; wi++) {
+        uint v = sid4[wi];
+        for (uint b = 0u; b < 4u; b++) {
+            uint p = 4u * wi + b;
+            if (p >= pc.n_pairs || ((v >> (8u * b)) & 255u) != e) continue;
+            uint slot, place0;
+            if (k < 16u * n16) {
+                uint j = k >> 4;
+                slot = k & 15u;
+                if (onw) {
+                    place0 = (f.x + j) * 16u;
+                    if ((k & 127u) == 0u) {
+                        uint rec = pc.ow + (fg + (k >> 7)) * 4u;
+                        tinfo[rec] = e; tinfo[rec + 1u] = min(8u, n16 - 8u * (k >> 7)); tinfo[rec + 2u] = place0;
+                    }
+                } else {
+                    uint rec = (f.y + j) * 32u;
+                    place0 = base16 + (f.y + j) * 16u;
+                    tinfo[rec + 4u + slot] = p / pc.used;
+                    if (slot == 0u) { tinfo[rec] = e; tinfo[rec + 1u] = min(16u, ce - (k & ~15u)); tinfo[rec + 2u] = place0; }
+                }
+            } else {
+                uint kr = k - 16u * full, rec, n;
+                if (r <= 4u || (r >= 9u && kr >= 8u)) {
+                    slot = r <= 4u ? kr : kr - 8u; n = r <= 4u ? r : r - 8u;
+                    rec = pc.o4 + f.w * 32u; place0 = base4 + f.w * 4u;
+                } else {
+                    slot = kr; n = min(8u, r);
+                    rec = pc.o8 + f.z * 32u; place0 = base8 + f.z * 8u;
+                }
+                tinfo[rec + 4u + slot] = p / pc.used;
+                if (slot == 0u) { tinfo[rec] = e; tinfo[rec + 1u] = n; tinfo[rec + 2u] = place0; }
+            }
+            qof[p] = place0 + slot;
+            tok[place0 + slot] = p / pc.used;
+            k++;
+        }
+    }
+}

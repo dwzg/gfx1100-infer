@@ -14,12 +14,53 @@
 // small set of accumulator operations that are scalar or T-wide.
 //
 // WMMA builds the matrix-matrix form on the card's matrix instructions (cooperative matrices):
-// each workgroup decodes 256 columns of its 64 rows into half precision in shared memory, then
-// multiplies 16x16 tiles of that against 16x16 tiles of the half-precision inputs of 16 tokens,
-// accumulating in single precision. The same format code runs with the accumulator operations
-// redefined to emit decoded weights instead of summing products.
+// each workgroup (one wave of 32) decodes 64 columns of its 32 rows into half precision in shared
+// memory, then multiplies 16x16 tiles of that against 16x16 tiles of the half-precision inputs of
+// up to 128 tokens, accumulating in single precision. The format code tells acc_begin() a block's
+// scale and offset before its codes, and the accumulator operations emit finished weights
+// instead of summing products.
+// What decides this kernel's speed, as measured on a 7900 XTX (the first version ran at 2% of it):
+//   * Shared memory per workgroup. A compute unit has 64 KiB; a workgroup that reserves 16 KiB
+//     leaves room for four waves per unit, and the loads of each wave then wait unhidden. At
+//     4 KiB (64 columns) the multiply loop alone runs 1.6 times faster than at 16 KiB.
+//   * Shared-memory accesses cost per instruction, not per byte: four weights per store (one
+//     64-bit write) make the decode 3.8 times cheaper than a 16-bit write per weight.
+//   * One pass: scaling the weights in a second pass over shared memory costs a load, a multiply
+//     and a store per weight again.
+//   * Tokens per pass. A pass over a 27B model's weights takes 73 ms with 16 tokens per workgroup
+//     and 78 ms with 64: most of a pass is the same whatever it carries, so the tokens per pass
+//     set the speed. 128 per wave is the most that pays: the 16 accumulator tiles take 128 of the
+//     192 registers per lane, and at 192 tokens (240 registers) fewer waves fit and the whole is
+//     slower again (tok/s on that model: 64: 750, 128: 989, 192: 915).
+//   * Where a pass's time goes at 128 tokens (`gfxi bench --wmma`, a 34816x5120 matrix): 0.60 ms
+//     in all; the instruction itself at the card's ceiling of 66 * 10^12 multiply-adds per second
+//     would take 0.34; decoding alone runs in 0.18 and multiplying alone in 0.51. The loads of
+//     the weight tiles from shared memory cost nothing measurable (once per chunk instead of
+//     once per step: 0.55 against 0.54), the loads of the input tiles about 0.09.
+//   * Input tiles are loaded four at a time: loaded one by one, each is waited for on its own
+//     (2% on a whole prompt).
+//   * Waves of 32. The instruction uses 16 lanes for its inputs either way; a wave of 64 runs it
+//     at two thirds of the speed.
+//   * Enough waves: about 1300 in flight for a 5120-row matrix (160 run at 40% of that), which is
+//     why the engine splits the columns of such a matrix over several workgroups.
+// Tried and no faster:
+//   * 64 rows per workgroup with each lane decoding two (the input tiles are then reused by twice
+//     as many products, but 21 against 22 * 10^12 multiply-adds per second).
+//   * Several waves per workgroup that share one decoded copy, each wave with its own tokens
+//     (so 256 or 512 tokens per decode): 2 waves x 128 tokens 886 tok/s, 4 x 64 810, 2 x 64 852,
+//     against 958 for one wave of 128 in the same run. The barrier then really waits.
+//   * Eight weights per shared-memory store (16 bytes): the stores halve, but the driver still
+//     loads a tile in 8-byte pieces, and the pass got slower (0.66 against 0.60 ms).
 #include "common.glsl"
 #extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+// XW (with WMMA): one of many matrices in the buffer, an expert of a mixture-of-experts layer,
+// for a group of up to eight tiles of 16 of the batch's (token, expert) pairs that chose it
+// (ink_group.comp): workgroup (x, y) has 32 rows of the expert of group y. Inputs and results
+// are by place, the inputs copied there in half precision (ink_gather.comp), and the results
+// are multiplied by the expert's scale (`bias`) at the end. (Multiplied into the decoded weights
+// it cost precision: an NVFP4 weight is a 4-bit code times a scale with a 3-bit mantissa, exact
+// in half precision; times an expert's scale it is rounded. A 600-token prompt's logits were
+// 3.6e-3 from the reference's with the scale in the weights; see the README, Measured.)
 // WMMA_EMU replaces only the matrix calls with plain arithmetic, so everything else in that path
 // (decoding into shared memory, tiling, half-precision inputs) can be tested on any device.
 #if defined(WMMA) && !defined(WMMA_EMU)
@@ -27,14 +68,33 @@
 #extension GL_KHR_memory_scope_semantics : require
 #extension GL_KHR_shader_subgroup_basic : require
 #endif
-layout(local_size_x = 64) in;
+#if defined(WMMA)
+#define WG 32u                     // rows per workgroup = lanes = one wave
+#else
+#define WG 64u
+#endif
+layout(local_size_x = WG) in;
 layout(binding = 0) readonly buffer BW { uint w[]; };
 #ifdef WMMA
 layout(binding = 1) readonly buffer BX { float16_t xh[]; };   // inputs, half precision, [token][n_in]
 #else
+// The input vector is the same for every lane, so read as plain floats it comes through the
+// scalar memory path (16 values per load). VLOAD reads it four values at a time through the
+// vector path instead (`volatile` keeps the compiler from turning that back). Not the default:
+// on a 7900 XTX it made a token 7% slower (22.5 against 21.0 ms for a 27B model, a batch of 4
+// 34 against 28 ms) and did not change how often a run of the portable batched kernels comes
+// out different from the others (2 of 12 either way; see the README, Measured).
+#ifdef VLOAD
+layout(binding = 1) volatile buffer BX { vec4 x4[]; };
+#else
 layout(binding = 1) readonly buffer BX { float x[]; };
 #endif
+#endif
+#ifdef VLOAD
+layout(binding = 2) volatile buffer BXS { float xs[]; };
+#else
 layout(binding = 2) readonly buffer BXS { float xs[]; };
+#endif
 #ifdef WMMA
 layout(binding = 3) buffer BY { float y[]; };
 #else
@@ -42,25 +102,106 @@ layout(binding = 3) writeonly buffer BY { float y[]; };
 #endif
 layout(binding = 4) readonly buffer BB { float bias[]; };
 #if defined(WMMA)
-layout(push_constant) uniform PC { uint n_sb; uint stride; uint n_rows; uint row0; uint flags; uint n_tokens; uint x_stride; uint xs_stride; uint y_stride; } pc;
-#define CHUNK 256u                 // columns decoded per step
-shared float16_t wbuf[64u * CHUNK];
-uint g_lrow, g_col0;               // this lane's row offset in wbuf; first column of the current chunk
-struct Cols { uint lo; uint hi; }; // a run of columns of the current chunk
-#define ACC Cols
-#elif defined(BATCH)
-// Tokens per workgroup. More tokens share each decoded weight, fewer keep less in registers.
-#ifdef TILE2
-#define T 2u
-#else
-#define T 4u
+// seg_ch != 0: workgroup (x, y, z) handles the 64-column chunks [z * seg_ch, (z + 1) * seg_ch) and writes a partial result at z * seg_stride.
+layout(push_constant) uniform PC { uint n_sb; uint stride; uint n_rows; uint row0; uint flags; uint n_tokens; uint x_stride; uint xs_stride; uint y_stride; uint seg_ch; uint seg_stride; } pc;
+#define CHUNK 64u                  // columns decoded per step
+#define NTT 8                      // 16-token tiles per workgroup
+shared f16vec4 wbuf[WG * CHUNK / 4u];   // four weights per element: one shared-memory store per four weights
+#ifdef XW
+layout(binding = 6) readonly buffer BI { uint tinfo[]; };   // per group, 4 words: expert, tiles of 16, first place, -
+float g_ws;                        // the expert's scale
 #endif
-layout(push_constant) uniform PC { uint n_sb; uint stride; uint n_rows; uint row0; uint flags; uint n_tokens; uint x_stride; uint xs_stride; uint y_stride; } pc;
-uint g_x0, g_s0;                   // offsets of the tile's first token in x and xs
+uint g_lrow, g_col0;               // this lane's row offset in wbuf; first column of the current chunk
+struct Enc { float f; float o; };  // weight = f * code + o
+#define ACC Enc
+#elif defined(XTILE)
+// One of many matrices in the buffer (the experts of a mixture-of-experts layer) for the tokens of
+// a batch that chose it. A batch's (token, expert) pairs are sorted by expert into tiles of up to
+// 16 (ink_group.comp), and a workgroup multiplies one expert's weights into the 16 inputs of its
+// tile, as the batched kernel does: the weights of an expert are read once for all the tokens that
+// use it instead of once per token. Results are scaled by the expert's entry in `bias` and go to
+// the tile's places, [place][rows]. Tiles come in sizes of 16, 8 and 4 (XT8, XT4), each a kernel
+// of its own: what is left of an expert's tokens after the tiles of 16 would leave most of
+// another one empty.
+layout(binding = 6) readonly buffer BI { uint tinfo[]; };   // per tile, 32 words: expert, pairs in the tile, its first place, -, their tokens
+layout(push_constant) uniform PC { uint n_sb; uint stride; uint n_rows; uint row0; uint flags; uint used; uint x_stride; uint xs_stride; float p0; float p1; } pc;
+#if defined(XT4)
+#define T 4u
+#elif defined(XT8)
+#define T 8u
+#else
+#define T 16u
+#endif
+#define TOK16
+uint g_xo[T], g_so[T];             // offsets of the tile's tokens in x and xs
 #define ACC float[T]
 #define FOR_T for (uint t = 0u; t < T; t++)
 #define A(a) a[t]
+#define XOFF(t) g_xo[t]
+#define X(i) x[g_xo[t] + (i)]
+#define X4(i) x4[(g_xo[t] + (i)) >> 2]
+#define XS(i) xs[g_so[t] + (i)]
+#elif defined(BATCH)
+// Tokens per workgroup. More tokens share each decoded weight, fewer keep less in registers.
+// (8 was tried for batches of 5 to 11 tokens: 55 ms for 8 tokens of a 27B model in one pass,
+// against 46 ms in two passes of 4. The inputs are scalar loads, waited for in turn.)
+// The inputs are scalar loads into scalar registers, 16 columns of a token at a time, and the card
+// has about 100 of those: a kernel that has the same 16 columns of four tokens in use for two
+// blocks at once (as the nibble formats did, 128 values) spends half its instructions moving
+// them in and out of spare lanes. The decoders therefore hand over 16 consecutive columns at a
+// time (acc_mul16), which are multiplied for two tokens at a time; then any tile fits.
+#if defined(TILEN)
+#define T TILEN                    // any size; TODD is defined with the odd ones
+#elif defined(TILE2)
+#define T 2u
+#elif defined(TILE8)
+#define T 8u
+#elif defined(TILE16)
+#define T 16u
+#else
+#define T 4u
+#endif
+#define TOK16
+// seg_sb != 0 splits the columns as for a single token (below): workgroup (x, y, z) handles super-blocks
+// [z * seg_sb, (z + 1) * seg_sb) and writes a partial result at z * seg_stride.
+layout(push_constant) uniform PC { uint n_sb; uint stride; uint n_rows; uint row0; uint flags; uint n_tokens; uint x_stride; uint xs_stride; uint y_stride; uint seg_sb; uint seg_stride; } pc;
+uint g_x0, g_s0;                   // offsets of the tile's first token in x and xs
+// ROWS (2 or 4): a lane has that many adjacent rows, their words in one load of 8 or 16 bytes.
+// What this kernel waits for is its load instructions, a wave's 64 scalar loads of inputs per 256
+// columns more than its weights (in waves of 64 a batch of 4 tokens of a 27B model ran at 161.6
+// tok/s, in waves of 32 at 155.1: half the loads per row). With R rows per lane a wave of 32
+// issues the loads of a wave of 32 * R, and keeps the two-at-a-time multiply-adds of waves of 32.
+// Two rows: 160.4 tok/s for that batch. Four rows per lane: 156.8 (twice the registers in use).
+// Tried for the same batch and slower: the next super-block's words loaded before this one is
+// multiplied, so that a wave computes while its loads are under way (136 against 164 without
+// logits: 44 to 53 more loads outstanding per wave is not what the memory wants), and four
+// tokens per round of scalar loads instead of two (142 against 144).
+#ifdef ROWS
+#if ROWS == 2
+#define WT uvec2
+#define IT ivec2
+#define FT vec2
+#define FM mat4x2
+#define HALF_LO(v) vec2(unpackHalf2x16((v).x).x, unpackHalf2x16((v).y).x)
+#define HALF_HI(v) vec2(unpackHalf2x16((v).x).y, unpackHalf2x16((v).y).y)
+#else
+#define WT uvec4
+#define IT ivec4
+#define FT vec4
+#define FM mat4
+#define HALF_LO(v) vec4(unpackHalf2x16((v).x).x, unpackHalf2x16((v).y).x, unpackHalf2x16((v).z).x, unpackHalf2x16((v).w).x)
+#define HALF_HI(v) vec4(unpackHalf2x16((v).x).y, unpackHalf2x16((v).y).y, unpackHalf2x16((v).z).y, unpackHalf2x16((v).w).y)
+#endif
+#define ACC FT[T]
+#define SCT FT
+#else
+#define ACC float[T]
+#endif
+#define FOR_T for (uint t = 0u; t < T; t++)
+#define A(a) a[t]
+#define XOFF(t) (g_x0 + (t) * pc.x_stride)
 #define X(i) x[g_x0 + t * pc.x_stride + (i)]
+#define X4(i) x4[(g_x0 + t * pc.x_stride + (i)) >> 2]
 #define XS(i) xs[g_s0 + t * pc.xs_stride + (i)]
 #elif defined(EXPERT)
 // One of many matrices in the buffer (the experts of a mixture-of-experts layer), chosen per
@@ -72,13 +213,18 @@ uint g_x0, g_s0;
 #define FOR_T
 #define A(a) a
 #define X(i) x[g_x0 + (i)]
+#define X4(i) x4[(g_x0 + (i)) >> 2]
 #define XS(i) xs[g_s0 + (i)]
 #else
-layout(push_constant) uniform PC { uint n_sb; uint stride; uint n_rows; uint row0; uint flags; float p0; float p1; } pc;
+// seg_sb != 0 splits the columns: workgroup (x, y) handles super-blocks [y * seg_sb, (y + 1) * seg_sb) of its
+// 64 rows and writes a partial result at y * y_stride, to be summed afterwards (psum). A matrix
+// with few rows otherwise occupies only a few waves, each walking all the columns alone.
+layout(push_constant) uniform PC { uint n_sb; uint stride; uint n_rows; uint row0; uint flags; float p0; float p1; uint seg_sb; uint y_stride; } pc;
 #define ACC float
 #define FOR_T
 #define A(a) a
 #define X(i) x[i]
+#define X4(i) x4[(i) >> 2]
 #define XS(i) xs[i]
 #endif
 #ifdef PAIR
@@ -108,8 +254,28 @@ void write_pairs(float v, uint out0, uint row) {
 
 #define M4 0x0F0F0F0Fu
 #define BYTE(v, i) (((v) >> (8u * (i))) & 0xFFu)
+// The decoders below are written for a word and a scale per row of the lane: WT, IT and SCT are
+// uint, int and float except in the builds with several rows per lane.
+#ifndef WT
+#define WT uint
+#define IT int
+#define SCT float
+#define HALF_LO(v) unpackHalf2x16(v).x
+#define HALF_HI(v) unpackHalf2x16(v).y
+#define ACC_DOT16 acc_dot16
+#define ACC_DOT16C acc_dot16c
+#else
+#define ACC_DOT16 acc_dot16r
+#define ACC_DOT16C acc_dot16cr
+#endif
 uint g_base;                       // index of word 0 of the current super-block for this lane
+#if defined(ROWS) && ROWS == 2
+#define LW(k) uvec2(w[g_base + (k) * pc.stride], w[g_base + (k) * pc.stride + 1u])
+#elif defined(ROWS)
+#define LW(k) uvec4(w[g_base + (k) * pc.stride], w[g_base + (k) * pc.stride + 1u], w[g_base + (k) * pc.stride + 2u], w[g_base + (k) * pc.stride + 3u])
+#else
 #define LW(k) w[g_base + (k) * pc.stride]
+#endif
 // Codes of some formats are stored with a bias so they are unsigned. The summing kernels remove
 // it through the block sums (acc_bias); the WMMA kernel subtracts it from each code, exactly.
 #if defined(FMT_Q8_0)
@@ -128,39 +294,123 @@ uint g_base;                       // index of word 0 of the current super-block
 #define CODE_BIAS 0.0
 #endif
 
+// The format code below is written against these operations:
+//   ACC a = acc_begin(f, o)        start a block whose weights are f * (code - CODE_BIAS) + o
+//   acc_dot4 / acc_mul4(a, ...)    four codes of the block, for four consecutive columns
+//   acc_end(g_tot, f, a)           finish the block
+//   acc_off16 / acc_off32          the block's constant term, o or -CODE_BIAS * f, over 16 / 32 columns
 #ifdef WMMA
 float g_tot;                       // unused; keeps the format code identical
-ACC acc_zero() { return Cols(0xFFFFFFFFu, 0u); }
-// Emit four codes (bias removed) for columns xb..xb+3 of this lane's row.
-void acc_mul4(inout ACC a, vec4 f, uint xb) {
-    uint c = xb - g_col0;
-    a.lo = min(a.lo, c); a.hi = max(a.hi, c + 4u);
-    wbuf[g_lrow + c] = float16_t(f.x - CODE_BIAS); wbuf[g_lrow + c + 1u] = float16_t(f.y - CODE_BIAS);
-    wbuf[g_lrow + c + 2u] = float16_t(f.z - CODE_BIAS); wbuf[g_lrow + c + 3u] = float16_t(f.w - CODE_BIAS);
+ACC acc_begin(float f, float o) { return Enc(f, o - CODE_BIAS * f); }
+// Emit four finished weights for columns xb..xb+3 of this lane's row.
+void acc_mul4(inout ACC a, vec4 c, uint xb) {
+    wbuf[(g_lrow + xb - g_col0) >> 2] = f16vec4(c * a.f + a.o);
 }
 void acc_dot4(inout ACC a, uint v, uint xb) { acc_mul4(a, vec4(float(v & 0xFFu), float((v >> 8) & 0xFFu), float((v >> 16) & 0xFFu), float(v >> 24)), xb); }
-// Scale the emitted run of columns.
-void acc_axpy(inout float tot, float s, ACC a) { for (uint c = a.lo; c < a.hi; c++) wbuf[g_lrow + c] = float16_t(float(wbuf[g_lrow + c]) * s); }
-// Add a constant to the weights of a 16-column / 32-column block (the formats with a separate minimum).
-void acc_xs(inout float tot, float k, uint b) { uint c = 16u * b - g_col0; for (uint i = 0u; i < 16u; i++) wbuf[g_lrow + c + i] = float16_t(float(wbuf[g_lrow + c + i]) + k); }
-void acc_xs32(inout float tot, float k, uint b) { uint c = 16u * b - g_col0; for (uint i = 0u; i < 32u; i++) wbuf[g_lrow + c + i] = float16_t(float(wbuf[g_lrow + c + i]) + k); }
+void acc_end(inout float tot, float f, ACC a) {}
+void acc_off16(inout float tot, float k, uint b) {}
+void acc_off32(inout float tot, float k, uint b) {}
 void acc_bias(inout float tot, float f, uint b) {}
 void acc_bias32(inout float tot, float f, uint b) {}
 #else
 ACC g_tot;                         // the row's running result
 
+#if defined(BATCH) && defined(ROWS)
+ACC acc_zero() { ACC a; FOR_T A(a) = FT(0.0); return a; }
+#else
 ACC acc_zero() { ACC a; FOR_T A(a) = 0.0; return a; }
+#endif
+ACC acc_begin(SCT f, float o) { return acc_zero(); }
 // a += four weights (already floats) times four consecutive inputs
+#ifdef VLOAD
+void acc_mul4(inout ACC a, vec4 f, uint xb) { FOR_T A(a) += dot(f, X4(xb)); }
+#elif !(defined(BATCH) && defined(ROWS))
 void acc_mul4(inout ACC a, vec4 f, uint xb) { FOR_T A(a) += f.x * X(xb) + f.y * X(xb + 1u) + f.z * X(xb + 2u) + f.w * X(xb + 3u); }
+#endif
 // four byte-packed unsigned codes
+#if !(defined(BATCH) && defined(ROWS))
 void acc_dot4(inout ACC a, uint v, uint xb) { acc_mul4(a, vec4(float(v & 0xFFu), float((v >> 8) & 0xFFu), float((v >> 16) & 0xFFu), float(v >> 24)), xb); }
-void acc_axpy(inout ACC y_, float s, ACC a) { FOR_T A(y_) += s * A(a); }
+#endif
+#ifdef TOK16
+// a += sixteen weights times sixteen consecutive inputs, for two tokens at a time: four sums
+// that do not wait for one another, and 32 inputs in scalar registers.
+#define P4I(f) float p = f.x * x[i0], q = f.x * x[i1], r = f.y * x[i0 + 1u], s = f.y * x[i1 + 1u]; \
+               p += f.z * x[i0 + 2u]; q += f.z * x[i1 + 2u]; r += f.w * x[i0 + 3u]; s += f.w * x[i1 + 3u];
+#define P4(f, k) p += f.x * x[i0 + k]; q += f.x * x[i1 + k]; r += f.y * x[i0 + k + 1u]; s += f.y * x[i1 + k + 1u]; \
+                 p += f.z * x[i0 + k + 2u]; q += f.z * x[i1 + k + 2u]; r += f.w * x[i0 + k + 3u]; s += f.w * x[i1 + k + 3u];
+#ifdef XTILE
+// The expert tiles take four tokens at a time, 64 inputs in scalar registers: each pair of
+// tokens is a trip to the scalar loads' cache and back, and a workgroup's time is the sum of
+// those trips (1,152 of them for a tile of 16 and 2,304 columns: 850 us, with the card not busy).
+#define Q4I(f) float p = f.x * x[i0], q = f.x * x[i1], r = f.x * x[i2], s = f.x * x[i3]; \
+               p += f.y * x[i0 + 1u]; q += f.y * x[i1 + 1u]; r += f.y * x[i2 + 1u]; s += f.y * x[i3 + 1u]; \
+               p += f.z * x[i0 + 2u]; q += f.z * x[i1 + 2u]; r += f.z * x[i2 + 2u]; s += f.z * x[i3 + 2u]; \
+               p += f.w * x[i0 + 3u]; q += f.w * x[i1 + 3u]; r += f.w * x[i2 + 3u]; s += f.w * x[i3 + 3u];
+#define Q4(f, k) p += f.x * x[i0 + k]; q += f.x * x[i1 + k]; r += f.x * x[i2 + k]; s += f.x * x[i3 + k]; \
+                 p += f.y * x[i0 + k + 1u]; q += f.y * x[i1 + k + 1u]; r += f.y * x[i2 + k + 1u]; s += f.y * x[i3 + k + 1u]; \
+                 p += f.z * x[i0 + k + 2u]; q += f.z * x[i1 + k + 2u]; r += f.z * x[i2 + k + 2u]; s += f.z * x[i3 + k + 2u]; \
+                 p += f.w * x[i0 + k + 3u]; q += f.w * x[i1 + k + 3u]; r += f.w * x[i2 + k + 3u]; s += f.w * x[i3 + k + 3u];
+void acc_mul16(inout ACC a, vec4 f0, vec4 f1, vec4 f2, vec4 f3, uint xb) {
+    for (uint t = 0u; t < T; t += 4u) {
+        uint i0 = XOFF(t) + xb, i1 = XOFF(t + 1u) + xb, i2 = XOFF(t + 2u) + xb, i3 = XOFF(t + 3u) + xb;
+        Q4I(f0) Q4(f1, 4u) Q4(f2, 8u) Q4(f3, 12u)
+        a[t] += p; a[t + 1u] += q; a[t + 2u] += r; a[t + 3u] += s;
+    }
+}
+#else
+// An odd tile's last token, alone.
+#define S4I(f) float p = f.x * x[i0], r = f.y * x[i0 + 1u]; p += f.z * x[i0 + 2u]; r += f.w * x[i0 + 3u];
+#define S4(f, k) p += f.x * x[i0 + k]; r += f.y * x[i0 + k + 1u]; p += f.z * x[i0 + k + 2u]; r += f.w * x[i0 + k + 3u];
+void acc_mul16(inout ACC a, vec4 f0, vec4 f1, vec4 f2, vec4 f3, uint xb) {
+    for (uint t = 0u; t < (T & ~1u); t += 2u) {
+        uint i0 = XOFF(t) + xb, i1 = XOFF(t + 1u) + xb;
+        P4I(f0) P4(f1, 4u) P4(f2, 8u) P4(f3, 12u)
+        a[t] += p + r; a[t + 1u] += q + s;
+    }
+#ifdef TODD
+    {
+        uint i0 = XOFF(T - 1u) + xb;
+        S4I(f0) S4(f1, 4u) S4(f2, 8u) S4(f3, 12u)
+        a[T - 1u] += p + r;
+    }
+#endif
+}
+#endif
+vec4 bytes4(uint v) { return vec4(float(v & 0xFFu), float((v >> 8) & 0xFFu), float((v >> 16) & 0xFFu), float(v >> 24)); }
+#if defined(BATCH) && defined(ROWS)
+// The same for the rows of a lane: f[c] are the weights of column c.
+#define P4RI(f) FT p = f[0] * x[i0], q = f[0] * x[i1], r = f[1] * x[i0 + 1u], s = f[1] * x[i1 + 1u]; \
+                p += f[2] * x[i0 + 2u]; q += f[2] * x[i1 + 2u]; r += f[3] * x[i0 + 3u]; s += f[3] * x[i1 + 3u];
+#define P4R(f, k) p += f[0] * x[i0 + k]; q += f[0] * x[i1 + k]; r += f[1] * x[i0 + k + 1u]; s += f[1] * x[i1 + k + 1u]; \
+                  p += f[2] * x[i0 + k + 2u]; q += f[2] * x[i1 + k + 2u]; r += f[3] * x[i0 + k + 3u]; s += f[3] * x[i1 + k + 3u];
+FM bytes4r(WT v) { return FM(FT(v & 0xFFu), FT((v >> 8) & 0xFFu), FT((v >> 16) & 0xFFu), FT(v >> 24)); }
+#define S4RI(f) FT p = f[0] * x[i0], r = f[1] * x[i0 + 1u]; p += f[2] * x[i0 + 2u]; r += f[3] * x[i0 + 3u];
+#define S4R(f, k) p += f[0] * x[i0 + k]; r += f[1] * x[i0 + k + 1u]; p += f[2] * x[i0 + k + 2u]; r += f[3] * x[i0 + k + 3u];
+void acc_mul16r(inout ACC a, FM f0, FM f1, FM f2, FM f3, uint xb) {
+    for (uint t = 0u; t < (T & ~1u); t += 2u) {
+        uint i0 = XOFF(t) + xb, i1 = XOFF(t + 1u) + xb;
+        P4RI(f0) P4R(f1, 4u) P4R(f2, 8u) P4R(f3, 12u)
+        a[t] += p + r; a[t + 1u] += q + s;
+    }
+#ifdef TODD
+    {
+        uint i0 = XOFF(T - 1u) + xb;
+        S4RI(f0) S4R(f1, 4u) S4R(f2, 8u) S4R(f3, 12u)
+        a[T - 1u] += p + r;
+    }
+#endif
+}
+void acc_dot16r(inout ACC a, WT v0, WT v1, WT v2, WT v3, uint xb) { acc_mul16r(a, bytes4r(v0), bytes4r(v1), bytes4r(v2), bytes4r(v3), xb); }
+#endif
+void acc_dot16(inout ACC a, uint v0, uint v1, uint v2, uint v3, uint xb) { acc_mul16(a, bytes4(v0), bytes4(v1), bytes4(v2), bytes4(v3), xb); }
+#endif
+void acc_end(inout ACC y_, SCT s, ACC a) { FOR_T A(y_) += s * A(a); }
 // a += k * (sum of x over the 16-column block b)      /  over the 32 columns starting at block b
-void acc_xs(inout ACC a, float k, uint b) { FOR_T A(a) += k * XS(b); }
-void acc_xs32(inout ACC a, float k, uint b) { FOR_T A(a) += k * (XS(b) + XS(b + 1u)); }
+void acc_off16(inout ACC a, SCT k, uint b) { FOR_T A(a) += k * XS(b); }
+void acc_off32(inout ACC a, SCT k, uint b) { FOR_T A(a) += k * (XS(b) + XS(b + 1u)); }
 // Remove the code bias of a block whose scale is f: a -= CODE_BIAS * f * (block sum of x)
-void acc_bias(inout ACC a, float f, uint b) { acc_xs(a, -CODE_BIAS * f, b); }
-void acc_bias32(inout ACC a, float f, uint b) { acc_xs32(a, -CODE_BIAS * f, b); }
+void acc_bias(inout ACC a, SCT f, uint b) { acc_off16(a, -CODE_BIAS * f, b); }
+void acc_bias32(inout ACC a, SCT f, uint b) { acc_off32(a, -CODE_BIAS * f, b); }
 #endif
 
 #if defined(FMT_IQ4_XS) || defined(FMT_IQ4_NL) || defined(FMT_NVFP4)
@@ -176,7 +426,21 @@ float lut(uint c) {
     uint64_t t = (c & 8u) != 0u ? hi : lo;
     return float(uint(t >> ((c & 7u) * 8u)) & 0xFFu);
 }
+#if defined(BATCH) && defined(ROWS)
+#if ROWS == 2
+FT lut_r(WT c) { return FT(lut(c.x), lut(c.y)); }
+#else
+FT lut_r(WT c) { return FT(lut(c.x), lut(c.y), lut(c.z), lut(c.w)); }
+#endif
+FM lut4r(WT v) { return FM(lut_r(v & 0xFFu), lut_r((v >> 8) & 0xFFu), lut_r((v >> 16) & 0xFFu), lut_r(v >> 24)); }
+void acc_dot16cr(inout ACC a, WT v0, WT v1, WT v2, WT v3, uint xb) { acc_mul16r(a, lut4r(v0), lut4r(v1), lut4r(v2), lut4r(v3), xb); }
+#else
 void acc_dot4c(inout ACC a, uint v, uint xb) { acc_mul4(a, vec4(lut(v & 0xFFu), lut((v >> 8) & 0xFFu), lut((v >> 16) & 0xFFu), lut(v >> 24)), xb); }
+#ifdef TOK16
+vec4 lut4(uint v) { return vec4(lut(v & 0xFFu), lut((v >> 8) & 0xFFu), lut((v >> 16) & 0xFFu), lut(v >> 24)); }
+void acc_dot16c(inout ACC a, uint v0, uint v1, uint v2, uint v3, uint xb) { acc_mul16(a, lut4(v0), lut4(v1), lut4(v2), lut4(v3), xb); }
+#endif
+#endif
 #endif
 
 #if defined(FMT_Q4_K) || defined(FMT_Q5_K)
@@ -200,11 +464,67 @@ uvec2 scale_min(uint j, uint s0, uint s1, uint s2) {
 #endif
 // words: 0 = d | dmin<<16, 1..3 = scales, [Q5_K: 4..11 = high bits,] then 32 words of nibbles
 // (low nibble: first 32 columns of a pair of sub-blocks).   weight = d * scale * code - dmin * min
-void superblock(uint xb) {
+#if defined(BATCH) && defined(ROWS)
+void scale_min_r(uint j, WT s0, WT s1, WT s2, out WT sc, out WT mn) {
+    if (j < 4u) { sc = (s0 >> (8u * j)) & 63u; mn = (s1 >> (8u * j)) & 63u; return; }
+    uint jj = j - 4u;
+    sc = ((s2 >> (8u * jj)) & 15u) | (((s0 >> (8u * jj + 6u)) & 3u) << 4);
+    mn = ((s2 >> (8u * jj + 4u)) & 15u) | (((s1 >> (8u * jj + 6u)) & 3u) << 4);
+}
+void superblock(uint xb, uint p_lo, uint p_hi) {
+    WT w0 = LW(0u), s0 = LW(1u), s1 = LW(2u), s2 = LW(3u);
+    FT d = HALF_LO(w0), dmin = HALF_HI(w0);
+    uint sx = xb >> 4;
+    for (uint g = p_lo; g < p_hi; g++) {
+        WT sa, ma, sb_, mb;
+        scale_min_r(2u * g, s0, s1, s2, sa, ma); scale_min_r(2u * g + 1u, s0, s1, s2, sb_, mb);
+        FT fa = d * FT(sa), fb = d * FT(sb_), oa = -dmin * FT(ma), ob = -dmin * FT(mb);
+        ACC a = acc_zero(), b = acc_zero();
+        uint c0 = xb + 64u * g;
+        for (uint hh = 0u; hh < 2u; hh++) {     // 16 columns of each of the two sub-blocks at a time
+            WT va[4], vb[4];
+            for (uint k = 0u; k < 4u; k++) {
+                WT v = LW(QS0 + 8u * g + 4u * hh + k);
+#if defined(FMT_Q4_K)
+                va[k] = v & M4; vb[k] = (v >> 4) & M4;
+#else
+                WT h = LW(4u + 4u * hh + k);
+                va[k] = (v & M4) | (((h >> (2u * g)) & 0x01010101u) << 4);
+                vb[k] = ((v >> 4) & M4) | (((h >> (2u * g + 1u)) & 0x01010101u) << 4);
+#endif
+            }
+            acc_dot16r(a, va[0], va[1], va[2], va[3], c0 + 16u * hh);
+            acc_dot16r(b, vb[0], vb[1], vb[2], vb[3], c0 + 32u + 16u * hh);
+        }
+        acc_end(g_tot, fa, a);
+        acc_end(g_tot, fb, b);
+        acc_off32(g_tot, oa, sx + 4u * g);
+        acc_off32(g_tot, ob, sx + 4u * g + 2u);
+    }
+}
+#else
+void superblock(uint xb, uint p_lo, uint p_hi) {
     vec2 dm = unpackHalf2x16(LW(0u));
     uint s0 = LW(1u), s1 = LW(2u), s2 = LW(3u), sx = xb >> 4;
-    for (uint g = 0u; g < 4u; g++) {
-        ACC a = acc_zero(), b = acc_zero();
+    for (uint g = p_lo; g < p_hi; g++) {
+        uvec2 ja = scale_min(2u * g, s0, s1, s2), jb = scale_min(2u * g + 1u, s0, s1, s2);
+        float fa = dm.x * float(ja.x), fb = dm.x * float(jb.x), oa = -dm.y * float(ja.y), ob = -dm.y * float(jb.y);
+        ACC a = acc_begin(fa, oa), b = acc_begin(fb, ob);
+#ifdef TOK16
+        uint va[8], vb[8], c0 = xb + 64u * g;
+        for (uint k = 0u; k < 8u; k++) {
+            uint v = LW(QS0 + 8u * g + k);
+#if defined(FMT_Q4_K)
+            va[k] = v & M4; vb[k] = (v >> 4) & M4;
+#else
+            uint h = LW(4u + k);
+            va[k] = (v & M4) | (((h >> (2u * g)) & 0x01010101u) << 4);
+            vb[k] = ((v >> 4) & M4) | (((h >> (2u * g + 1u)) & 0x01010101u) << 4);
+#endif
+        }
+        acc_dot16(a, va[0], va[1], va[2], va[3], c0);       acc_dot16(a, va[4], va[5], va[6], va[7], c0 + 16u);
+        acc_dot16(b, vb[0], vb[1], vb[2], vb[3], c0 + 32u); acc_dot16(b, vb[4], vb[5], vb[6], vb[7], c0 + 48u);
+#else
         for (uint k = 0u; k < 8u; k++) {
             uint v = LW(QS0 + 8u * g + k), c = xb + 64u * g + 4u * k;
 #if defined(FMT_Q4_K)
@@ -216,36 +536,49 @@ void superblock(uint xb) {
             acc_dot4(b, ((v >> 4) & M4) | (((h >> (2u * g + 1u)) & 0x01010101u) << 4), c + 32u);
 #endif
         }
-        uvec2 ja = scale_min(2u * g, s0, s1, s2), jb = scale_min(2u * g + 1u, s0, s1, s2);
-        acc_axpy(g_tot, dm.x * float(ja.x), a);
-        acc_axpy(g_tot, dm.x * float(jb.x), b);
-        acc_xs32(g_tot, -dm.y * float(ja.y), sx + 4u * g);
-        acc_xs32(g_tot, -dm.y * float(jb.y), sx + 4u * g + 2u);
+#endif
+        acc_end(g_tot, fa, a);
+        acc_end(g_tot, fb, b);
+        acc_off32(g_tot, oa, sx + 4u * g);
+        acc_off32(g_tot, ob, sx + 4u * g + 2u);
     }
 }
+#endif
 #elif defined(FMT_Q6_K)
 #define SB 256u
 #define NW 53u
 // words: 0..31 = low nibbles, 32..47 = high 2 bits, 48..51 = int8 scales, 52 = d.   weight = d * scale * (code - 32)
-float scale8(uint idx) { return float(bitfieldExtract(int(LW(48u + (idx >> 2))), int(8u * (idx & 3u)), 8)); }
-void superblock(uint xb) {
-    float d = unpackHalf2x16(LW(52u)).x;
+SCT scale8(uint idx) { return SCT(bitfieldExtract(IT(LW(48u + (idx >> 2))), int(8u * (idx & 3u)), 8)); }
+void superblock(uint xb, uint p_lo, uint p_hi) {
+    SCT d = HALF_LO(LW(52u));
     uint sx = xb >> 4;
     // Each half (n) holds four quarters of 32 columns; quarter q takes the low (q < 2) or high
     // nibbles of the first (q even) or second (q odd) 32 bytes, and bit pair q of the high bits.
-    for (uint n = 0u; n < 2u; n++)
+    // Part P covers half n = P / 2 and its quarters q = 2 (P % 2) and the next: 64 columns.
+    for (uint P = p_lo; P < p_hi; P++)
         for (uint is = 0u; is < 2u; is++)
-            for (uint q = 0u; q < 4u; q++) {
-                ACC a = acc_zero();
+            for (uint q = 2u * (P & 1u); q < 2u * (P & 1u) + 2u; q++) {
+                uint n = P >> 1;
+                uint si = 8u * n + is + 2u * q;       // scale / 16-column block index
+                SCT f = d * scale8(si);
+                ACC a = acc_begin(f, 0.0);
+#ifdef TOK16
+                WT cw[4];
+#endif
                 for (uint k4 = 0u; k4 < 4u; k4++) {
                     uint kk = 4u * is + k4;
-                    uint lo = LW(16u * n + 8u * (q & 1u) + kk), h = LW(32u + 8u * n + kk);
-                    uint nib = q >= 2u ? (lo >> 4) & M4 : lo & M4;
+                    WT lo = LW(16u * n + 8u * (q & 1u) + kk), h = LW(32u + 8u * n + kk);
+                    WT nib = q >= 2u ? (lo >> 4) & M4 : lo & M4;
+#ifdef TOK16
+                    cw[k4] = nib | (((h >> (2u * q)) & 0x03030303u) << 4);
+#else
                     acc_dot4(a, nib | (((h >> (2u * q)) & 0x03030303u) << 4), xb + 128u * n + 32u * q + 4u * kk);
+#endif
                 }
-                uint si = 8u * n + is + 2u * q;       // scale / 16-column block index
-                float f = d * scale8(si);
-                acc_axpy(g_tot, f, a); acc_bias(g_tot, f, sx + si);
+#ifdef TOK16
+                ACC_DOT16(a, cw[0], cw[1], cw[2], cw[3], xb + 128u * n + 32u * q + 16u * is);
+#endif
+                acc_end(g_tot, f, a); acc_bias(g_tot, f, sx + si);
             }
 }
 #elif defined(FMT_Q3_K)
@@ -253,52 +586,79 @@ void superblock(uint xb) {
 #define NW 28u
 // words: 0..7 = high bit masks, 8..23 = 2-bit codes, 24..26 = packed 6-bit scales, 27 = d.
 // weight = d * (scale - 32) * (code - 4), code = low 2 bits + 4 * high bit
-void superblock(uint xb) {
+void superblock(uint xb, uint p_lo, uint p_hi) {
     float d = unpackHalf2x16(LW(27u)).x;
     uint a0 = LW(24u), a1 = LW(25u), tt = LW(26u), sx = xb >> 4;
     uint sw[4];
     sw[0] = (a0 & M4) | ((tt & 0x03030303u) << 4);          sw[1] = (a1 & M4) | (((tt >> 2) & 0x03030303u) << 4);
     sw[2] = ((a0 >> 4) & M4) | (((tt >> 4) & 0x03030303u) << 4); sw[3] = ((a1 >> 4) & M4) | (((tt >> 6) & 0x03030303u) << 4);
-    for (uint n = 0u; n < 2u; n++)
-        for (uint j = 0u; j < 4u; j++)
+    for (uint P = p_lo; P < p_hi; P++)
+        for (uint j = 2u * (P & 1u); j < 2u * (P & 1u) + 2u; j++)
             for (uint hh = 0u; hh < 2u; hh++) {
-                ACC a = acc_zero();
+                uint n = P >> 1;
+                uint is = 8u * n + 2u * j + hh;
+                float f = d * float(int(BYTE(sw[is >> 2], is & 3u)) - 32);
+                ACC a = acc_begin(f, 0.0);
+#ifdef TOK16
+                uint cw[4];
+                for (uint k = 0u; k < 4u; k++) {
+                    uint q = LW(8u + 8u * n + 4u * hh + k), hm = LW(4u * hh + k);
+                    cw[k] = ((q >> (2u * j)) & 0x03030303u) | (((hm >> (4u * n + j)) & 0x01010101u) << 2);
+                }
+                acc_dot16(a, cw[0], cw[1], cw[2], cw[3], xb + 128u * n + 32u * j + 16u * hh);
+#else
                 for (uint k = 0u; k < 4u; k++) {
                     uint q = LW(8u + 8u * n + 4u * hh + k), hm = LW(4u * hh + k);
                     acc_dot4(a, ((q >> (2u * j)) & 0x03030303u) | (((hm >> (4u * n + j)) & 0x01010101u) << 2), xb + 128u * n + 32u * j + 16u * hh + 4u * k);
                 }
-                uint is = 8u * n + 2u * j + hh;
-                float f = d * float(int(BYTE(sw[is >> 2], is & 3u)) - 32);
-                acc_axpy(g_tot, f, a); acc_bias(g_tot, f, sx + is);
+#endif
+                acc_end(g_tot, f, a); acc_bias(g_tot, f, sx + is);
             }
 }
 #elif defined(FMT_IQ4_XS)
 #define SB 256u
 #define NW 34u
 // words: 0 = d | scales_h<<16, 1 = scales_l, 2..33 = nibbles.   weight = d * (ls - 32) * level[code]
-void superblock(uint xb) {
-    uint w0 = LW(0u), sl = LW(1u), sx = xb >> 4;
-    float d = unpackHalf2x16(w0).x;
-    for (uint ib = 0u; ib < 8u; ib++) {
-        ACC a = acc_zero();
+void superblock(uint xb, uint p_lo, uint p_hi) {
+    WT w0 = LW(0u), sl = LW(1u);
+    uint sx = xb >> 4;
+    SCT d = HALF_LO(w0);
+    for (uint ib = 2u * p_lo; ib < 2u * p_hi; ib++) {
+        WT ls = ((sl >> (4u * ib)) & 15u) | (((w0 >> (16u + 2u * ib)) & 3u) << 4);
+        SCT f = d * SCT(IT(ls) - 32);
+        ACC a = acc_begin(f, 0.0);
+#ifdef TOK16
+        WT v0 = LW(2u + 4u * ib), v1 = LW(3u + 4u * ib), v2 = LW(4u + 4u * ib), v3 = LW(5u + 4u * ib);
+        ACC_DOT16C(a, v0 & M4, v1 & M4, v2 & M4, v3 & M4, xb + 32u * ib);
+        ACC_DOT16C(a, (v0 >> 4) & M4, (v1 >> 4) & M4, (v2 >> 4) & M4, (v3 >> 4) & M4, xb + 32u * ib + 16u);
+#else
         for (uint k = 0u; k < 4u; k++) {
             uint v = LW(2u + 4u * ib + k), c = xb + 32u * ib + 4u * k;
             acc_dot4c(a, v & M4, c); acc_dot4c(a, (v >> 4) & M4, c + 16u);
         }
-        uint ls = ((sl >> (4u * ib)) & 15u) | (((w0 >> (16u + 2u * ib)) & 3u) << 4);
-        float f = d * float(int(ls) - 32);
-        acc_axpy(g_tot, f, a); acc_bias32(g_tot, f, sx + 2u * ib);
+#endif
+        acc_end(g_tot, f, a); acc_bias32(g_tot, f, sx + 2u * ib);
     }
 }
 #elif defined(FMT_IQ4_NL) || defined(FMT_Q4_0)
 #define SB 64u
 #define NW 9u
 // words: 0 = d0 | d1<<16, 1..4 = nibbles of block 0, 5..8 = nibbles of block 1
-void superblock(uint xb) {
+void superblock(uint xb, uint p_lo, uint p_hi) {
     vec2 dd = unpackHalf2x16(LW(0u));
     uint sx = xb >> 4;
     for (uint blk = 0u; blk < 2u; blk++) {
-        ACC a = acc_zero();
+        ACC a = acc_begin(dd[blk], 0.0);
+#ifdef TOK16
+        uint v0 = LW(1u + 4u * blk), v1 = LW(2u + 4u * blk), v2 = LW(3u + 4u * blk), v3 = LW(4u + 4u * blk);
+#if defined(FMT_IQ4_NL)
+        acc_dot16c(a, v0 & M4, v1 & M4, v2 & M4, v3 & M4, xb + 32u * blk);
+        acc_dot16c(a, (v0 >> 4) & M4, (v1 >> 4) & M4, (v2 >> 4) & M4, (v3 >> 4) & M4, xb + 32u * blk + 16u);
+#else
+        acc_dot16(a, v0 & M4, v1 & M4, v2 & M4, v3 & M4, xb + 32u * blk);
+        acc_dot16(a, (v0 >> 4) & M4, (v1 >> 4) & M4, (v2 >> 4) & M4, (v3 >> 4) & M4, xb + 32u * blk + 16u);
+#endif
+#else
         for (uint k = 0u; k < 4u; k++) {
             uint v = LW(1u + 4u * blk + k), c = xb + 32u * blk + 4u * k;
 #if defined(FMT_IQ4_NL)
@@ -307,7 +667,8 @@ void superblock(uint xb) {
             acc_dot4(a, v & M4, c); acc_dot4(a, (v >> 4) & M4, c + 16u);
 #endif
         }
-        acc_axpy(g_tot, dd[blk], a);
+#endif
+        acc_end(g_tot, dd[blk], a);
         acc_bias32(g_tot, dd[blk], sx + 2u * blk);
     }
 }
@@ -315,13 +676,20 @@ void superblock(uint xb) {
 #define SB 64u
 #define NW 17u
 // words: 0 = d0 | d1<<16, 1..8 = bytes of block 0 (biased by 128), 9..16 = bytes of block 1
-void superblock(uint xb) {
-    vec2 dd = unpackHalf2x16(LW(0u));
+void superblock(uint xb, uint p_lo, uint p_hi) {
+    WT w0 = LW(0u);
+    SCT d0 = HALF_LO(w0), d1 = HALF_HI(w0);
     uint sx = xb >> 4;
     for (uint blk = 0u; blk < 2u; blk++) {
-        ACC a = acc_zero();
+        SCT db = blk == 0u ? d0 : d1;
+        ACC a = acc_begin(db, 0.0);
+#ifdef TOK16
+        ACC_DOT16(a, LW(1u + 8u * blk), LW(2u + 8u * blk), LW(3u + 8u * blk), LW(4u + 8u * blk), xb + 32u * blk);
+        ACC_DOT16(a, LW(5u + 8u * blk), LW(6u + 8u * blk), LW(7u + 8u * blk), LW(8u + 8u * blk), xb + 32u * blk + 16u);
+#else
         for (uint k = 0u; k < 8u; k++) acc_dot4(a, LW(1u + 8u * blk + k), xb + 32u * blk + 4u * k);
-        acc_axpy(g_tot, dd[blk], a); acc_bias32(g_tot, dd[blk], sx + 2u * blk);
+#endif
+        acc_end(g_tot, db, a); acc_bias32(g_tot, db, sx + 2u * blk);
     }
 }
 #elif defined(FMT_NVFP4)
@@ -333,16 +701,34 @@ float ue4m3_half(uint b) {
     float v = e == 0u ? float(m) * (1.0 / 1024.0) : uintBitsToFloat(((e + 119u) << 23) | (m << 20));
     return (b == 0u || b == 0x7Fu) ? 0.0 : v;
 }
-void superblock(uint xb) {
+// Four E2M1 codes, one per byte, to their doubled values biased by +12 (what lut() gives), all
+// four at once: bit 3 is the sign, bits 2..1 the exponent e, bit 0 the mantissa b, and the
+// magnitude is b for e = 0 and (2 + b) << (e - 1) otherwise. A dozen operations per word; the
+// table took a 64-bit shift per code, more than the multiply-adds of a small tile.
+uint e2m1x4(uint x) {
+    const uint one = 0x01010101u;
+    uint b = x & one, e1 = (x >> 1) & one, ge2 = (x >> 2) & one, sg = (x >> 3) & one;
+    uint nz = (e1 | ge2) * 255u, t = 0x02020202u | b;
+    uint m = (t & nz) | (b & ~nz);
+    m += m & (ge2 * 255u);
+    m += m & ((e1 & ge2) * 255u);
+    return 0x0C0C0C0Cu + m - 2u * (m & (sg * 255u));
+}
+void superblock(uint xb, uint p_lo, uint p_hi) {
     uint w0 = LW(0u), sx = xb >> 4;
     for (uint s = 0u; s < 4u; s++) {
-        ACC a = acc_zero();
+        float f = ue4m3_half(BYTE(w0, s));
+        ACC a = acc_begin(f, 0.0);
+#ifdef TOK16
+        uint v0 = LW(1u + 2u * s), v1 = LW(2u + 2u * s);
+        acc_dot16(a, e2m1x4(v0 & M4), e2m1x4(v1 & M4), e2m1x4((v0 >> 4) & M4), e2m1x4((v1 >> 4) & M4), xb + 16u * s);
+#else
         for (uint k = 0u; k < 2u; k++) {
             uint v = LW(1u + 2u * s + k), c = xb + 16u * s + 4u * k;
-            acc_dot4c(a, v & M4, c); acc_dot4c(a, (v >> 4) & M4, c + 8u);
+            acc_dot4(a, e2m1x4(v & M4), c); acc_dot4(a, e2m1x4((v >> 4) & M4), c + 8u);
         }
-        float f = ue4m3_half(BYTE(w0, s));
-        acc_axpy(g_tot, f, a); acc_bias(g_tot, f, sx + s);
+#endif
+        acc_end(g_tot, f, a); acc_bias(g_tot, f, sx + s);
     }
 }
 #elif defined(FMT_IQ3_S) || defined(FMT_IQ3_XXS) || defined(FMT_IQ2_S) || defined(FMT_IQ2_XS) || defined(FMT_IQ2_XXS)
@@ -363,80 +749,85 @@ uint signs8(uint s7) { return s7 | ((uint(bitCount(s7)) & 1u) << 7); }
 #if defined(FMT_IQ3_S)
 #define NW 28u
 // words: 0 = d, 1 = eight 4-bit scales, 2..3 = high index bits, 4..19 = index bytes, 20..27 = sign bytes; table: 512 x 4
-void superblock(uint xb) {
+void superblock(uint xb, uint p_lo, uint p_hi) {
     float d = unpackHalf2x16(LW(0u)).x;
     uint scales = LW(1u);
-    for (uint ib = 0u; ib < 8u; ib++) {
+    for (uint ib = 2u * p_lo; ib < 2u * p_hi; ib++) {
         uint q0 = LW(4u + 2u * ib), q1 = LW(5u + 2u * ib), sgw = LW(20u + ib);
         uint qh = BYTE(LW(2u + (ib >> 2)), ib & 3u);
-        ACC a = acc_zero();
+        float f = d * float(1u + 2u * ((scales >> (4u * ib)) & 15u));
+        ACC a = acc_begin(f, 0.0);
         for (uint l = 0u; l < 4u; l++) {
             uint qw = l < 2u ? q0 : q1, sh = 2u * (l & 1u);
             uint i1 = BYTE(qw, sh) | ((qh << (8u - 2u * l)) & 256u), i2 = BYTE(qw, sh + 1u) | ((qh << (7u - 2u * l)) & 256u);
             uint sg = BYTE(sgw, l), c = xb + 32u * ib + 8u * l;
             acc_dot4s(a, grid[i1], sg, c); acc_dot4s(a, grid[i2], sg >> 4, c + 4u);
         }
-        acc_axpy(g_tot, d * float(1u + 2u * ((scales >> (4u * ib)) & 15u)), a);
+        acc_end(g_tot, f, a);
     }
 }
 #elif defined(FMT_IQ3_XXS)
 #define NW 25u
 // words: 0 = d, 1..16 = index bytes, 17..24 = four 7-bit sign groups + 4-bit scale; table: 256 x 4
-void superblock(uint xb) {
+void superblock(uint xb, uint p_lo, uint p_hi) {
     float d = unpackHalf2x16(LW(0u)).x;
-    for (uint ib = 0u; ib < 8u; ib++) {
+    for (uint ib = 2u * p_lo; ib < 2u * p_hi; ib++) {
         uint q0 = LW(1u + 2u * ib), q1 = LW(2u + 2u * ib), sas = LW(17u + ib);
-        ACC a = acc_zero();
+        float f = d * 0.5 * (0.5 + float(sas >> 28));
+        ACC a = acc_begin(f, 0.0);
         for (uint l = 0u; l < 4u; l++) {
             uint qw = l < 2u ? q0 : q1, sh = 2u * (l & 1u), sg = signs8((sas >> (7u * l)) & 127u), c = xb + 32u * ib + 8u * l;
             acc_dot4s(a, grid[BYTE(qw, sh)], sg, c); acc_dot4s(a, grid[BYTE(qw, sh + 1u)], sg >> 4, c + 4u);
         }
-        acc_axpy(g_tot, d * 0.5 * (0.5 + float(sas >> 28)), a);
+        acc_end(g_tot, f, a);
     }
 }
 #elif defined(FMT_IQ2_S)
 #define NW 21u
 // words: 0 = d, 1..8 = index bytes, 9..16 = sign bytes, 17..18 = high index bits, 19..20 = two 4-bit scales per 32 weights; table: 1024 x 8
-void superblock(uint xb) {
+void superblock(uint xb, uint p_lo, uint p_hi) {
     float d = unpackHalf2x16(LW(0u)).x;
-    for (uint ib = 0u; ib < 8u; ib++) {
+    for (uint ib = 2u * p_lo; ib < 2u * p_hi; ib++) {
         uint qw = LW(1u + ib), sgw = LW(9u + ib), qh = BYTE(LW(17u + (ib >> 2)), ib & 3u), sc = BYTE(LW(19u + (ib >> 2)), ib & 3u);
         for (uint hf = 0u; hf < 2u; hf++) {
-            ACC a = acc_zero();
+            float f = d * 0.25 * (0.5 + float((sc >> (4u * hf)) & 15u));
+            ACC a = acc_begin(f, 0.0);
             for (uint l = 2u * hf; l < 2u * hf + 2u; l++)
                 acc_dot8s(a, BYTE(qw, l) | ((qh << (8u - 2u * l)) & 0x300u), BYTE(sgw, l), xb + 32u * ib + 8u * l);
-            acc_axpy(g_tot, d * 0.25 * (0.5 + float((sc >> (4u * hf)) & 15u)), a);
+            acc_end(g_tot, f, a);
         }
     }
 }
 #elif defined(FMT_IQ2_XS)
 #define NW 19u
 // words: 0 = d, 1..16 = 16-bit codes (9-bit index, 7 sign bits), 17..18 = two 4-bit scales per 32 weights; table: 512 x 8
-void superblock(uint xb) {
+void superblock(uint xb, uint p_lo, uint p_hi) {
     float d = unpackHalf2x16(LW(0u)).x;
-    for (uint ib = 0u; ib < 8u; ib++) {
+    for (uint ib = 2u * p_lo; ib < 2u * p_hi; ib++) {
         uint sc = BYTE(LW(17u + (ib >> 2)), ib & 3u);
         for (uint hf = 0u; hf < 2u; hf++) {
             uint qw = LW(1u + 2u * ib + hf);
-            ACC a = acc_zero();
+            float f = d * 0.25 * (0.5 + float((sc >> (4u * hf)) & 15u));
+            ACC a = acc_begin(f, 0.0);
             for (uint l = 0u; l < 2u; l++) {
                 uint v = (qw >> (16u * l)) & 0xFFFFu;
                 acc_dot8s(a, v & 511u, signs8(v >> 9), xb + 32u * ib + 16u * hf + 8u * l);
             }
-            acc_axpy(g_tot, d * 0.25 * (0.5 + float((sc >> (4u * hf)) & 15u)), a);
+            acc_end(g_tot, f, a);
         }
     }
 }
 #else
 #define NW 17u
 // IQ2_XXS words: 0 = d, then per 32 weights: four index bytes, and four 7-bit sign groups + 4-bit scale; table: 256 x 8
-void superblock(uint xb) {
+void superblock(uint xb, uint p_lo, uint p_hi) {
     float d = unpackHalf2x16(LW(0u)).x;
-    for (uint ib = 0u; ib < 8u; ib++) {
+    for (uint ib = 2u * p_lo; ib < 2u * p_hi; ib++) {
         uint qw = LW(1u + 2u * ib), sas = LW(2u + 2u * ib);
-        ACC a = acc_zero();
+        float f = d * 0.25 * (0.5 + float(sas >> 28));
+        ACC a = acc_begin(f, 0.0);
         for (uint l = 0u; l < 4u; l++) acc_dot8s(a, BYTE(qw, l), signs8((sas >> (7u * l)) & 127u), xb + 32u * ib + 8u * l);
-        acc_axpy(g_tot, d * 0.25 * (0.5 + float(sas >> 28)), a);
+        acc_end(g_tot, f, a);
     }
 }
 #endif
@@ -444,78 +835,116 @@ void superblock(uint xb) {
 #error "no weight format selected"
 #endif
 
-#if defined(WMMA) && defined(WMMA_EMU)
+#if defined(WMMA)
+#ifndef WMMA_EMU
+#define CM(use) coopmat<float16_t, gl_ScopeSubgroup, 16, 16, use>
+#define CMACC coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>
+#endif
+#define NRT (WG / 16u)             // 16-row tiles per workgroup
+#define PARTS (SB / CHUNK)         // chunks per super-block: 4 for the 256-column formats, 1 for the others
+#define ST4(t) ST(t, 0u) ST(t, 1u) ST(t + 1u, 0u) ST(t + 1u, 1u) ST(t + 2u, 0u) ST(t + 2u, 1u) ST(t + 3u, 0u) ST(t + 3u, 1u)
 void main() {
-    uint row = gl_GlobalInvocationID.x, t0 = gl_WorkGroupID.y * 16u;
+    uint row = gl_GlobalInvocationID.x, rows0 = gl_WorkGroupID.x * WG;
     g_lrow = gl_LocalInvocationID.x * CHUNK;
-    float acc[16];
-    for (uint t = 0u; t < 16u; t++) acc[t] = 0.0;
-    uint n_chunks = pc.n_sb * SB / CHUNK;
-    for (uint ch = 0u; ch < n_chunks; ch++) {
+#ifdef XW
+    uint tb = gl_WorkGroupID.y * 4u, xid = tinfo[tb], nt = min(uint(NTT), tinfo[tb + 1u]), t0 = tinfo[tb + 2u];   // "tokens" are places here
+    uint ebase = xid * pc.n_sb * NW * pc.stride;
+    g_ws = bias[xid];
+#else
+    uint t0 = gl_WorkGroupID.y * uint(16 * NTT), ebase = 0u;
+    uint nt = min(uint(NTT), (pc.n_tokens - t0 + 15u) / 16u);          // token tiles of this workgroup
+#endif
+    uint n_chunks = pc.n_sb * PARTS, ch_lo = 0u, ch_hi = n_chunks, y0 = t0 * pc.y_stride + pc.row0;
+    if (pc.seg_ch != 0u) { ch_lo = gl_WorkGroupID.z * pc.seg_ch; ch_hi = min(n_chunks, ch_lo + pc.seg_ch); y0 += gl_WorkGroupID.z * pc.seg_stride; }
+#ifdef WMMA_EMU
+    float acc[16 * NTT];
+    for (uint t = 0u; t < uint(16 * NTT); t++) acc[t] = 0.0;
+#else
+    CMACC c[uint(NTT) * NRT];
+    for (uint j = 0u; j < uint(NTT) * NRT; j++) c[j] = CMACC(0.0);
+#endif
+    for (uint ch = ch_lo; ch < ch_hi; ch++) {
+        uint sb = ch / PARTS, part = ch % PARTS;
         g_col0 = ch * CHUNK;
-        for (uint s = ch * (CHUNK / SB); s < (ch + 1u) * (CHUNK / SB); s++) {
-            g_base = s * NW * pc.stride + row;
-            superblock(s * SB);
-        }
+        g_base = ebase + sb * NW * pc.stride + row;
+        if ((pc.flags & 16u) == 0u) superblock(sb * SB, part, part + 1u);   // flags 16, 32: benchmark only, leave out the decode / the multiplying
         barrier();
-        for (uint c = 0u; c < CHUNK; c++) {
-            float wv = float(wbuf[g_lrow + c]);
-            for (uint t = 0u; t < 16u; t++) acc[t] += wv * float(xh[(t0 + t) * pc.x_stride + g_col0 + c]);
+        if ((pc.flags & 32u) != 0u) continue;
+#ifdef WMMA_EMU
+        for (uint cc = 0u; cc < CHUNK; cc++) {
+            float wv = float(wbuf[(g_lrow + cc) >> 2][cc & 3u]);
+            for (uint t = 0u; t < 16u * nt; t++) acc[t] += wv * float(xh[(t0 + t) * pc.x_stride + g_col0 + cc]);
         }
-        barrier();
-    }
-    if (row < pc.n_rows) for (uint t = 0u; t < 16u; t++) y[(t0 + t) * pc.y_stride + pc.row0 + row] = acc[t];
-}
-#elif defined(WMMA)
-void main() {
-    uint row = gl_GlobalInvocationID.x, t0 = gl_WorkGroupID.y * 16u;
-    g_lrow = gl_LocalInvocationID.x * CHUNK;
-    // Each subgroup owns the 16-row tiles rt = gl_SubgroupID, gl_SubgroupID + gl_NumSubgroups, ...
-    coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> c[4];
-    for (uint j = 0u; j < 4u; j++) c[j] = coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
-    uint n_chunks = pc.n_sb * SB / CHUNK;
-    for (uint ch = 0u; ch < n_chunks; ch++) {
-        g_col0 = ch * CHUNK;
-        for (uint s = ch * (CHUNK / SB); s < (ch + 1u) * (CHUNK / SB); s++) {
-            g_base = s * NW * pc.stride + row;
-            superblock(s * SB);
-        }
-        barrier();
+#else
+        CM(gl_MatrixUseB) b0, b1;
+        CM(gl_MatrixUseA) a0, a1, a2, a3;
         for (uint kt = 0u; kt < CHUNK / 16u; kt++) {
-            // A: inputs, (token, column). B: decoded weights, (column, row) - one row of wbuf per weight row.
-            coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> a;
-            coopMatLoad(a, xh, t0 * pc.x_stride + g_col0 + 16u * kt, pc.x_stride, gl_CooperativeMatrixLayoutRowMajor);
-            for (uint rt = gl_SubgroupID, j = 0u; rt < 4u; rt += gl_NumSubgroups, j++) {
-                coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> b;
-                coopMatLoad(b, wbuf, rt * 16u * CHUNK + 16u * kt, CHUNK, gl_CooperativeMatrixLayoutColumnMajor);
-                c[j] = coopMatMulAdd(a, b, c[j]);
-            }
+            // B: decoded weights, (column, row) - one row of wbuf per weight row; its elements hold four
+            // weights each, and the index and stride count those. A: inputs, (token, column).
+            coopMatLoad(b0, wbuf, (16u * kt) / 4u, CHUNK / 4u, gl_CooperativeMatrixLayoutColumnMajor);
+            coopMatLoad(b1, wbuf, (16u * CHUNK + 16u * kt) / 4u, CHUNK / 4u, gl_CooperativeMatrixLayoutColumnMajor);
+            // The input tiles are loaded four at a time: a load issued alone is waited for alone, and
+            // eight such waits per step were what the multiplying cost. A tile past the last one
+            // reads the last one's place and is not multiplied.
+            uint xo = t0 * pc.x_stride + g_col0 + 16u * kt;
+#define LA(a, t) coopMatLoad(a, xh, xo + 16u * min(t, nt - 1u) * pc.x_stride, pc.x_stride, gl_CooperativeMatrixLayoutRowMajor);
+#define MA(a, t) if (nt > t) { c[NRT * (t)] = coopMatMulAdd(a, b0, c[NRT * (t)]); c[NRT * (t) + 1u] = coopMatMulAdd(a, b1, c[NRT * (t) + 1u]); }
+#define TG(t) if (nt > t) { LA(a0, t) LA(a1, t + 1u) LA(a2, t + 2u) LA(a3, t + 3u) MA(a0, t) MA(a1, t + 1u) MA(a2, t + 2u) MA(a3, t + 3u) }
+            TG(0u) TG(4u)
+#undef TG
         }
+#endif
         barrier();
     }
-    // (token, row) results for 16 tokens and this subgroup's row tiles.
-    uint rows0 = gl_WorkGroupID.x * 64u;
-    for (uint rt = gl_SubgroupID, j = 0u; rt < 4u; rt += gl_NumSubgroups, j++)
-        if (rows0 + 16u * rt < pc.n_rows)
-            coopMatStore(c[j], y, t0 * pc.y_stride + pc.row0 + rows0 + 16u * rt, pc.y_stride, gl_CooperativeMatrixLayoutRowMajor);
+#if defined(XW) && !defined(WMMA_EMU)
+    for (uint j = 0u; j < uint(NTT) * NRT; j++) c[j] = c[j] * g_ws;
+#endif
+    // (token, row) results
+#ifdef WMMA_EMU
+    if (row < pc.n_rows) for (uint t = 0u; t < 16u * nt; t++) y[y0 + t * pc.y_stride + row] = acc[t];
+#else
+#define ST(t, rt) if (nt > t && rows0 + 16u * rt < pc.n_rows) coopMatStore(c[NRT * (t) + rt], y, y0 + 16u * (t) * pc.y_stride + rows0 + 16u * rt, pc.y_stride, gl_CooperativeMatrixLayoutRowMajor);
+    ST4(0u) ST4(4u)
+#endif
 }
 #else
 void main() {
+#if defined(BATCH) && defined(ROWS)
+    uint row = gl_GlobalInvocationID.x * uint(ROWS);   // the first of this lane's rows (the stride is a multiple of 64)
+#else
     uint row = gl_GlobalInvocationID.x;
+#endif
     if (row >= pc.stride) return;
     g_tot = acc_zero();
 #ifdef BATCH
     uint t0 = gl_WorkGroupID.y * T;
     g_x0 = t0 * pc.x_stride; g_s0 = t0 * pc.xs_stride;
 #endif
-#ifdef EXPERT
+#ifdef XTILE
+    {
+        uint tb = gl_WorkGroupID.y * 32u, id = tinfo[tb], cnt = tinfo[tb + 1u], place0 = tinfo[tb + 2u];
+        // flags bit 2: the inputs are the rows of the tile's places, otherwise the rows of its tokens
+        FOR_T {
+            uint src = (pc.flags & 2u) != 0u ? place0 + min(t, cnt - 1u) : tinfo[tb + 4u + min(t, cnt - 1u)];
+            g_xo[t] = src * pc.x_stride; g_so[t] = src * pc.xs_stride;
+        }
+        uint ebase = id * pc.n_sb * NW * pc.stride;
+        for (uint s = 0u; s < pc.n_sb; s++) {
+            g_base = ebase + s * NW * pc.stride + row;
+            superblock(s * SB, 0u, SB / 64u);
+        }
+        float sc = bias[id];
+        if (row < pc.n_rows) FOR_T if (t < cnt) y[(place0 + t) * pc.n_rows + row] = g_tot[t] * sc;
+        return;
+    }
+#elif defined(EXPERT)
     // flags bit 2: the input is per (token, slot) pair, otherwise per token.
     uint pr = gl_WorkGroupID.z * pc.used + gl_WorkGroupID.y, id = ids[pr], src = (pc.flags & 2u) != 0u ? pr : gl_WorkGroupID.z;
     g_x0 = src * pc.x_stride; g_s0 = src * pc.xs_stride;
     uint ebase = id * pc.n_sb * NW * pc.stride;
     for (uint s = 0u; s < pc.n_sb; s++) {
         g_base = ebase + s * NW * pc.stride + row;
-        superblock(s * SB);
+        superblock(s * SB, 0u, SB / 64u);
     }
 #ifdef PAIR
     write_pairs(g_tot * bias[id], pr * (pc.n_rows >> 1), row);
@@ -524,20 +953,34 @@ void main() {
 #endif
     return;
 #else
-    for (uint s = 0u; s < pc.n_sb; s++) {
+    uint s_lo = 0u, s_hi = pc.n_sb, y0 = 0u;
+#if defined(BATCH)
+    if (pc.seg_sb != 0u) { s_lo = gl_WorkGroupID.z * pc.seg_sb; s_hi = min(pc.n_sb, s_lo + pc.seg_sb); y0 = gl_WorkGroupID.z * pc.seg_stride; }
+#elif !defined(PAIR)
+    if (pc.seg_sb != 0u) { s_lo = gl_WorkGroupID.y * pc.seg_sb; s_hi = min(pc.n_sb, s_lo + pc.seg_sb); y0 = gl_WorkGroupID.y * pc.y_stride; }
+#endif
+    for (uint s = s_lo; s < s_hi; s++) {
         g_base = s * NW * pc.stride + row;
-        superblock(s * SB);
+        superblock(s * SB, 0u, SB / 64u);
     }
 #ifdef PAIR
     write_pairs(g_tot, pc.row0 >> 1, row);
     return;
 #endif
-    if (row >= pc.n_rows) return;
-    float bv = (pc.flags & 1u) != 0u ? bias[pc.row0 + row] : 0.0;
-#ifdef BATCH
-    FOR_T if (t0 + t < pc.n_tokens) y[(t0 + t) * pc.y_stride + pc.row0 + row] = g_tot[t] + bv;
+#if defined(BATCH) && defined(ROWS)
+    for (uint j = 0u; j < uint(ROWS); j++) {
+        if (row + j >= pc.n_rows) break;
+        float bj = (pc.flags & 1u) != 0u && s_lo == 0u ? bias[pc.row0 + row + j] : 0.0;
+        FOR_T if (t0 + t < pc.n_tokens) y[y0 + (t0 + t) * pc.y_stride + pc.row0 + row + j] = g_tot[t][j] + bj;
+    }
 #else
-    y[pc.row0 + row] = g_tot + bv;
+    if (row >= pc.n_rows) return;
+    float bv = (pc.flags & 1u) != 0u && s_lo == 0u ? bias[pc.row0 + row] : 0.0;
+#ifdef BATCH
+    FOR_T if (t0 + t < pc.n_tokens) y[y0 + (t0 + t) * pc.y_stride + pc.row0 + row] = g_tot[t] + bv;
+#else
+    y[y0 + pc.row0 + row] = g_tot + bv;
+#endif
 #endif
 #endif
 }

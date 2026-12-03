@@ -2,6 +2,7 @@
 // (sequences of dispatches with automatically placed barriers).
 #pragma once
 #include <cstdint>
+#include <functional>
 #include <map>
 #include <memory>
 #include <string>
@@ -65,6 +66,14 @@ class Program {
     void copy_many(const Buffer &src, const Buffer &dst, const std::vector<VkBufferCopy> &regions);
     void finish();
     void run();              // submit and wait
+    // What follows goes to the device as a submission of its own, after what was recorded so far
+    // has finished: for passes that would otherwise run longer than a device lets a submission run.
+    void split() { if (!profile_) next_segment("part"); }
+    // Called with the buffers of every step before it is recorded. The engine uses it to emit
+    // work it has deferred as soon as a step touches that work's results.
+    std::function<void(const std::vector<Binding> &)> before_step;
+    // Names the steps recorded from here on in the profile (see Device::set_profile).
+    void label(const std::string &l) { label_ = l; }
     size_t n_dispatches() const { return n_dispatch_; }
     size_t n_barriers() const { return n_barrier_; }
   private:
@@ -72,8 +81,14 @@ class Program {
     static bool overlaps(const std::vector<Range> &set, const Range &r);
     void barrier();
     void prepare(const Pipeline *p, const std::vector<Binding> &bindings, const void *pc, size_t pc_bytes);
+    void next_segment(const std::string &name);
     Device &dev_;
     VkCommandBuffer cmd_ = VK_NULL_HANDLE;
+    // Profiling: every step is its own command buffer, submitted and timed on its own.
+    bool profile_ = false;
+    std::vector<VkCommandBuffer> segs_;
+    std::vector<std::string> seg_names_;
+    std::string label_;
     VkFence fence_ = VK_NULL_HANDLE;
     std::vector<Range> pending_reads_, pending_writes_;
     const Pipeline *bound_ = nullptr;
@@ -97,6 +112,17 @@ class Device {
     // Host-visible, persistently mapped memory for small inputs and outputs.
     Buffer alloc_host(uint64_t size);
     void upload(const Buffer &dst, const void *data, uint64_t size);
+    // The same in two steps, for data that is produced rather than copied: a host-mapped buffer to
+    // write `size` bytes to, and their transfer to dst. `sum` is the sum of the words written (the
+    // caller adds them up while it has them; the staging memory is not for reading).
+    void *stage(uint64_t size);
+    void release_stage();   // gives the staging memory of stage() back (it is as large as the largest upload)
+    void upload_staged(const Buffer &dst, uint64_t size, uint32_t sum);
+    // While on, upload() notes the sum of the words it sends to device memory; verify_uploads()
+    // has the card add up what arrived and returns how many buffers do not match (and forgets
+    // the notes). A model's weights are 15 GB that are written once and then trusted for hours.
+    void note_uploads(bool on) { note_uploads_ = on; }
+    size_t verify_uploads(size_t *n_checked = nullptr);
     void download(const Buffer &src, void *data, uint64_t size);
     void fill_zero(const Buffer &dst);
     uint64_t allocated_bytes() const { return allocated_; }
@@ -111,6 +137,16 @@ class Device {
     std::string describe_pipeline(const std::string &shader, const std::vector<uint32_t> &spec, uint32_t subgroup, bool with_code);
 
     VkDevice vk() const { return dev_; }
+
+    // Profiling. Programs created while it is on submit every dispatch on its own and add the time
+    // until it has finished to an entry named "<label> <kernel>". That costs a submission per
+    // dispatch (see `profile_overhead`), so totals are only meaningful for steps much longer than it.
+    void set_profile(bool on) { profile_ = on; }
+    bool profiling() const { return profile_; }
+    struct ProfileEntry { std::string name; uint64_t count = 0; double seconds = 0; };
+    std::vector<ProfileEntry> profile() const;     // largest total first
+    void profile_clear() { profile_data_.clear(); }
+    double profile_overhead();                     // seconds one empty submission takes
 
   private:
     friend class Program;
@@ -132,10 +168,15 @@ class Device {
     PFN_vkCmdPushDescriptorSetKHR push_descriptor_ = nullptr;
     DeviceCaps caps_;
     std::vector<Arena> device_arenas_, host_arenas_;
-    Buffer staging_;
+    Buffer staging_, big_staging_;
+    bool note_uploads_ = false;
+    struct UploadNote { Buffer buf; uint32_t words, sum; };
+    std::vector<UploadNote> upload_notes_;
     std::map<std::string, std::unique_ptr<Pipeline>> pipelines_;
     std::map<std::string, VkShaderModule> modules_;
     uint64_t allocated_ = 0;
+    bool profile_ = false;
+    std::map<std::string, ProfileEntry> profile_data_;
 };
 
 }  // namespace gfx

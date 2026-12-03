@@ -1,40 +1,61 @@
 #version 460
 #extension GL_GOOGLE_include_directive : require
-// Expert routing (Inkling), one workgroup per token. One lane per expert computes its router
-// logit; then the `used` experts with the largest sigmoid(logit) + selection bias are chosen
-// (lower index first among equals), and their probabilities, normalised to sum to `scale`,
-// become the experts' weights.
+// Expert routing (Inkling), one workgroup of 1024 lanes per token. The router logits are a small
+// product (n_expert x n weights, stored as [group of four columns][expert][4], so that the lanes
+// of a wave, one expert each, read adjacent words, four columns per load): each lane takes a
+// segment of the columns for one expert, and the segments are joined through shared memory. Then the `used` experts with the
+// largest sigmoid(logit) + selection bias are chosen (lower index first among equals), and their
+// probabilities, normalised to sum to `scale`, become the experts' weights. Every expert's lane
+// finds its own place in that order by counting the experts ahead of it.
+// (The first version gave an expert's whole row to one lane and left the choosing to lane 0:
+// 120 us per call on a 7900 XTX; see ink_ctl.comp for what that cost was.)
 #include "common.glsl"
-layout(local_size_x = 256) in;
-layout(binding = 0) readonly buffer BX { float x[]; };        // [token][n]
-layout(binding = 1) readonly buffer BR { float router[]; };   // [n_expert][n]
+layout(local_size_x = 1024) in;
+layout(binding = 0) readonly buffer BX { vec4 x4[]; };        // [token][n]
+layout(binding = 1) readonly buffer BR { vec4 router[]; };    // [n / 4][n_expert]
 layout(binding = 2) readonly buffer BB { float bias[]; };
 layout(binding = 3) writeonly buffer BI { uint ids[]; };      // [token][used]
 layout(binding = 4) writeonly buffer BW { float wts[]; };     // [token][used]
-layout(push_constant) uniform PC { uint n_expert; uint used; float scale; uint flags; uint n; } pc;
+layout(push_constant) uniform PC { uint n_expert; uint used; float scale; uint flags; uint n; } pc;   // n_expert <= 256
+shared float pp[1024];
 shared float prob[256];
+shared float pick[256];
+shared float sel[256];
 void main() {
-    uint t = gl_WorkGroupID.x, e = gl_LocalInvocationID.x;
-    if (e < pc.n_expert) {
-        float a0 = 0.0, a1 = 0.0, a2 = 0.0, a3 = 0.0;
-        uint wb = e * pc.n, xb = t * pc.n, i = 0u;
-        for (; i + 4u <= pc.n; i += 4u) {
-            a0 += router[wb + i] * x[xb + i]; a1 += router[wb + i + 1u] * x[xb + i + 1u];
-            a2 += router[wb + i + 2u] * x[xb + i + 2u]; a3 += router[wb + i + 3u] * x[xb + i + 3u];
-        }
-        for (; i < pc.n; i++) a0 += router[wb + i] * x[xb + i];
-        prob[e] = sigmoid((a0 + a1) + (a2 + a3));
+    // lanes: [column segment][expert], with room for 128 or 256 experts
+    uint t = gl_WorkGroupID.x, lid = gl_LocalInvocationID.x;
+    uint sh = pc.n_expert <= 128u ? 7u : 8u, e = lid & ((1u << sh) - 1u), sg = lid >> sh, n_sg = 1024u >> sh;
+    float a0 = 0.0, a1 = 0.0, a2 = 0.0, a3 = 0.0;
+    {
+        // 16 columns per step, a loop of known length inside: it is unrolled, and the loads of a
+        // step are then issued together and waited for once
+        uint nq = pc.n / 4u, q = sg * nq / n_sg, q1 = (sg + 1u) * nq / n_sg, xb = t * nq;
+#define R4(q0) { a0 += dot(router[(q0) * pc.n_expert + e], x4[xb + (q0)]); a1 += dot(router[((q0) + 1u) * pc.n_expert + e], x4[xb + (q0) + 1u]); \
+            a2 += dot(router[((q0) + 2u) * pc.n_expert + e], x4[xb + (q0) + 2u]); a3 += dot(router[((q0) + 3u) * pc.n_expert + e], x4[xb + (q0) + 3u]); }
+        for (; q + 12u <= q1; q += 12u) { R4(q) R4(q + 4u) R4(q + 8u) }   // 48 columns per step while they last
+        for (; q + 4u <= q1; q += 4u) R4(q)
+        for (; q < q1; q++) a0 += dot(router[q * pc.n_expert + e], x4[xb + q]);
+    }
+    pp[lid] = (a0 + a1) + (a2 + a3);
+    barrier();
+    bool mine = sg == 0u && e < pc.n_expert;
+    float pr = 0.0, pk = -3.0e38;
+    if (mine) {
+        float s = 0.0;
+        for (uint k = 0u; k < n_sg; k++) s += pp[(k << sh) + e];
+        pr = sigmoid(s);
+        pk = pr + ((pc.flags & 1u) != 0u ? bias[e] : 0.0);
+        prob[e] = pr; pick[e] = pk;
     }
     barrier();
-    if (e != 0u) return;
-    float pick[256];
-    for (uint k = 0u; k < pc.n_expert; k++) pick[k] = prob[k] + ((pc.flags & 1u) != 0u ? bias[k] : 0.0);
-    uint chosen[32]; float sum = 0.0;
-    for (uint k = 0u; k < pc.used; k++) {
-        uint best = 0u; float bv = -3.0e38;
-        for (uint j = 0u; j < pc.n_expert; j++) if (pick[j] > bv) { bv = pick[j]; best = j; }
-        pick[best] = -3.0e38;
-        chosen[k] = best; sum += prob[best];
-    }
-    for (uint k = 0u; k < pc.used; k++) { ids[t * pc.used + k] = chosen[k]; wts[t * pc.used + k] = prob[chosen[k]] / (sum + 1.0e-20) * pc.scale; }
+    uint place = 0u;
+    if (mine) for (uint j = 0u; j < pc.n_expert; j++) { float o = pick[j]; if (o > pk || (o == pk && j < e)) place++; }
+    bool taken = mine && place < pc.used;
+    if (mine) sel[e] = taken ? pr : 0.0;
+    barrier();
+    if (!taken) return;
+    float sum = 0.0;
+    for (uint j = 0u; j < pc.n_expert; j++) sum += sel[j];
+    ids[t * pc.used + place] = e;
+    wts[t * pc.used + place] = pr / (sum + 1.0e-20) * pc.scale;
 }

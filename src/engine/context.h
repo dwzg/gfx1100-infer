@@ -58,6 +58,11 @@ class ContextCache {
     const std::vector<float> &logits() const;
     // Append one token to the conversation prepare() selected. False when the context is used up.
     bool push(int32_t token);
+    // The same for a token followed by guesses at the next ones (GpuModel::eval_guess): `next`
+    // gets the logits after each token and returns the one that really follows, or a negative
+    // value to stop; `out` receives what it returned. Only the tokens that turned out right are
+    // appended. False when the context is used up (nothing was evaluated then).
+    bool push_guess(const int32_t *tokens, int n, const std::function<int32_t(const float *)> &next, std::vector<int32_t> &out);
     int length() const;                  // tokens in the current conversation
     int limit() const;                   // longest conversation the engine can hold
     void clear();                        // forget everything (after an error)

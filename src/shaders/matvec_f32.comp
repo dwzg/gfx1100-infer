@@ -1,23 +1,34 @@
 #version 460
 #extension GL_GOOGLE_include_directive : require
-// y[t][r] = dot(W[r], x[t]) for a small single-precision matrix stored row after row.
-// One lane per output row, one row of workgroups per token.
+// y[t][r] = dot(W[r], x[t]) for a small single-precision matrix, stored as [group of four
+// columns][row][4] (GpuModel::load_transposed): the lanes of a wave, one row each, read adjacent
+// words, four columns per load. A workgroup of 1024 lanes per 64 rows and token: each lane takes
+// one of 16 segments of the columns of one row, and the segments are joined through shared
+// memory. (Stored row after row, with one lane walking all the columns of its row: 43 us for a
+// 24 x 2304 matrix on a 7900 XTX; see ink_ctl.comp.)
 #include "common.glsl"
-layout(local_size_x = 64) in;
-layout(binding = 0) readonly buffer BW { float w[]; };
-layout(binding = 1) readonly buffer BX { float x[]; };
+layout(local_size_x = 1024) in;
+layout(binding = 0) readonly buffer BW { vec4 w4[]; };       // [n_in / 4][n_rows]
+layout(binding = 1) readonly buffer BX { vec4 x4[]; };       // x_stride is a multiple of four
 layout(binding = 2) writeonly buffer BY { float y[]; };
 layout(push_constant) uniform PC { uint n_in; uint n_rows; uint x_stride; uint y_stride; } pc;
+shared float part[16][64];
 void main() {
-    uint r = gl_GlobalInvocationID.x, t = gl_WorkGroupID.y;
-    if (r >= pc.n_rows) return;
-    uint wb = r * pc.n_in, xb = t * pc.x_stride;
+    uint lid = gl_LocalInvocationID.x, r = gl_WorkGroupID.x * 64u + (lid & 63u), sg = lid >> 6, t = gl_WorkGroupID.y;
     float a0 = 0.0, a1 = 0.0, a2 = 0.0, a3 = 0.0;
-    uint i = 0u;
-    for (; i + 4u <= pc.n_in; i += 4u) {
-        a0 += w[wb + i] * x[xb + i]; a1 += w[wb + i + 1u] * x[xb + i + 1u];
-        a2 += w[wb + i + 2u] * x[xb + i + 2u]; a3 += w[wb + i + 3u] * x[xb + i + 3u];
+    // A lane past the last row reads on into the next columns (the buffer has room for that after
+    // its last one) and its result is not used.
+    uint nq = pc.n_in / 4u, q = sg * nq / 16u, q1 = (sg + 1u) * nq / 16u, xb = t * pc.x_stride / 4u;
+    // 16 columns per step, a loop of known length inside: its loads are issued together and waited for once
+    for (; q + 4u <= q1; q += 4u) {
+        a0 += dot(w4[q * pc.n_rows + r], x4[xb + q]); a1 += dot(w4[(q + 1u) * pc.n_rows + r], x4[xb + q + 1u]);
+        a2 += dot(w4[(q + 2u) * pc.n_rows + r], x4[xb + q + 2u]); a3 += dot(w4[(q + 3u) * pc.n_rows + r], x4[xb + q + 3u]);
     }
-    for (; i < pc.n_in; i++) a0 += w[wb + i] * x[xb + i];
-    y[t * pc.y_stride + r] = (a0 + a1) + (a2 + a3);
+    for (; q < q1; q++) a0 += dot(w4[q * pc.n_rows + r], x4[xb + q]);
+    part[sg][lid & 63u] = (a0 + a1) + (a2 + a3);
+    barrier();
+    if (sg != 0u || r >= pc.n_rows) return;
+    float s = 0.0;
+    for (uint k = 0u; k < 16u; k++) s += part[k][lid & 63u];
+    y[t * pc.y_stride + r] = s;
 }

@@ -1,0 +1,103 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+// Attention scores for a batch of queries on the matrix instructions (half-precision cache).
+// Scores are a matrix product, queries x keys, and deep in a context they are most of a prompt
+// batch: 128 queries against 22,000 positions in 16 layers are 2.7 * 10^11 multiply-adds, which
+// the one-position-per-lane kernel (attn_score.comp) does at 4.6 * 10^12 per second.
+// One wave of 32 per workgroup, as in the matrix kernels for the weights (matvec_q.comp): its
+// lanes are 32 consecutive positions; for 64 dimensions at a time each lane copies its position's
+// words from the plane-major key cache into shared memory, where they form 16x16 tiles
+// (dimension x position), and those are multiplied with the tiles (query x dimension) of 16
+// queries for each of the G query heads that share the key head. The scores are not scaled here
+// (attn_soft.comp, HALF_OUT, does that).
+#include "common.glsl"
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_shader_subgroup_basic : require
+layout(local_size_x = 32) in;
+layout(constant_id = 0) const uint G = 1u;       // query heads per key head, at most 8
+layout(binding = 0) readonly buffer BQ { float16_t qh[]; };  // queries, half precision, [query][head][hd]
+// KV8: the 8-bit cache. A head's planes are hd/4 words of four signed bytes and hd/64 words of
+// two half-precision scales (one per 32 dimensions); the lanes multiply them out into the same
+// half-precision tiles.
+layout(binding = 1) readonly buffer BKC { uint kc[]; };      // [kv head][plane][position], two half-precision values per word
+layout(binding = 2) readonly buffer BCTL { uint pos; } ctl;
+layout(binding = 3) writeonly buffer BSC { float sc[]; };    // [query][query head][row]
+layout(binding = 4) readonly buffer BPT { uint pt[]; };      // page of the cache for each page of positions
+// How the queries of a batch are divided up depends on how far into the context it is (the score
+// rows get longer), so it is not in the recorded pass: `subs` has, for each sub-batch, its first
+// query, its number of queries, the length of a score row and the size of a query's partial sums.
+layout(binding = 5) readonly buffer BSB { uvec4 subs[]; };
+layout(push_constant) uniform PC { uint hd; uint stride; uint nh; uint page_shift; uint sub; uint window; } pc;   // window: RING only
+#ifdef KV8
+shared f16vec4 kbuf[32 * 16];      // [position][64 dimensions], four values per element
+#else
+shared uvec2 kbuf[32 * 16];        // [position][64 dimensions], four values per element
+#endif
+#define CM(use) coopmat<float16_t, gl_ScopeSubgroup, 16, 16, use>
+#define CMACC coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>
+void main() {
+    // Workgroup (x, y, z): positions 32x .. 32x+31, key head y, queries tq0 + 16z .. +15.
+    uvec4 sp = subs[pc.sub];
+    uint tq0 = sp.x, n_q = sp.y, row = sp.z;
+    uint lane = gl_LocalInvocationID.x, t0 = gl_WorkGroupID.x * 32u, t = t0 + lane, kvh = gl_WorkGroupID.y, lq0 = gl_WorkGroupID.z * 16u;
+#ifdef RING
+    // The cache is a ring of `stride` places (Inkling's sliding-window layers): every place is
+    // scored, and which of them count for a query is decided where the softmax is taken.
+    if (lq0 >= n_q || t0 >= pc.stride) return;
+    uint ct = t;
+    // With a window given, only the places that one of these 16 queries can attend to: the
+    // positions from the first query's window to the last query, a run of places of the ring.
+    // (The ring has room for a whole batch beside the window, 3,072 places for batches of 2,048,
+    // of which a tile of queries needs 1,039.)
+    if (pc.window != 0u) {
+        uint pf = ctl.pos + tq0 + lq0, pl = ctl.pos + tq0 + min(lq0 + 15u, n_q - 1u), lo = pf >= pc.window - 1u ? pf - (pc.window - 1u) : 0u;
+        uint d = (t0 + pc.stride - lo % pc.stride) % pc.stride;   // how far this workgroup's first place is into the run
+        if (d >= pl - lo + 1u && d <= pc.stride - 32u) return;
+    }
+#else
+    if (lq0 >= n_q || t0 > ctl.pos + tq0 + min(lq0 + 15u, n_q - 1u)) return;   // beyond the last of these queries
+    // t: position in the token stream; ct: where it is cached. A page is a whole number of workgroups.
+    uint ct = (pt[t >> pc.page_shift] << pc.page_shift) | (t & ((1u << pc.page_shift) - 1u));
+#endif
+#ifdef KV8
+    uint base = kvh * (pc.hd / 4u + pc.hd / 64u);
+#else
+    uint base = kvh * (pc.hd / 2u);
+#endif
+    uint qb = ((tq0 + lq0) * pc.nh + kvh * G) * pc.hd, qs = pc.nh * pc.hd;
+    CMACC c[16];
+    for (uint j = 0u; j < 16u; j++) c[j] = CMACC(0.0);
+    for (uint ch = 0u; ch < pc.hd / 64u; ch++) {
+#ifdef KV8
+        uint wb = (base + ch * 16u) * pc.stride + ct;
+        vec2 bs = unpackHalf2x16(kc[(base + pc.hd / 4u + ch) * pc.stride + ct]);   // the scales of this chunk's two blocks of 32
+        for (uint w = 0u; w < 16u; w++) {
+            int wv = int(kc[wb + w * pc.stride]);
+            kbuf[lane * 16u + w] = f16vec4(vec4(float(bitfieldExtract(wv, 0, 8)), float(bitfieldExtract(wv, 8, 8)), float(bitfieldExtract(wv, 16, 8)), float(wv >> 24)) * bs[w >> 3]);
+        }
+#else
+        uint wb = (base + ch * 32u) * pc.stride + ct;
+        for (uint w = 0u; w < 16u; w++) kbuf[lane * 16u + w] = uvec2(kc[wb + (2u * w) * pc.stride], kc[wb + (2u * w + 1u) * pc.stride]);
+#endif
+        barrier();
+        CM(gl_MatrixUseB) b0, b1;
+        CM(gl_MatrixUseA) a0, a1, a2, a3;
+        for (uint kt = 0u; kt < 4u; kt++) {
+            // B: keys, (dimension, position) - one row of kbuf per position. A: queries, (query, dimension).
+            coopMatLoad(b0, kbuf, 4u * kt, 16u, gl_CooperativeMatrixLayoutColumnMajor);
+            coopMatLoad(b1, kbuf, 16u * 16u + 4u * kt, 16u, gl_CooperativeMatrixLayoutColumnMajor);
+            uint qo = qb + ch * 64u + 16u * kt;
+#define LA(a, g) coopMatLoad(a, qh, qo + min(g, G - 1u) * pc.hd, qs, gl_CooperativeMatrixLayoutRowMajor);
+#define MA(a, g) if (G > g) { c[2u * (g)] = coopMatMulAdd(a, b0, c[2u * (g)]); c[2u * (g) + 1u] = coopMatMulAdd(a, b1, c[2u * (g) + 1u]); }
+#define QG(g) if (G > g) { LA(a0, g) LA(a1, g + 1u) LA(a2, g + 2u) LA(a3, g + 3u) MA(a0, g) MA(a1, g + 1u) MA(a2, g + 2u) MA(a3, g + 3u) }
+            QG(0u) QG(4u)
+        }
+        barrier();
+    }
+    // (query, position) tiles
+    uint so = (lq0 * pc.nh + kvh * G) * row + t0, ss = pc.nh * row;
+#define ST(g) if (G > g) { coopMatStore(c[2u * (g)], sc, so + (g) * row, ss, gl_CooperativeMatrixLayoutRowMajor); \
+                           coopMatStore(c[2u * (g) + 1u], sc, so + (g) * row + 16u, ss, gl_CooperativeMatrixLayoutRowMajor); }
+    ST(0u) ST(1u) ST(2u) ST(3u) ST(4u) ST(5u) ST(6u) ST(7u)
+}

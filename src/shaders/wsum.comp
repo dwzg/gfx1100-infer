@@ -1,0 +1,18 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+// Sum of the 32-bit words of a buffer, as `lanes` partial sums (lane g takes the words g, g + lanes,
+// g + 2 lanes, ...). Used after loading to check that what is on the card is what was sent.
+#include "common.glsl"
+layout(local_size_x = 64) in;
+layout(binding = 0) readonly buffer BW { uint w[]; };
+layout(binding = 1) writeonly buffer BS { uint s[]; };
+layout(push_constant) uniform PC { uint n; uint lanes; } pc;
+void main() {
+    uint g = gl_GlobalInvocationID.x;
+    if (g >= pc.lanes) return;
+    uint a0 = 0u, a1 = 0u, a2 = 0u, a3 = 0u, i = g, L = pc.lanes;
+    // n is at most 2^30 and lanes much smaller, so the index cannot wrap
+    for (; i + 3u * L < pc.n; i += 4u * L) { a0 += w[i]; a1 += w[i + L]; a2 += w[i + 2u * L]; a3 += w[i + 3u * L]; }
+    for (; i < pc.n; i += L) a0 += w[i];
+    s[g] = a0 + a1 + a2 + a3;
+}

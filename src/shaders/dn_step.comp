@@ -1,0 +1,92 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_clustered : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+// Gated delta-net state update and read-out for a batch of tokens, in order, for heads of 128
+// dimensions. For each token and value dimension j:
+//   T[i][j] <- decay * T[i][j] + delta_j * k[i],   delta_j = (v[j] - sum_i decay*T[i][j]*k[i]) * beta
+//   out[j]   = sum_i T[i][j] * q[i] / sqrt(S)
+// The state stays in registers for the whole batch, so the tokens' updates are register
+// arithmetic and the state is read and written once per batch. (With the state in memory, each
+// token waited for 128 loads and 128 stores: 1.2 ms per token for a 27B model, half of all prompt
+// time.)
+// Two lanes per (head, j), next to each other: each keeps half of the column T[.][j], 64
+// elements, and the two add their halves of the sums over i once per token. A token's time is the
+// chain of its pass over the column, and there are far fewer columns than the card has lanes: with
+// one lane per column (128 registers, k and q through scalar loads that are waited for in turn)
+// a token took 1.4 us in every layer, 9 ms of a 117 ms batch.
+// The correction delta_j * k[i] of a token is applied at the start of the next token's pass (and
+// after the last token), not in a pass of its own.
+// The read-out is normalised and gated afterwards, for all tokens at once (dn_norm.comp).
+#include "common.glsl"
+layout(local_size_x = 64) in;
+layout(binding = 0) readonly buffer BQKV { vec4 qkv[]; };    // [token]: q heads, k heads, v heads
+layout(binding = 1) readonly buffer BAL { float alpha[]; };  // [token][head]
+layout(binding = 2) readonly buffer BBE { float beta[]; };
+layout(binding = 3) readonly buffer BDT { float dt[]; };
+layout(binding = 4) readonly buffer BA { float a[]; };
+layout(binding = 5) buffer BS { float st[]; };               // [head][i][j]
+layout(binding = 6) writeonly buffer BO { float o[]; };      // [token][head][j], not yet normalised
+layout(push_constant) uniform PC { uint hk; uint n_tokens; uint hv_total; uint c_total; uint g_segs; uint g_stride; } pc;   // g_segs > 1: alpha and beta are partial results to add up (at most 8 per lane of a wave)
+#define S 128u
+#define H 64u
+// The loops over i are written out, so that every state element has a register of its own.
+#define I4(M, i) M(i) M(i + 1) M(i + 2) M(i + 3)
+#define I16(M, i) I4(M, i) I4(M, i + 4) I4(M, i + 8) I4(M, i + 12)
+#define I64(M) I16(M, 0) I16(M, 16) I16(M, 32) I16(M, 48)
+void main() {
+    // Workgroup: head hv, 32 of its columns; lane: column and which half of it.
+    uint hv = gl_WorkGroupID.x >> 2, j = (gl_WorkGroupID.x & 3u) * 32u + (gl_LocalInvocationID.x >> 1), i0 = (gl_LocalInvocationID.x & 1u) * H;
+    uint kh = hv % pc.hk, sb = hv * S * S + i0 * S + j;
+    float m[64];
+#define LOAD(i) m[i] = st[sb + uint(i) * S];
+    I64(LOAD)
+    float dprev = 0.0;                 // the previous token's delta_j; its k is at pkb
+    uint pkb = (pc.hk * S + kh * S + i0) >> 2;
+    for (uint tk = 0u; tk < pc.n_tokens; tk++) {
+        uint tb = tk * pc.c_total, qb = (tb + kh * S + i0) >> 2, kb = (tb + pc.hk * S + kh * S + i0) >> 2, vi = tb + 2u * pc.hk * S + hv * S + j;
+        // The gates, from their partial results: every lane of a wave takes a share of the parts and
+        // the wave adds them up (all lanes of a workgroup have the same head). Loops of known
+        // length, so that these loads go out with the ones below. (One lane after the other in a
+        // loop over the parts, 160 of them for a single token, was 8 us of this kernel's 19.)
+        float al = 0.0, be = 0.0;
+        uint gi = tk * pc.hv_total + hv;
+        if (pc.g_segs <= gl_SubgroupSize) {
+            bool in_ = gl_SubgroupInvocationID < pc.g_segs;
+            uint ga = (in_ ? gl_SubgroupInvocationID : 0u) * pc.g_stride + gi;
+            float x = alpha[ga], y = beta[ga];
+            al = in_ ? x : 0.0; be = in_ ? y : 0.0;
+        } else {
+            for (uint r = 0u; r < 8u; r++) {
+                uint g = gl_SubgroupInvocationID + r * gl_SubgroupSize;
+                bool in_ = g < pc.g_segs;
+                uint ga = (in_ ? g : 0u) * pc.g_stride + gi;
+                float x = alpha[ga], y = beta[ga];
+                al += in_ ? x : 0.0; be += in_ ? y : 0.0;
+            }
+        }
+        al = subgroupAdd(al); be = subgroupAdd(be);
+        float decay = exp(softplus(al + dt[hv]) * a[hv]);
+        float b = sigmoid(be);
+        float ak = 0.0, aq = 0.0, kq = 0.0;
+        // 16 elements at a time: their k, q and the previous token's k first (12 loads together), then the arithmetic.
+#define S1(i, ki, qi, pi) { float t = (m[i] + dprev * (pi)) * decay; m[i] = t; ak += t * (ki); aq += t * (qi); kq += (ki) * (qi); }
+#define S4(i, k, q, p) S1(i, k.x, q.x, p.x) S1(i + 1, k.y, q.y, p.y) S1(i + 2, k.z, q.z, p.z) S1(i + 3, k.w, q.w, p.w)
+#define B16(i) { uint w = uint(i) >> 2; \
+        vec4 k0 = qkv[kb + w], k1 = qkv[kb + w + 1u], k2 = qkv[kb + w + 2u], k3 = qkv[kb + w + 3u]; \
+        vec4 q0 = qkv[qb + w], q1 = qkv[qb + w + 1u], q2 = qkv[qb + w + 2u], q3 = qkv[qb + w + 3u]; \
+        vec4 p0 = qkv[pkb + w], p1 = qkv[pkb + w + 1u], p2 = qkv[pkb + w + 2u], p3 = qkv[pkb + w + 3u]; \
+        S4(i, k0, q0, p0) S4(i + 4, k1, q1, p1) S4(i + 8, k2, q2, p2) S4(i + 12, k3, q3, p3) }
+        B16(0) B16(16) B16(32) B16(48)
+        // the two halves of the column together
+        ak = subgroupClusteredAdd(ak, 2u); aq = subgroupClusteredAdd(aq, 2u); kq = subgroupClusteredAdd(kq, 2u);
+        float delta = (qkv[vi >> 2][vi & 3u] - ak) * b;
+        if (i0 == 0u) o[(tk * pc.hv_total + hv) * S + j] = (aq + delta * kq) * inversesqrt(float(S));
+        dprev = delta; pkb = kb;
+    }
+#define CORRECT(i) m[i] += dprev * qkv[pkb + (uint(i) >> 2)][uint(i) & 3u];
+    I64(CORRECT)
+#define STORE(i) st[sb + uint(i) * S] = m[i];
+    I64(STORE)
+}

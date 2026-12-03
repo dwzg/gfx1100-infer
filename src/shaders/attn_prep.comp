@@ -6,6 +6,8 @@
 //   key:    RMS-normalise, rotate by position -> key cache row `pos`
 //   value:  -> value cache row `pos`
 #include "common.glsl"
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
 layout(local_size_x_id = 0) in;   // = head_dim
 layout(binding = 0) readonly buffer BQF { float qfull[]; };
 layout(binding = 1) readonly buffer BKR { float kraw[]; };
@@ -33,11 +35,13 @@ shared float red[gl_WorkGroupSize.x];
 // Normalise (optionally) and rotate this lane's element; all lanes of the workgroup call it together.
 float norm_rotate(float v, uint w_off) {
     uint d = gl_LocalInvocationID.x;
-    red[d] = v * v;
+    // each wave adds up its own squares; the waves meet once
+    float part = subgroupAdd(v * v);
+    if (gl_SubgroupInvocationID == 0u) red[gl_SubgroupID] = part;
     barrier();
-    if (d == 0u) { float s = 0.0; for (uint i = 0u; i < pc.hd; i++) s += red[i]; red[0] = s; }
-    barrier();
-    if ((pc.flags & 1u) != 0u) v *= inversesqrt(red[0] / float(pc.hd) + pc.eps) * nw[w_off + d];
+    float tot = 0.0;
+    for (uint i = 0u; i < gl_NumSubgroups; i++) tot += red[i];
+    if ((pc.flags & 1u) != 0u) v *= inversesqrt(tot / float(pc.hd) + pc.eps) * nw[w_off + d];
     sv[d] = v;
     barrier();
     if (d < pc.rope_dim) {

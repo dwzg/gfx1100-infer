@@ -1,0 +1,32 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+// Ceiling of the matrix instruction: one wave multiplies 16x16 half-precision tiles held in
+// registers into 16 independent accumulators, with no memory access inside the loop. What this
+// reaches with every unit busy is what a matrix kernel can at most approach.
+#include "common.glsl"
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_shader_subgroup_basic : require
+layout(local_size_x = 32) in;
+layout(binding = 0) readonly buffer BX { float16_t xh[]; };
+layout(binding = 1) buffer BY { float y[]; };
+layout(push_constant) uniform PC { uint iters; uint n_acc; } pc;
+#define CM(use) coopmat<float16_t, gl_ScopeSubgroup, 16, 16, use>
+#define CMACC coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>
+void main() {
+    CM(gl_MatrixUseA) a; CM(gl_MatrixUseB) b0, b1;
+    coopMatLoad(a, xh, 0u, 16u, gl_CooperativeMatrixLayoutRowMajor);
+    coopMatLoad(b0, xh, 256u, 16u, gl_CooperativeMatrixLayoutColumnMajor);
+    coopMatLoad(b1, xh, 512u, 16u, gl_CooperativeMatrixLayoutColumnMajor);
+    CMACC c[16];
+    for (uint j = 0u; j < 16u; j++) c[j] = CMACC(0.0);
+    for (uint i = 0u; i < pc.iters; i++) {
+#define M2(j) c[j] = coopMatMulAdd(a, b0, c[j]); c[j + 1u] = coopMatMulAdd(a, b1, c[j + 1u]);
+        M2(0u)
+        if (pc.n_acc > 2u) { M2(2u) }
+        if (pc.n_acc > 4u) { M2(4u) M2(6u) }
+        if (pc.n_acc > 8u) { M2(8u) M2(10u) M2(12u) M2(14u) }
+    }
+    for (uint j = 1u; j < 16u; j++) c[0] += c[j];
+    coopMatStore(c[0], y, gl_WorkGroupID.x * 256u, 16u, gl_CooperativeMatrixLayoutRowMajor);
+}

@@ -1,6 +1,12 @@
 #include "vk.h"
 
+#include <atomic>
+#include <chrono>
+#include "core/threads.h"
+namespace gfx { double g_t_sum = 0, g_t_memcpy = 0, g_t_copy = 0; }   // where an upload's time goes (GFX_LOAD_TIMES=1 prints it)
+
 #include <algorithm>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <stdexcept>
@@ -13,6 +19,9 @@ constexpr uint32_t k_push_bytes = 128;
 constexpr uint64_t k_staging_bytes = 64ull << 20;
 
 [[noreturn]] void vk_fail(const char *what, VkResult r) {
+    if (r == VK_ERROR_DEVICE_LOST)
+        throw std::runtime_error(std::string("Vulkan: ") + what + ": the GPU was reset. On Linux the kernel driver does that when one submission runs for more than 2 s "
+                                 "(amdgpu's lockup_timeout; look for \"ring ... timeout\" in the kernel log). Use a smaller --batch.");
     throw std::runtime_error(std::string("Vulkan: ") + what + " failed (code " + std::to_string((int)r) + ")");
 }
 void check(VkResult r, const char *what) { if (r != VK_SUCCESS) vk_fail(what, r); }
@@ -265,14 +274,59 @@ uint64_t Device::vram_free() const {
 Buffer Device::alloc(uint64_t size) { return alloc_from(device_arenas_, size, false); }
 Buffer Device::alloc_host(uint64_t size) { return alloc_from(host_arenas_, size, true); }
 
+void *Device::stage(uint64_t size) {
+    if (!big_staging_.valid() || big_staging_.size < size) {
+        release_stage();
+        // an allocation of its own (a host arena block is 64 MiB), so that it can be freed
+        host_arenas_.push_back(new_arena(std::max<uint64_t>((size + 255) & ~255ull, 256ull << 20), true));
+        Arena &a = host_arenas_.back(); a.used = a.size;
+        big_staging_ = Buffer{a.buf, 0, a.size, a.mapped};
+    }
+    return big_staging_.mapped;
+}
+void Device::release_stage() {
+    if (!big_staging_.valid()) return;
+    vkDeviceWaitIdle(dev_);
+    for (size_t i = 0; i < host_arenas_.size(); i++)
+        if (host_arenas_[i].buf == big_staging_.handle) {
+            vkDestroyBuffer(dev_, host_arenas_[i].buf, nullptr); vkFreeMemory(dev_, host_arenas_[i].mem, nullptr);
+            host_arenas_.erase(host_arenas_.begin() + i);
+            break;
+        }
+    big_staging_ = Buffer{};
+}
+void Device::upload_staged(const Buffer &dst, uint64_t size, uint32_t sum) {
+    if (size > dst.size || size > big_staging_.size) throw std::runtime_error("internal: staged upload larger than its buffer");
+    if (note_uploads_ && size >= 4 && size / 4 <= (1u << 30)) upload_notes_.push_back({dst.sub(0, size / 4 * 4), (uint32_t)(size / 4), sum});
+    const auto t0 = std::chrono::steady_clock::now();
+    Program p(*this); p.copy(big_staging_.sub(0, size), dst.sub(0, size)); p.finish(); p.run();
+    g_t_copy += std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+}
+
+static double now_s() { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
 void Device::upload(const Buffer &dst, const void *data, uint64_t size) {
     if (size > dst.size) throw std::runtime_error("internal: upload larger than buffer");
     if (dst.mapped) { memcpy(dst.mapped, data, size); return; }
+    double t0 = now_s();
+    if (note_uploads_ && size >= 4 && size / 4 <= (1u << 30)) {
+        std::atomic<uint32_t> total{0};
+        parallel_ranges(size / 4, 1u << 20, [&](uint64_t a, uint64_t b) {
+            uint32_t sum = 0, w;
+            for (uint64_t i = a; i < b; i++) { memcpy(&w, (const char *)data + 4 * i, 4); sum += w; }
+            total += sum;
+        });
+        const uint32_t sum = total;
+        upload_notes_.push_back({dst.sub(0, size / 4 * 4), (uint32_t)(size / 4), sum});
+    }
+    g_t_sum += now_s() - t0;
     if (!staging_.valid()) staging_ = alloc_host(k_staging_bytes);
     for (uint64_t done = 0; done < size;) {
         uint64_t n = std::min(size - done, staging_.size);
-        memcpy(staging_.mapped, (const char *)data + done, n);
+        t0 = now_s();
+        parallel_ranges(n, 4u << 20, [&](uint64_t a, uint64_t b) { memcpy((char *)staging_.mapped + a, (const char *)data + done + a, b - a); });
+        g_t_memcpy += now_s() - t0; t0 = now_s();
         Program p(*this); p.copy(staging_.sub(0, n), dst.sub(done, n)); p.finish(); p.run();
+        g_t_copy += now_s() - t0;
         done += n;
     }
 }
@@ -286,6 +340,23 @@ void Device::download(const Buffer &src, void *data, uint64_t size) {
         memcpy((char *)data + done, staging_.mapped, n);
         done += n;
     }
+}
+size_t Device::verify_uploads(size_t *n_checked) {
+    const uint32_t lanes = 16384;
+    Buffer out = alloc_host(4ull * lanes);
+    size_t bad = 0;
+    if (n_checked) *n_checked = upload_notes_.size();
+    for (const UploadNote &u : upload_notes_) {
+        struct { uint32_t n, lanes; } pc{u.words, std::min(lanes, u.words)};
+        Program p(*this);
+        p.dispatch(pipeline("wsum"), {R(u.buf), W(out)}, &pc, sizeof pc, (pc.lanes + 63) / 64);
+        p.finish(); p.run();
+        uint32_t sum = 0;
+        for (uint32_t i = 0; i < pc.lanes; i++) sum += ((const uint32_t *)out.mapped)[i];
+        bad += sum != u.sum;
+    }
+    upload_notes_.clear();
+    return bad;
 }
 void Device::fill_zero(const Buffer &dst) {
     if (dst.mapped) { memset(dst.mapped, 0, dst.size); return; }
@@ -326,6 +397,21 @@ VkPipeline Device::build_pipeline(const std::string &shader, const std::vector<u
 }
 
 const Pipeline *Device::pipeline(const std::string &shader, const std::vector<uint32_t> &spec, uint32_t subgroup) {
+    // Waves of 32 unless a kernel asks otherwise. RADV's own choice for compute on these cards is
+    // 64, and with it an undervolted 7900 XTX did not always compute the same thing twice: the
+    // portable batched kernels gave a different result in 55 of 144 runs of a 1,513-token prompt,
+    // against none in 60 with waves of 32 (gfxi test-repeat). At stock voltage waves of 64 are
+    // fine (0 of 32), so this is protection against a marginal card, not a driver workaround; it
+    // costs nothing overall. GFX_WAVE=64 brings the old behaviour back for comparison.
+    if (subgroup == 0) {
+        if (const char *e = getenv("GFX_WAVE")) subgroup = (uint32_t)atoi(e);
+        else if (caps_.subgroup_size_control && caps_.min_subgroup <= 32 && caps_.max_subgroup >= 32) subgroup = 32;
+        // GFX_WAVE64=a,b: waves of 64 for the kernels whose name contains one of these (testing aid).
+        if (const char *e = getenv("GFX_WAVE64")) {
+            std::string t;
+            for (const char *c = e;; c++) { if (*c == ',' || !*c) { if (!t.empty() && shader.find(t) != std::string::npos) subgroup = 64; t.clear(); if (!*c) break; } else t += *c; }
+        }
+    }
     std::string key = shader + "/" + std::to_string(subgroup);
     for (uint32_t s : spec) key += ":" + std::to_string(s);
     auto &slot = pipelines_[key];
@@ -374,7 +460,7 @@ std::string Device::describe_pipeline(const std::string &shader, const std::vect
 
 // ---- Program ----
 
-Program::Program(Device &dev) : dev_(dev) {
+Program::Program(Device &dev) : dev_(dev), profile_(dev.profiling() || getenv("GFX_TRACE")) {
     VkCommandBufferAllocateInfo ai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
     ai.commandPool = dev_.pool_; ai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY; ai.commandBufferCount = 1;
     check(vkAllocateCommandBuffers(dev_.dev_, &ai, &cmd_), "vkAllocateCommandBuffers");
@@ -385,7 +471,44 @@ Program::Program(Device &dev) : dev_(dev) {
 }
 Program::~Program() {
     vkDestroyFence(dev_.dev_, fence_, nullptr);
+    if (!segs_.empty()) vkFreeCommandBuffers(dev_.dev_, dev_.pool_, (uint32_t)segs_.size(), segs_.data());
     vkFreeCommandBuffers(dev_.dev_, dev_.pool_, 1, &cmd_);
+}
+
+// Profiling: close the command buffer recorded so far as a step called `name` and start the next.
+void Program::next_segment(const std::string &name) {
+    VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+    mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT;
+    mb.dstAccessMask = mb.srcAccessMask;
+    const VkPipelineStageFlags stages = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT;
+    vkCmdPipelineBarrier(cmd_, stages, stages, 0, 1, &mb, 0, nullptr, 0, nullptr);
+    check(vkEndCommandBuffer(cmd_), "vkEndCommandBuffer");
+    segs_.push_back(cmd_); seg_names_.push_back(name);
+    VkCommandBufferAllocateInfo ai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
+    ai.commandPool = dev_.pool_; ai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY; ai.commandBufferCount = 1;
+    check(vkAllocateCommandBuffers(dev_.dev_, &ai, &cmd_), "vkAllocateCommandBuffers");
+    VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+    check(vkBeginCommandBuffer(cmd_, &bi), "vkBeginCommandBuffer");
+    bound_ = nullptr; pending_reads_.clear(); pending_writes_.clear();
+}
+
+std::vector<Device::ProfileEntry> Device::profile() const {
+    std::vector<ProfileEntry> v;
+    for (auto &[k, e] : profile_data_) v.push_back(e);
+    std::sort(v.begin(), v.end(), [](const ProfileEntry &a, const ProfileEntry &b) { return a.seconds > b.seconds; });
+    return v;
+}
+
+double Device::profile_overhead() {
+    const bool was = profile_; profile_ = false;
+    Buffer a = alloc(256), b = alloc(256);
+    Program p(*this); p.copy(a, b); p.finish();
+    for (int i = 0; i < 50; i++) p.run();
+    auto t0 = std::chrono::steady_clock::now();
+    const int reps = 500;
+    for (int i = 0; i < reps; i++) p.run();
+    profile_ = was;
+    return std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count() / reps;
 }
 
 bool Program::overlaps(const std::vector<Range> &set, const Range &r) {
@@ -404,6 +527,7 @@ void Program::barrier() {
 
 void Program::prepare(const Pipeline *p, const std::vector<Binding> &bindings, const void *pc, size_t pc_bytes) {
     if (finished_) throw std::runtime_error("internal: program already finished");
+    if (before_step) before_step(bindings);
     if (bindings.size() > k_max_bindings || pc_bytes > k_push_bytes) throw std::runtime_error("internal: too many bindings or push constants");
     // A dispatch must wait for earlier un-synchronised work if it reads what that work writes,
     // or writes what that work reads or writes.
@@ -427,27 +551,47 @@ void Program::prepare(const Pipeline *p, const std::vector<Binding> &bindings, c
     n_dispatch_++;
 }
 
+// Diagnostic: GFX_SKIP=a,b leaves out every step whose "label kernel" name contains one of the
+// given strings. The results are then wrong; what it shows is the time of a forward pass without
+// those steps, in one submission, which the per-step profile (separate submissions) cannot.
+static bool skipped(const std::string &name) {
+    static const std::vector<std::string> pats = [] {
+        std::vector<std::string> v;
+        if (const char *e = getenv("GFX_SKIP")) { std::string t; for (const char *c = e;; c++) { if (*c == ',' || !*c) { if (!t.empty()) v.push_back(t); t.clear(); if (!*c) break; } else t += *c; } }
+        return v;
+    }();
+    for (const std::string &pat : pats) if (name.find(pat) != std::string::npos) return true;
+    return false;
+}
+
 void Program::dispatch(const Pipeline *p, const std::vector<Binding> &bindings, const void *pc, size_t pc_bytes, uint32_t gx, uint32_t gy, uint32_t gz) {
     if (gx == 0 || gy == 0 || gz == 0) return;
+    if (skipped(label_ + "_" + p->name)) return;
     prepare(p, bindings, pc, pc_bytes);
     vkCmdDispatch(cmd_, gx, gy, gz);
+    if (profile_) next_segment(label_ + " " + p->name);
 }
 
 void Program::dispatch_indirect(const Pipeline *p, const std::vector<Binding> &bindings, const void *pc, size_t pc_bytes, const Buffer &args) {
+    if (skipped(label_ + "_" + p->name)) return;
     prepare(p, bindings, pc, pc_bytes);
     vkCmdDispatchIndirect(cmd_, args.handle, args.offset);
+    if (profile_) next_segment(label_ + " " + p->name);
 }
 
 void Program::copy(const Buffer &src, const Buffer &dst) {
+    if (before_step) before_step({R(src), W(dst)});
     Range rs{src.handle, src.offset, src.offset + src.size}, rd{dst.handle, dst.offset, dst.offset + dst.size};
     if (overlaps(pending_writes_, rs) || overlaps(pending_writes_, rd) || overlaps(pending_reads_, rd)) barrier();
     pending_reads_.push_back(rs); pending_writes_.push_back(rd);
     VkBufferCopy region{src.offset, dst.offset, std::min(src.size, dst.size)};
     vkCmdCopyBuffer(cmd_, src.handle, dst.handle, 1, &region);
+    if (profile_) next_segment("copy");
 }
 
 void Program::copy_many(const Buffer &src, const Buffer &dst, const std::vector<VkBufferCopy> &regions) {
     if (regions.empty()) return;
+    if (before_step) before_step({R(src), W(dst)});
     if (!pending_reads_.empty() || !pending_writes_.empty()) barrier();
     std::vector<VkBufferCopy> abs(regions);
     for (VkBufferCopy &r : abs) {
@@ -457,6 +601,7 @@ void Program::copy_many(const Buffer &src, const Buffer &dst, const std::vector<
     pending_reads_.push_back({src.handle, src.offset, src.offset + src.size});
     pending_writes_.push_back({dst.handle, dst.offset, dst.offset + dst.size});
     vkCmdCopyBuffer(cmd_, src.handle, dst.handle, (uint32_t)abs.size(), abs.data());
+    if (profile_) next_segment("copy");
 }
 
 void Program::finish() {
@@ -469,10 +614,22 @@ void Program::finish() {
 
 void Program::run() {
     if (!finished_) finish();
-    VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO}; si.commandBufferCount = 1; si.pCommandBuffers = &cmd_;
-    check(vkQueueSubmit(dev_.queue_, 1, &si, fence_), "vkQueueSubmit");
-    check(vkWaitForFences(dev_.dev_, 1, &fence_, VK_TRUE, UINT64_MAX), "vkWaitForFences");
-    check(vkResetFences(dev_.dev_, 1, &fence_), "vkResetFences");
+    auto submit = [&](VkCommandBuffer c) {
+        VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO}; si.commandBufferCount = 1; si.pCommandBuffers = &c;
+        check(vkQueueSubmit(dev_.queue_, 1, &si, fence_), "vkQueueSubmit");
+        check(vkWaitForFences(dev_.dev_, 1, &fence_, VK_TRUE, UINT64_MAX), "vkWaitForFences");
+        check(vkResetFences(dev_.dev_, 1, &fence_), "vkResetFences");
+    };
+    static const bool trace = getenv("GFX_TRACE") != nullptr;   // debugging aid: name every step before it runs
+    for (size_t i = 0; i < segs_.size(); i++) {
+        if (trace) { fprintf(stderr, "[step %zu/%zu %s]\n", i, segs_.size(), seg_names_[i].c_str()); fflush(stderr); }
+        auto t0 = std::chrono::steady_clock::now();
+        submit(segs_[i]);
+        if (!profile_) continue;
+        Device::ProfileEntry &e = dev_.profile_data_[seg_names_[i]];
+        e.name = seg_names_[i]; e.count++; e.seconds += std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    }
+    submit(cmd_);
 }
 
 }  // namespace gfx

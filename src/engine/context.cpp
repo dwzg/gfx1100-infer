@@ -250,4 +250,15 @@ bool ContextCache::push(int32_t token) {
     return true;
 }
 
+bool ContextCache::push_guess(const int32_t *tokens, int n, const std::function<int32_t(const float *)> &next, std::vector<int32_t> &out) {
+    const int len = (int)cur_->tokens.size();
+    if (len + 1 > m_.n_ctx()) return false;
+    n = std::max(1, std::min({n, m_.guess_max(), m_.n_ctx() - len}));
+    while (m_.pages_needed(cur_->seq, len + n) > m_.pages_free())
+        if (!evict_one(cur_)) { if (n == 1) return false; n = 1; }   // no room for guesses: the certain token alone
+    const int kept = m_.eval_guess(tokens, n, next, out);
+    cur_->tokens.insert(cur_->tokens.end(), tokens, tokens + kept);
+    return true;
+}
+
 }  // namespace gfx

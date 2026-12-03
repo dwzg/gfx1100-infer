@@ -1,0 +1,54 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+// RMS normalisation of `groups` spans of n elements (n a multiple of 16, at most 8192), one
+// workgroup per span:   x += a_0 + a_1 + ... (written back);   y = x / sqrt(mean(x^2) + eps) * w
+// and the sums of y over blocks of 16 elements, which the quantised matrix kernels consume.
+// The addend comes as `segs` partial results (0: none), `seg_stride` elements apart: a matrix
+// product whose columns were split across workgroups (matvec_q.comp) is summed here.
+//
+// This step sits between every two matrix products of a layer, so its latency is paid twice per
+// layer and token. A lane takes one 16-element block and keeps it in registers: all loads are
+// issued together, each wave adds up its squares itself, and the waves meet once.
+// (One wave per span with ten blocks per lane, which needs no barrier at all, was tried as a
+// loop over the blocks: 24.9 against 20.8 ms per token. The loop waits for each block's loads.)
+#include "common.glsl"
+layout(local_size_x = 512) in;
+layout(binding = 0) buffer BX { vec4 x[]; };
+layout(binding = 1) readonly buffer BA { vec4 a[]; };
+layout(binding = 2) readonly buffer BW { vec4 w[]; };
+layout(binding = 3) writeonly buffer BY { vec4 y[]; };
+layout(binding = 4) writeonly buffer BYS { float ys[]; };
+layout(binding = 5) writeonly buffer BYH { uvec4 yh[]; };   // y in half precision, eight per element (flags 1), for the matrix-instruction kernels
+layout(push_constant) uniform PC { uint n; uint segs; uint seg_stride; float eps; uint flags; } pc;
+uvec2 halves(vec4 v) { v = clamp(v, vec4(-65504.0), vec4(65504.0)); return uvec2(packHalf2x16(v.xy), packHalf2x16(v.zw)); }
+shared float part[512];
+
+void main() {
+    uint b = 16u * gl_LocalInvocationID.x, base = gl_WorkGroupID.x * pc.n, xi = (base + b) >> 2;
+    bool on = b < pc.n;
+    vec4 v0 = vec4(0.0), v1 = vec4(0.0), v2 = vec4(0.0), v3 = vec4(0.0);
+    if (on) {
+        v0 = x[xi]; v1 = x[xi + 1u]; v2 = x[xi + 2u]; v3 = x[xi + 3u];
+        for (uint s = 0u; s < pc.segs; s++) {
+            uint ai = (s * pc.seg_stride + base + b) >> 2;
+            v0 += a[ai]; v1 += a[ai + 1u]; v2 += a[ai + 2u]; v3 += a[ai + 3u];
+        }
+        if (pc.segs != 0u) { x[xi] = v0; x[xi + 1u] = v1; x[xi + 2u] = v2; x[xi + 3u] = v3; }
+    }
+    float tot = subgroupAdd(dot(v0, v0) + dot(v1, v1) + dot(v2, v2) + dot(v3, v3));
+    if (gl_SubgroupInvocationID == 0u) part[gl_SubgroupID] = tot;
+    barrier();
+    float all = 0.0;
+    for (uint s = 0u; s < gl_NumSubgroups; s++) all += part[s];
+    float scale = inversesqrt(all / float(pc.n) + pc.eps);
+    if (on) {
+        uint wi = b >> 2;
+        v0 *= scale * w[wi]; v1 *= scale * w[wi + 1u]; v2 *= scale * w[wi + 2u]; v3 *= scale * w[wi + 3u];
+        y[xi] = v0; y[xi + 1u] = v1; y[xi + 2u] = v2; y[xi + 3u] = v3;
+        vec4 t = v0 + v1 + v2 + v3;
+        ys[(base + b) >> 4] = t.x + t.y + t.z + t.w;
+        if ((pc.flags & 1u) != 0u) { uint hi = (base + b + gl_WorkGroupID.x * H_PAD) >> 3; yh[hi] = uvec4(halves(v0), halves(v1)); yh[hi + 1u] = uvec4(halves(v2), halves(v3)); }
+    }
+}

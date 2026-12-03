@@ -1,11 +1,14 @@
 #include "ref.h"
 
+#include <atomic>
 #include <cmath>
 #include <condition_variable>
 #include <cstring>
 #include <mutex>
 #include <stdexcept>
 #include <thread>
+
+#include <unistd.h>
 
 #include "quant.h"
 #include "threads.h"
@@ -34,6 +37,12 @@ RefModel::RefModel(const GGUF &g, const ModelDesc &desc, int n_ctx, int n_thread
     dn_state_.assign(n_rec, std::vector<float>((size_t)d_.dn_v_heads * d_.dn_head_dim * d_.dn_head_dim));
     dn_conv_.assign(n_rec, std::vector<float>((size_t)(d_.dn_conv > 0 ? d_.dn_conv - 1 : 0) * d_.dn_conv_dim()));
     x_.resize(d_.n_embd); logits_.resize(d_.n_vocab);
+    // Decoded to single precision the weights take 4 bytes each: 108 GB for a 27B model. Keep them
+    // decoded only if that is a small part of this machine's memory; otherwise decode row by row.
+    uint64_t decoded_bytes = 0;
+    for (const TensorInfo &t : g.tensors) if (t.type != T_F32) decoded_bytes += 4ull * t.nelems;
+    const uint64_t ram = (uint64_t)sysconf(_SC_PHYS_PAGES) * (uint64_t)sysconf(_SC_PAGE_SIZE);
+    stream_ = decoded_bytes > ram / 4;
 }
 RefModel::~RefModel() = default;
 
@@ -56,8 +65,25 @@ const float *RefModel::weights(const TensorInfo *t) {
 
 // y = W x (+ bias). A GGUF matrix has dims [n_in, n_out] and stores one output row after another.
 void RefModel::matvec(const TensorInfo *w, const float *x, float *y, const TensorInfo *bias) {
-    const float *W = weights(w), *b = bias ? weights(bias) : nullptr;
+    const float *b = bias ? weights(bias) : nullptr;
     size_t n_in = w->dim(0), n_out = w->dim(1), chunk = 64;
+    const TypeInfo *ti = type_info(w->type);
+    if (stream_ && w->type != T_F32 && ti && n_in % ti->block_elems == 0) {
+        // Decode each row where it is used and keep nothing: slower, but the memory stays that of the file.
+        const size_t row_bytes = n_in / ti->block_elems * ti->block_bytes;
+        std::atomic<bool> failed{false};
+        pool_->run((n_out + chunk - 1) / chunk, [&](size_t c) {
+            std::vector<float> row(n_in);
+            size_t end = std::min(n_out, (c + 1) * chunk);
+            for (size_t r = c * chunk; r < end; r++) {
+                if (!dequantize(w->type, w->data + r * row_bytes, row.data(), n_in)) { failed = true; return; }
+                y[r] = dot(row.data(), x, n_in) + (b ? b[r] : 0.0f);
+            }
+        });
+        if (failed) throw std::runtime_error("no decoder for tensor " + w->name);
+        return;
+    }
+    const float *W = weights(w);
     pool_->run((n_out + chunk - 1) / chunk, [&](size_t c) {
         size_t end = std::min(n_out, (c + 1) * chunk);
         for (size_t r = c * chunk; r < end; r++) y[r] = dot(W + r * n_in, x, n_in) + (b ? b[r] : 0.0f);

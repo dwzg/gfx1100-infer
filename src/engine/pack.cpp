@@ -1,8 +1,11 @@
 #include "pack.h"
 
+#include <algorithm>
 #include <cstring>
 
 #include "core/quant.h"
+#include "core/threads.h"
+#include <atomic>
 
 namespace gfx {
 
@@ -99,19 +102,33 @@ const uint32_t *pack_table(const PackFormat &f, uint32_t *count) {
     return nullptr;
 }
 
-void pack_rows(const PackFormat &f, const uint8_t *src, uint32_t n_in, uint64_t row0, uint32_t rows, uint32_t rows_pad, uint32_t *out) {
+uint32_t pack_rows(const PackFormat &f, const uint8_t *src, uint32_t n_in, uint64_t row0, uint32_t rows, uint32_t rows_pad, uint32_t *out) {
+    std::atomic<uint32_t> total{0};
     const TypeInfo *ti = type_info(f.type);
     const uint32_t n_sb = n_in / f.sb_cols, nw = f.sb_words;
     const uint64_t sb_bytes = (uint64_t)f.src_blocks * ti->block_bytes, row_bytes = (uint64_t)n_sb * sb_bytes;
-    std::vector<uint32_t> tmp((size_t)rows * nw);
-    for (uint32_t s = 0; s < n_sb; s++) {
-        for (uint32_t r = 0; r < rows; r++) pack_superblock(f, src + (row0 + r) * row_bytes + (uint64_t)s * sb_bytes, &tmp[(size_t)r * nw]);
-        for (uint32_t k = 0; k < nw; k++) {
-            uint32_t *plane = out + ((size_t)s * nw + k) * rows_pad;
-            for (uint32_t r = 0; r < rows; r++) plane[r] = tmp[(size_t)r * nw + k];
-            for (uint32_t r = rows; r < rows_pad; r++) plane[r] = 0;
+    // Blocks of rows go to the loading pool (one thread packs a 27B model in 4.9 s of a 7.6 s
+    // load). A block is small enough to stay in the cache while its super-blocks are packed one
+    // after the other: the source is row-major, and walking a super-block down all the rows
+    // instead touches a new page for every 100 to 200 bytes it reads.
+    const uint32_t blk = (uint32_t)std::max<uint64_t>(64, std::min<uint64_t>(4096, (512u << 10) / std::max<uint64_t>(1, row_bytes)) / 64 * 64);
+    io_pool().run((rows + blk - 1) / blk, [&](size_t b) {
+        static thread_local std::vector<uint32_t> tmp;
+        const uint32_t r0 = (uint32_t)b * blk, r1 = std::min(rows, r0 + blk), n = r1 - r0;
+        tmp.resize((size_t)n * nw);
+        uint32_t sum = 0;
+        for (uint32_t s = 0; s < n_sb; s++) {
+            for (uint32_t r = 0; r < n; r++) pack_superblock(f, src + (row0 + r0 + r) * row_bytes + (uint64_t)s * sb_bytes, &tmp[(size_t)r * nw]);
+            for (uint32_t k = 0; k < nw; k++) {
+                uint32_t *plane = out + ((size_t)s * nw + k) * rows_pad + r0;
+                for (uint32_t r = 0; r < n; r++) { const uint32_t v = tmp[(size_t)r * nw + k]; plane[r] = v; sum += v; }
+            }
         }
-    }
+        total += sum;
+    });
+    if (rows_pad > rows)
+        for (size_t pl = 0; pl < (size_t)n_sb * nw; pl++) memset(out + pl * rows_pad + rows, 0, (size_t)(rows_pad - rows) * 4);
+    return total;
 }
 
 }  // namespace gfx

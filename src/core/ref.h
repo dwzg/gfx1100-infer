@@ -43,6 +43,7 @@ class RefModel {
     const GGUF &g_;
     ModelDesc d_;
     int n_ctx_, n_past_ = 0;
+    bool stream_ = false;                          // decode matrix rows on use instead of keeping them (large models)
     std::unique_ptr<ThreadPool> pool_;
     std::unordered_map<const TensorInfo *, std::vector<float>> decoded_;
     std::vector<int> slot_;                        // layer -> index among attention / recurrent layers

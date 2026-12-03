@@ -1,70 +1,105 @@
 #version 460
 #extension GL_GOOGLE_include_directive : require
-// Message controllers of looped layers (Inkling):
+// Message controller of a looped layer (Inkling), one workgroup of 1024 lanes per token:
 //   out = cur - tanh(F g) * cur + tanh(G g) * msg,   g = D [cur / rms(cur), msg / rms(msg)]
-// in two steps, one workgroup per token each.
-//   default: g (rank values; one lane per row of D)
-//   OUT:     out, optionally (flag 1) RMS-normalised and scaled by w, with its 16-element block sums
+// optionally (flag 1) RMS-normalised and scaled by w, with its 16-element block sums.
+// These are small products (rank x 2n and n x 2 rank weights), and what they cost is waiting for
+// memory. Two things decide that, as measured on a 7900 XTX, where the first version (two
+// kernels, a row of D per lane walking all 2n columns, 16 output elements per lane) took 150 and
+// 120 us per call, more than half of a generated token:
+//   * The number of load instructions: a compute unit gets through one in about seven cycles,
+//     and this is a single workgroup. The matrices are therefore stored in groups of four
+//     columns per row (GpuModel::load_transposed): D as [four columns][row] with a lane per row,
+//     G and F as [four of the rank][element] with a lane per element. Every load then brings
+//     four values, and adjacent lanes read adjacent words. (Row after row, a load fetched from
+//     a different cache line per lane: 59 us. One value per load: 82 us.)
+//   * Loops over memory have an inner loop of known length. That one is unrolled, its loads are
+//     issued together and waited for once; a loop that waits per step pays a trip to memory per
+//     step.
+// One kernel in three parts joined through shared memory: every row of D in 16 column segments,
+// one per lane; the gate g, handed to all lanes; and the output, two or three elements per lane.
 #include "common.glsl"
-layout(binding = 0) readonly buffer BC { float cur[]; };
-layout(binding = 1) readonly buffer BM { float msg[]; };
-#ifdef OUT
-layout(local_size_x = 256) in;
-layout(binding = 2) readonly buffer BL { float low[]; };     // [token][rank]
-layout(binding = 3) readonly buffer BG { float gain[]; };    // [n][rank]
-layout(binding = 4) readonly buffer BF { float forget[]; };  // [n][rank]
-layout(binding = 5) buffer BO { float o[]; };                // [token][n]
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_clustered : require
+layout(local_size_x = 1024) in;
+layout(binding = 0) readonly buffer BC { vec4 cur[]; };      // [token][n], four at a time
+layout(binding = 1) readonly buffer BM { vec4 msg[]; };
+layout(binding = 2) readonly buffer BD { vec4 down[]; };     // [2n / 4][rank]
+layout(binding = 3) readonly buffer BG { vec4 gain[]; };     // [rank / 4][n]
+layout(binding = 4) readonly buffer BF { vec4 forget[]; };   // [rank / 4][n]
+layout(binding = 5) writeonly buffer BO { float o[]; };      // [token][n]
 layout(binding = 6) readonly buffer BW { float w[]; };
 layout(binding = 7) writeonly buffer BS { float sums[]; };
-layout(push_constant) uniform PC { uint n; uint rank; uint flags; float eps; } pc;
-shared float red[256];
+layout(push_constant) uniform PC { uint n; uint rank; uint flags; float eps; } pc;   // n <= 4096, rank <= 64
+shared float pq[2][16][64];    // [cur, msg][column segment][row]: partial products
+shared float sq[2][16];        // sums of squares of cur and msg per segment
+shared vec4 lowv[16];          // g
+shared float part[64];
 void main() {
     uint lid = gl_LocalInvocationID.x, t = gl_WorkGroupID.x, base = t * pc.n;
-    float ss = 0.0;
-    for (uint b = 16u * lid; b < pc.n; b += 4096u)
-        for (uint i = b; i < min(b + 16u, pc.n); i++) {
-            float g = 0.0, f = 0.0;
-            for (uint k = 0u; k < pc.rank; k++) { float l = low[t * pc.rank + k]; g += gain[i * pc.rank + k] * l; f += forget[i * pc.rank + k] * l; }
-            float c = cur[base + i], v = c - tanh(f) * c + tanh(g) * msg[base + i];
-            o[base + i] = v;
-            ss += v * v;
+    // 1. g: this lane has row r of D and column segment sg of 16
+    {
+        uint r = lid & 63u, sg = lid >> 6, nq = pc.n / 4u, q = sg * nq / 16u, q1 = (sg + 1u) * nq / 16u, bq = base / 4u;
+        float a0 = 0.0, a1 = 0.0, b0 = 0.0, b1 = 0.0, qa = 0.0, qb = 0.0;
+#define QUAD2(q0) { vec4 u0 = cur[bq + (q0)], u1 = cur[bq + (q0) + 1u], m0 = msg[bq + (q0)], m1 = msg[bq + (q0) + 1u]; \
+            a0 += dot(down[(q0) * pc.rank + r], u0); a1 += dot(down[((q0) + 1u) * pc.rank + r], u1); \
+            b0 += dot(down[(nq + (q0)) * pc.rank + r], m0); b1 += dot(down[(nq + (q0) + 1u) * pc.rank + r], m1); \
+            qa += dot(u0, u0) + dot(u1, u1); qb += dot(m0, m0) + dot(m1, m1); }
+        // 48 columns per step while they last, then 8: as many loads as may be outstanding go out together
+        for (; q + 12u <= q1; q += 12u) { QUAD2(q) QUAD2(q + 2u) QUAD2(q + 4u) QUAD2(q + 6u) QUAD2(q + 8u) QUAD2(q + 10u) }
+        for (; q + 2u <= q1; q += 2u) QUAD2(q)
+        for (; q < q1; q++) { vec4 u0 = cur[bq + q], m0 = msg[bq + q]; a0 += dot(down[q * pc.rank + r], u0); b0 += dot(down[(nq + q) * pc.rank + r], m0); qa += dot(u0, u0); qb += dot(m0, m0); }
+        bool row = r < pc.rank;
+        pq[0][sg][r] = row ? a0 + a1 : 0.0; pq[1][sg][r] = row ? b0 + b1 : 0.0;
+        if (r == 0u) { sq[0][sg] = qa; sq[1][sg] = qb; }
+        barrier();
+        if (sg == 0u) {
+            float s0 = 0.0, s1 = 0.0, ta = 0.0, tb = 0.0;
+            for (uint s = 0u; s < 16u; s++) { s0 += pq[0][s][r]; s1 += pq[1][s][r]; ta += sq[0][s]; tb += sq[1][s]; }
+            float ia = inversesqrt(ta / float(pc.n) + 1.0e-6), ib = inversesqrt(tb / float(pc.n) + 1.0e-6);
+            lowv[r >> 2][r & 3u] = s0 * ia + s1 * ib;
         }
-    if ((pc.flags & 1u) == 0u) return;
-    red[lid] = ss;
-    barrier();
-    for (uint h = 128u; h > 0u; h >>= 1u) {
-        if (lid < h) red[lid] += red[lid + h];
         barrier();
     }
-    float scale = inversesqrt(red[0] / float(pc.n) + pc.eps);
-    for (uint b = 16u * lid; b < pc.n; b += 4096u) {
-        float bsum = 0.0;
-        for (uint i = b; i < min(b + 16u, pc.n); i++) { float v = o[base + i] * scale * w[i]; o[base + i] = v; bsum += v; }
-        sums[(base + b) >> 4] = bsum;
+    // 2. the output: elements lid, lid + 1024, ..., at most four. No branch on whether an element
+    // exists: one past the end reads the last element's place and is dropped.
+    vec4 lw[16];
+    for (uint k = 0u; k < 16u; k++) lw[k] = lowv[k];
+    float v[4];
+    float ss = 0.0;
+    uint nr = (pc.rank + 3u) / 4u;
+    for (uint j = 0u; j < 4u; j++) {
+        uint i = min(lid + 1024u * j, pc.n - 1u);
+        float g0 = 0.0, g1 = 0.0, f0 = 0.0, f1 = 0.0;
+        uint k = 0u;
+        for (; k + 4u <= nr; k += 4u) {
+            g0 += dot(gain[k * pc.n + i], lw[k]) + dot(gain[(k + 2u) * pc.n + i], lw[k + 2u]); g1 += dot(gain[(k + 1u) * pc.n + i], lw[k + 1u]) + dot(gain[(k + 3u) * pc.n + i], lw[k + 3u]);
+            f0 += dot(forget[k * pc.n + i], lw[k]) + dot(forget[(k + 2u) * pc.n + i], lw[k + 2u]); f1 += dot(forget[(k + 1u) * pc.n + i], lw[k + 1u]) + dot(forget[(k + 3u) * pc.n + i], lw[k + 3u]);
+        }
+        for (; k < nr; k++) { g0 += dot(gain[k * pc.n + i], lw[k]); f0 += dot(forget[k * pc.n + i], lw[k]); }
+        float c = cur[(base + i) >> 2][i & 3u];
+        v[j] = lid + 1024u * j < pc.n ? c - tanh(f0 + f1) * c + tanh(g0 + g1) * msg[(base + i) >> 2][i & 3u] : 0.0;
+        ss += v[j] * v[j];
     }
-}
-#else
-layout(local_size_x = 64) in;
-layout(binding = 2) readonly buffer BD { float down[]; };    // [rank][2n]
-layout(binding = 3) writeonly buffer BL { float low[]; };    // [token][rank]
-layout(push_constant) uniform PC { uint n; uint rank; } pc;
-shared float red[2][64];
-void main() {
-    uint lid = gl_LocalInvocationID.x, t = gl_WorkGroupID.x, base = t * pc.n;
-    float a = 0.0, b = 0.0;
-    for (uint i = lid; i < pc.n; i += 64u) { float u = cur[base + i], v = msg[base + i]; a += u * u; b += v * v; }
-    red[0][lid] = a; red[1][lid] = b;
+    if ((pc.flags & 1u) == 0u) {
+        for (uint j = 0u; j < 4u; j++) if (lid + 1024u * j < pc.n) o[base + lid + 1024u * j] = v[j];
+        return;
+    }
+    // 3. its norm and block sums
+    float tot = subgroupAdd(ss);
+    if (gl_SubgroupInvocationID == 0u) part[gl_SubgroupID] = tot;
     barrier();
-    for (uint h = 32u; h > 0u; h >>= 1u) {
-        if (lid < h) { red[0][lid] += red[0][lid + h]; red[1][lid] += red[1][lid + h]; }
-        barrier();
-    }
-    float ia = inversesqrt(red[0][0] / float(pc.n) + 1.0e-6), ib = inversesqrt(red[1][0] / float(pc.n) + 1.0e-6);
-    for (uint r = lid; r < pc.rank; r += 64u) {
-        uint wb = r * 2u * pc.n;
-        float s0 = 0.0, s1 = 0.0;
-        for (uint i = 0u; i < pc.n; i++) { s0 += down[wb + i] * cur[base + i]; s1 += down[wb + pc.n + i] * msg[base + i]; }
-        low[t * pc.rank + r] = s0 * ia + s1 * ib;
+    float all = 0.0;
+    for (uint s = 0u; s < gl_NumSubgroups; s++) all += part[s];
+    float scale = inversesqrt(all / float(pc.n) + pc.eps);
+    for (uint j = 0u; j < 4u; j++) {
+        uint i = lid + 1024u * j;
+        float x = i < pc.n ? v[j] * scale * w[i] : 0.0;
+        float bsum = subgroupClusteredAdd(x, 16u);
+        if (i < pc.n) {
+            o[base + i] = x;
+            if ((lid & 15u) == 0u) sums[(base + i) >> 4] = bsum;
+        }
     }
 }
-#endif
