@@ -106,6 +106,7 @@ Every command, the setup for Claude Code and how to get the most context out of 
 | [Lab notes](docs/lab-notes.md) | What bringing it up on real hardware turned up, in 24 notes: what was slow or wrong, why, and what was tried and did not help |
 | [Design](docs/design.md) | How the engine uses the card, the weight layouts, the two model families |
 | [Verification](docs/verification.md) | What was checked against what, with the results, and what was not checked |
+| [Working on the code](docs/development.md) | Where things are, build options, how a change is checked, switches, kernels |
 | [Next](docs/roadmap.md) | What is open |
 
 ## Layout
@@ -117,7 +118,7 @@ src/engine/   GPU weight layouts, the GPU engine (gpu_*.cpp: weights, matrix pro
 src/shaders/  compute kernels (GLSL)
 src/server/   Messages API server: prompt formatting, reply parsing, HTTP
 src/tools/    gfxi command line, one file per group of commands
-tests/        decoder, tokenizer, chat-format, server and end-to-end tests
+tests/        unit tests, decoder, tokenizer, chat-format, server and end-to-end tests, fuzz targets
 docs/         the documents above
 ```
 

@@ -54,10 +54,21 @@ jobs:
           venv/bin/python tests/test_quant.py build/gfxi "${raw[@]}"
       - name: Kernels against the scalar decoder, on the CPU driver
         run: |
-          for t in 12 13 14 8 23 20; do
+          for f in samples/q_*.bin; do
+            t=${f##*q_}; t=${t%.bin}
             echo "--- format $t"
-            build/gfxi test-matvec $t samples/q_$t.bin 5120
+            build/gfxi test-matvec $t $f 5120
           done
+
+  format:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v5
+      - name: The sources are formatted as .clang-format says
+        run: |
+          python3 -m venv venv
+          venv/bin/pip install --quiet clang-format==23.1.5
+          PATH=$PWD/venv/bin:$PATH scripts/format.sh --check
 
   sanitizers:
     runs-on: ubuntu-24.04

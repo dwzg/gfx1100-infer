@@ -1,0 +1,95 @@
+# Working on the code
+
+## Where things are
+
+```
+src/core/      no GPU needed: GGUF reader, weight decoders, tokenizer, JSON, model descriptions,
+               the CPU references (ref.cpp, inkling.cpp), sampler, lookup of guesses,
+               env.h (the table of GFX_* switches)
+src/vk/        Vulkan: device, memory, pipelines, recorded programs
+src/engine/    the GPU engine
+                 pack.cpp          weight layouts on the card
+                 gpu_model.cpp     construction, evaluating batches and guesses
+                 gpu_weights.cpp   uploading weights, allocating activations
+                 gpu_matmul.cpp    matrix products and the deferred sums of their column segments
+                 gpu_program.cpp   the recorded pass of the Qwen-style and Llama-style models
+                 gpu_inkling.cpp   the Inkling engine: weights, cache, the recorded pass
+                 gpu_cache.cpp     sequences, cache pages, saved state
+                 context.cpp       conversations sharing the cache (the server's)
+src/shaders/   the compute kernels (GLSL); CMakeLists.txt lists the variants built from each
+src/server/    Messages API server: prompt formatting, reply parsing, HTTP
+src/tools/     gfxi: main.cpp is the command table, the commands are in inspect.cpp,
+               generate.cpp, verify.cpp and bench.cpp
+tests/         unit.cpp (CTest), the Python tests, fuzz targets, the sample generator
+```
+
+A forward pass is recorded once per batch size as a `Program` (a list of dispatches with their
+synchronisation points) and resubmitted; everything that depends on the position is read from
+host buffers at submission. `GpuModel::program` in `gpu_program.cpp` is the place to start
+reading, and [Design](design.md) says why it is built that way.
+
+## Building
+
+```sh
+cmake -S . -B build -G Ninja
+cmake --build build
+ctest --test-dir build                 # the unit tests
+```
+
+| Option | |
+|---|---|
+| `-DGFX_NATIVE=OFF` | do not optimise the CPU code for this machine (portable binaries, CI) |
+| `-DGFX_WERROR=ON` | warnings are errors, as in CI; the code builds without warnings with GCC and Clang |
+| `-DGFX_SANITIZE=address,undefined` | build with sanitizers |
+| `-DGFX_FUZZ=ON` | build `fuzz_json` and `fuzz_gguf` (Clang; `build/fuzz_gguf -max_total_time=60`) |
+
+`scripts/format.sh` formats the C++ sources as `.clang-format` says, and `scripts/format.sh
+--check` is what CI runs, with clang-format 23.1.5 (`pip install clang-format==23.1.5`; other
+versions format a few constructs differently). The shaders are not formatted by a tool.
+
+## Checking a change
+
+What CI runs on every push needs neither a GPU nor a model file; it is listed under
+[Verification](verification.md#running-the-tests). It cannot tell whether a model still computes
+the right thing on the card, or how fast. For that:
+
+1. **Kernels**: `gfxi test-matvec <type> <model.gguf>` runs every variant of a weight format's
+   kernels (single token, every batch tile, two rows per lane, column segments, the matrix
+   instructions) against the scalar decoder on the model's own weights.
+2. **A model against the CPU reference**: `gfxi compare <model.gguf>`, with `--batch N`, `--kv8`,
+   `--skip N`; for Inkling with `--follow`, because a mixture of experts cannot be compared
+   otherwise ([lab notes, item 20](lab-notes.md#item-20)).
+3. **Against itself**: `gfxi test-repeat` (the same batch several times must give the same
+   bits, and prints a checksum of the logits), `gfxi test-guess`, `gfxi test-context`.
+4. **Speed**: `gfxi bench <model.gguf>`, with `--batch N --each-logits` for the small batches and
+   `--profile` for the time per kernel. The first measurement after a pause reads low: the card
+   raises its clocks under sustained load only.
+
+A change that is not meant to change any result (a refactoring) is checked by the checksums
+`test-repeat` prints: they must be the same before and after, for every batch size and both
+cache types. That is how the restructuring of December 2026 was verified.
+
+Two rules from the [lab notes](lab-notes.md) that cost a day each when ignored:
+
+- **One GPU process at a time**, and no submission that runs for two seconds: the kernel driver
+  takes it for a hang and resets the card ([item 6](lab-notes.md#item-6)).
+- **Measure at stock voltage** before suspecting the driver ([item 12](lab-notes.md#item-12)).
+
+## Switches
+
+`gfxi switches` lists the `GFX_*` environment variables: fallbacks to older or portable kernels
+(kept so that a new path can be compared with the one it replaced), tuning aids and debugging
+aids. They live in one table, `src/core/env.h`; a new one is added there, with a line saying
+what it does, and read with `env(Env::NAME)`.
+
+## Kernels
+
+One source file gives many kernels: `matvec_q.comp` is the product of a quantised matrix with
+one vector, with a tile of 2 to 16 tokens, with two rows per lane, on the matrix instructions,
+for one expert of many, each for fourteen weight formats. The variants are preprocessor
+symbols set in `CMakeLists.txt` (`gfx_shader(<name> <file> <symbols...>)`), and the head of the
+file says what each one means and what was measured to decide it.
+
+`gfxi kernels <name> --code` prints the machine code the driver generated for a kernel on this
+device. Much of the tuning in the lab notes came from reading it: registers that spilled, loops
+that were not unrolled, pairs of instructions that were not formed.

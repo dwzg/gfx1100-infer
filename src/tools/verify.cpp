@@ -565,6 +565,18 @@ int cmd_test_matvec(int argc, char **argv) {
     check("batched (168 vectors, 4 per workgroup)", "matmat" + base, 1, 4, 1e-4);
     check("batched (168 vectors, 2 per workgroup)", "matmat2" + base, 1, 2, 1e-4);
     if (n_sb >= 3) check("batched, columns in 3 segments", "matmat" + base, 1, 4, 1e-4, 64, 0, 3);
+    // a kernel for every tile size (an odd tile's last token goes alone)
+    for (uint32_t tile : {3u, 5u, 6u, 7u, 8u, 16u}) {
+        const std::string what = "batched (168 vectors, " + std::to_string(tile) + " per workgroup)";
+        check(what.c_str(), "matmat" + std::to_string(tile) + base, 1, tile, 1e-4);
+    }
+    // two rows per lane, for the formats that have it
+    if (strstr(" _q4_k _q5_k _q6_k _q8_0 _iq4_xs ", (" " + base + " ").c_str())) {
+        check("batched, two rows per lane, 4 per workgroup", "matmat_r2" + base, 1, 4, 1e-4, 128);
+        check("batched, two rows per lane, 3 per workgroup", "matmat3_r2" + base, 1, 3, 1e-4, 128);
+        check("batched, two rows per lane, 16 per workgroup", "matmat16_r2" + base, 1, 16, 1e-4, 128);
+        if (n_sb >= 3) check("batched, two rows per lane, 3 segments", "matmat_r2" + base, 1, 4, 1e-4, 128, 0, 3);
+    }
     if (n_in % 256 == 0) {
         // half-precision weights and inputs: expect about 1e-3
         check("matrix path, emulated", "wmmaemu" + base, 2, GpuModel::k_wmma_group, 5e-3, 32);
