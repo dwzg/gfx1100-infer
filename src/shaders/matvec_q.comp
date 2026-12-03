@@ -60,7 +60,7 @@
 // are multiplied by the expert's scale (`bias`) at the end. (Multiplied into the decoded weights
 // it cost precision: an NVFP4 weight is a 4-bit code times a scale with a 3-bit mantissa, exact
 // in half precision; times an expert's scale it is rounded. A 600-token prompt's logits were
-// 3.6e-3 from the reference's with the scale in the weights; see the README, Measured.)
+// 3.6e-3 from the reference's with the scale in the weights; see docs/lab-notes.md, item 22.)
 // WMMA_EMU replaces only the matrix calls with plain arithmetic, so everything else in that path
 // (decoding into shared memory, tiling, half-precision inputs) can be tested on any device.
 #if defined(WMMA) && !defined(WMMA_EMU)
@@ -83,7 +83,7 @@ layout(binding = 1) readonly buffer BX { float16_t xh[]; };   // inputs, half pr
 // vector path instead (`volatile` keeps the compiler from turning that back). Not the default:
 // on a 7900 XTX it made a token 7% slower (22.5 against 21.0 ms for a 27B model, a batch of 4
 // 34 against 28 ms) and did not change how often a run of the portable batched kernels comes
-// out different from the others (2 of 12 either way; see the README, Measured).
+// out different from the others (2 of 12 either way; see docs/lab-notes.md, item 12).
 #ifdef VLOAD
 layout(binding = 1) volatile buffer BX { vec4 x4[]; };
 #else

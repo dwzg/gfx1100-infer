@@ -1,0 +1,769 @@
+# Lab notes: what the card taught
+
+The engine was written in a container without a GPU and had only ever run on Mesa's CPU driver.
+These are the notes of bringing it up and tuning it on an RX 7900 XTX, in the order things were
+found: what was slow or wrong, why, what fixed it, and what was tried and did not help. The
+numbers are of their day (the card's settings at the time are in [Performance](performance.md));
+the current ones are in [Performance](performance.md) and in the last notes.
+
+## Contents
+
+1. [The matrix-instruction kernels were correct and seven times slower than not using them](#item-1)
+2. [A matrix with few rows keeps the card idle](#item-2)
+3. [State that is updated per token belongs in registers](#item-3)
+4. [Small steps between the large ones cost latency, not work](#item-4)
+5. [Scalar loads of data another kernel has just written are not reliable here](#item-5)
+6. [One hang after those fixes, and it took the machine down](#item-6)
+7. [A step that waits for the one before it costs about 4 us, whatever it does](#item-7)
+8. [Loops that load and compute element by element wait for memory once per element](#item-8)
+9. [A few tokens at once cost three single tokens, until their products were split too](#item-9)
+10. [Guessing from the context is where generation can be much faster](#item-10)
+11. [Deep in a context, attention was most of a prompt batch, and it is a matrix product too](#item-11)
+12. [In waves of 64 some kernels did not always compute the same thing twice; in waves of 32 they do. The cause was the card's undervolt](#item-12)
+13. [The delta-net state update was one token's chain long](#item-13)
+14. [Rows a whole number of pages apart evict one another](#item-14)
+15. [The card has about a hundred scalar registers, and the small-batch kernel wanted 128](#item-15)
+16. [Attention for one query reads its weights through the scalar path again](#item-16)
+17. [The 8-bit cache got the matrix-instruction attention too, and is then the faster cache](#item-17)
+18. [Loading was one thread walking the file the wrong way](#item-18)
+19. [Inkling on the card: right at once, and slow in six small kernels](#item-19)
+20. [Inkling prompts: an expert's weights once for all the tokens that chose it](#item-20)
+21. [Lookup decoding for Inkling, and what a mixture of experts does to "the same output"](#item-21)
+22. [Inkling prompts on the matrix instructions, in batches of 2,048](#item-22)
+23. [Small batches again: what they wait for is load instructions](#item-23)
+
+Two rules that apply to every measurement here are [at the end](#rules).
+
+<a id="item-1"></a>
+
+## 1. The matrix-instruction kernels were correct and seven times slower than not using them
+
+Prompts ran at 29 tok/s with them and 203 without. One instruction multiplies 16x16 tiles
+(4,096 multiply-adds) and is cheap; everything around it decided the speed. In order of what
+it bought: decode each weight once and in one pass (the first version scaled the weights in a
+second pass over shared memory, one 16-bit access per weight); store four weights per
+shared-memory write, because those cost per instruction, not per byte (3.8x on the decode);
+64 instead of 16 tokens per decoded weight; and 4 KiB of shared memory per workgroup instead
+of 32 - a compute unit has 64 KiB, so the large footprint left room for two waves per unit
+and every load waited unhidden (from 16 to 4 KiB alone: 1.6x on the multiply loop). From 0.63
+to 22 * 10^12 multiply-adds per second.
+The comparison with llama.cpp at equal batch sizes then showed what was left. A pass over the
+model's weights took 73 ms carrying 16 tokens and 78 ms carrying 64: most of a pass costs the
+same whatever it carries, so the tokens per pass set the speed. 128 tokens per wave: 731 to
+996 tok/s. 192 is slower again (the kernel then needs 240 registers per lane and fewer waves
+fit), and so is sharing one decoded copy between two or four waves of a workgroup (810 to
+886 tok/s against 958 in the same run): the barrier between decoding and multiplying then
+really waits.
+That fixed cost first looked like the decode. Leaving parts of the kernel out says otherwise
+(`gfxi bench --wmma`, one pass over a 34816x5120 matrix with 128 tokens): 0.60 ms complete,
+0.18 decoding only, 0.51 multiplying only, and the instruction itself at the card's ceiling
+would need 0.34. So the kernel is at 57% of what the instruction allows, the multiplying is the
+larger part, and what it loses is spent waiting, mostly for the tiles of the inputs. Loading
+those four at a time instead of one by one, and removing two leftover branches from the
+inner loop, brought 996 to 1,098 tok/s (38 * 10^12 multiply-adds per second).
+
+<a id="item-2"></a>
+
+## 2. A matrix with few rows keeps the card idle
+
+One lane per output row means a 5120-row
+matrix is 80 waves on a card with 96 compute units, each walking 17,408 columns alone: 520 GB/s,
+and 166 GB/s for IQ4_XS, which is not even reading fast enough to be limited by memory.
+Splitting the columns over several workgroups (320 waves, or about 1,000 for the table formats)
+and summing the partial results reads the same matrix at 980 GB/s (IQ4_XS: 720). More than
+half of this model's weights are in such matrices; generation went from 31.5 to 41 tok/s.
+
+<a id="item-3"></a>
+
+## 3. State that is updated per token belongs in registers
+
+The linear-attention layers update a
+128x128 matrix per head for every token. With the matrix in memory each token of a batch waited
+for 128 loads and 128 stores: 1.2 ms per token, half of all prompt time at that point. Each
+lane now keeps its column of the matrix in 128 registers for the whole batch.
+
+<a id="item-4"></a>
+
+## 4. Small steps between the large ones cost latency, not work
+
+The normalisation between two
+matrix products handled its 5,120 values as 16 loads and stores in sequence per lane, with a
+reduction over nine rounds of shared memory; it now issues its loads together and lets each wave
+add up its own part. It also sums the preceding product's partial results itself.
+
+<a id="item-5"></a>
+
+## 5. Scalar loads of data another kernel has just written are not reliable here
+
+Where every
+lane reads the same value, the driver's compiler uses the scalar memory path. In the two
+attention kernels that loop over positions that went wrong with batches of 64 queries (never
+with one): the value sum hung about once in 300 to 1,600 dispatches, after which the kernel
+driver resets the GPU, and the scoring kernel returned wrong values now and then (two runs of
+one prompt differing by 6e-4 in the logits, one run NaN). Reading those buffers with vector
+loads (declared `volatile`, four values per load) ended both: runs are bit-identical, and nine
+runs of 65 batches produced no reset where six of six had. The cause - compiler, driver or
+hardware - is not known. Token-by-token generation, which reads its input vectors the same
+way in the matrix kernels, was bit-identical over 300 tokens in every test.
+Two things weaken the scalar-load explanation. The matrix kernels and the fixed value sum
+still contain scalar buffer loads in their loops (`gfxi kernels --code`) and run without
+fault. And the card was undervolted by 110 mV with its memory overclocked the whole time: rare
+hangs and occasional wrong values are also what a marginal tune looks like under a new kind of
+load, and a changed kernel can hide that as well as fix a bug. The kernel log has no GPU
+timeout in the 30 days before this engine first ran on the card.
+
+<a id="item-6"></a>
+
+## 6. One hang after those fixes, and it took the machine down
+
+A 7,063-token prompt in batches
+of 32 with the 8-bit cache hung about 1,200 tokens in; the same prompt had just passed in
+batches of 128 (both caches) and of 32 (half-precision cache). The kernel driver's reset of the
+queue failed this time, the full GPU reset that followed ended in a machine check, and the
+machine rebooted. Which kernel hung is not known (the run was not traced).
+It happened again three hours later (and a fourth time in the evening, in a control run of
+the wave-size tests of [item 12](#item-12)), the same way to the end: a 96-token batch at the start
+of an empty context, with the matrix instructions switched off (`GFX_NO_WMMA=1`), in the
+third of three short runs. So it is not a matter of depth. What the two runs share is the
+portable batched kernels: the first had the 8-bit cache, whose attention has no
+matrix-instruction kernels, the second had nothing else. See [item 12](#item-12).
+
+<a id="item-7"></a>
+
+## 7. A step that waits for the one before it costs about 4 us, whatever it does
+
+A token is
+about 650 such steps (`gfxi bench` prints the count), 2.6 ms of the 21. Leaving kernels out of
+the pass (`GFX_SKIP=name,...`, which the per-kernel profile cannot show because it submits
+every kernel separately) gives 18.0 ms for the matrix products alone, 915 GB/s, which is what
+the plain memory-read benchmark reaches. Summing the partial results inside the kernels that
+read them removed 290 dispatches per token and bought 0.2 ms, because four sums side by side
+were one step, not four. So single-token generation is within a few percent of what this
+design can do; what is left is fusing whole steps (the delta-net's three, attention's five).
+
+<a id="item-8"></a>
+
+## 8. Loops that load and compute element by element wait for memory once per element
+
+The
+feed-forward activation did (one lane per 16 elements, in a loop): 10 ms of a 130 ms batch.
+Issuing a lane's loads first and computing after, and adding up the product's partial results
+and writing half precision in the same kernel: 2 ms.
+
+<a id="item-9"></a>
+
+## 9. A few tokens at once cost three single tokens, until their products were split too
+
+The
+portable batched kernels had no column split, so a batch of 2 to 8 tokens took 60 ms. With
+it, 4 tokens take 28 ms (1.3 single tokens). That matters for short prompts and is what
+speculative decoding needs: checking three guessed tokens for a third more than computing one.
+
+<a id="item-10"></a>
+
+## 10. Guessing from the context is where generation can be much faster
+
+One token is bound by
+memory: 16.5 GB read, 21 ms. Four tokens in one pass are 28 ms, eight are 46. So when the
+last few tokens repeat something already in the context, the tokens that followed there are
+evaluated together with the certain one, the sampler is asked for each position in order,
+and the guesses count as far as it agrees (`core/lookup.h`, `GpuModel::eval_guess`). The
+text is the same as without: byte-identical in every case tried, at temperature 0 and with
+sampling at a fixed seed.
+What it took, in order, on a rewrite of a 600-token file with a method added and a name
+changed (44 tok/s plain):
+- Guesses after an exact repeat of eight tokens, a wrong guess paid for with a second pass
+  over the weights (the linear-attention state has taken the wrong tokens in): 120 tok/s.
+- A wrong guess taken back for about a millisecond. In a guess, every linear-attention layer
+  writes what it feeds its state update (a few values per token) to buffers of its own; the
+  state is copied back from before the guess and the update alone runs again for the kept
+  tokens. Attention only needs its cache shortened. 123 tok/s; a review that quotes from the
+  file, where barely half the guesses are right, went from 46.6 to 50.6 (window of four).
+- Following a passage across changes: after a wrong guess the next tokens are looked for a
+  little further on in the same passage, since copied text drops, replaces or inserts a few
+  tokens and goes on. 139 tok/s, 590 of 635 guessed tokens right.
+With wrong guesses this cheap a window of four tokens does as well as eight; several
+chance matches in a row that are wrong from the first token rest the rule for 32 tokens.
+A tutorial that is mostly new text: 43.8 tok/s with and without. Prose: no guesses.
+Now the limit is the batch: eight tokens take two passes of four (46 ms, 174 tok/s at best).
+Eight per workgroup in one pass was slower (55 ms): the portable kernels read their inputs
+through scalar loads, one wait each.
+
+<a id="item-11"></a>
+
+## 11. Deep in a context, attention was most of a prompt batch, and it is a matrix product too
+
+Claude Code's first request (22,290 tokens) took 32 s: 22,000 tokens deep a batch ran at
+451 tok/s against 1,098 at the start. The profile there: scoring and the value sum 120 ms of
+313, at 4.6 * 10^12 multiply-adds per second. Three things, in order of what they bought:
+- The estimate that keeps a submission under the driver's two seconds cut batches to 64
+  tokens at that depth, which cost the weight kernels 67 ms per 128 tokens. Its allowance
+  for attention was a model of the single-token kernels.
+- Scores on the matrix instructions (`attn_score_w.comp`): the same shape as the weight
+  kernel, a wave's lanes are 32 positions that copy 64 dimensions of the plane-major key
+  cache into shared memory as tiles, multiplied with tiles of 16 queries for the six query
+  heads of a key head. 60 to 13 ms per batch.
+- The value sum (`attn_vsum_w.comp`) loads both operands as tiles straight from memory: the
+  value cache is row-major half precision, and the softmax writes the weights in half
+  precision. First version 53 ms, barely better than before: every workgroup covered six
+  heads and 32 dimensions, so the weights were read by eight workgroups each and were most
+  of the traffic. Two heads and 64 dimensions per workgroup, and the workgroups of one
+  page side by side in the dispatch: 21 ms. Loading the next step's tiles ahead, into a
+  second set of registers, was slower each time it was tried.
+- How many queries a sub-batch takes follows the depth. The buffers hold the scores of 16
+  queries at the full context; a batch that reaches position P needs rows of P, so n_ctx / P
+  times as many fit, and near the start of a context all 128 queries go through in one
+  step instead of eight (`sub_` and the indirect workgroup counts are filled in per batch,
+  the recorded pass does not change). 1,092 to 1,112 tok/s at the start, 843 to 903 at
+  22,000 tokens with a 65,536-token context.
+Now 947 tok/s over a 30,000-token prompt (921 before the last step). It costs memory: the
+scores and weights of 16 queries, 2.3 KiB per token of context, which takes the largest
+half-precision context from 122,465 to 118,306 tokens. The 8-bit cache keeps the old kernels.
+
+<a id="item-12"></a>
+
+## 12. In waves of 64 some kernels did not always compute the same thing twice; in waves of 32 they do. The cause was the card's undervolt
+
+Nothing in the engine is random, so the same prompt must give the same bits every
+time. It did not: separate runs of a 1,513-token prompt on the portable batched kernels
+differed in about one run in four, by about 1e-3 in the logits, and so did token-by-token
+runs now and then. `gfxi test-repeat` (the same prompt several times in one process, the
+linear-attention state and the logits compared bit for bit) shows a deviating run starting
+in one layer, with all earlier layers identical: sometimes every value of the layer slightly
+off (one wrong value upstream, spread by the normalisation), once one attention head.
+What it was not: the scalar loads of [item 5](#item-5) in the matrix kernels (their inputs read through
+vector loads instead, `VLOAD` in `matvec_q.comp`: same rate, and a token 7% slower); the
+way the delta-net state update is written (two versions, same rate); the undervolt going
+from 110 to 100 mV (no visible change).
+What it was: the wave size. RADV runs compute kernels in waves of 64 on this card unless
+asked otherwise. With every kernel asked for waves of 32, alternating with 64 in one session:
+| Path (1,513-token prompt) | Waves of 64 | Waves of 32 |
+|---|---|---|
+| Portable batched kernels | 12 of 39 runs deviated | 0 of 48 |
+| One token at a time | 2 of 15 | 0 of 12 |
+| Matrix instructions (their kernels ask for 32 themselves) | 0 of 48 | 0 of 12 |
+Family by family, with only that family in waves of 64: the batched portable matrix kernels
+deviate (5 of 24), the delta-net kernels deviate (3 of 15), the single-token matrix kernels
+do not (0 of 20), nor the attention kernels with one query (0 of 15), nor the norm and the
+sums (0 of 45). So everything now runs in waves of 32 except the single-token matrix
+kernels, which read memory 3 to 5% faster in 64 (`Device::pipeline`, `GpuModel::wave_single`;
+`GFX_WAVE=64` and `GFX_WAVE64=name,...` bring the old behaviour back for a test).
+Later the single-query attention kernels went back to waves of 64 as well (0 of 15 runs
+deviated with them there, and a token deep in a context is 0.5 ms faster).
+How far the cause was tracked, with a Mesa 26.3.1 built from source so that the compiler
+could be changed (the locally built, unchanged driver deviates like the installed one, 20 of
+48 runs):
+| Portable kernels in waves of 64, with | Deviating runs |
+|---|---|
+| nothing changed (all controls) | 55 of 144 |
+| `ACO_DEBUG=force-waitdeps`: a dependency wait before every instruction | 0 of 24 |
+| that wait for one dependency counter only, each of the seven in turn | 0 of 112 |
+| a wait instruction that waits for nothing, before every instruction | 0 of 16 |
+| a plain `s_nop` before every instruction | 0 of 16 |
+| the wait before vector (VALU) instructions only | 0 of 16 |
+| the wait before scalar-ALU instructions only | 10 of 16 |
+| before branches only / vector memory only / shared memory only | 6, 5, 4 of 16 |
+| before scalar memory loads only | 1 of 16 |
+| the card cold (44 C at the start) / hot (60 C) | 16 of 48 / 11 of 32 |
+So two vector instructions directly after one another are what goes wrong, sometimes, in
+waves of 64, and anything between them cures it; it is none of the dependency counters the
+compiler's hazard pass knows. One documented gap was tried and is not it: the pass forgets
+which scalar registers were read as a lane mask as soon as a vector instruction reads any
+other scalar register (LLVM dropped that rule for this hazard in llvm-project #138663);
+without the rule the generated code gains the missing waits and the runs deviate as before
+(13 of 24).
+That reads like a compiler fault, and a day went into treating it as one. It is not. A
+logic hazard between consecutive vector instructions is cured by spacing them, and so is an
+electrical margin, since a no-op before every vector instruction halves the vector unit's
+load; waves of 32 lower it too. The run that tells them apart is the control at stock
+voltage, and it took four minutes: **32 of 32 runs identical**, against 55 of 144 at 100 and
+110 mV of undervolt. Walked down from stock: 20, 40 and 50 mV none in 32 each, 60 mV none in
+128, 70 mV one in 24. The card now runs at 60 mV. The card miscomputes under back-to-back vector instructions in waves of
+64 because of the undervolt. That the rate was the same at 110 and 100 mV, and the same cold
+and hot, had argued against a margin; it only meant both settings were well past it. Games
+and llama.cpp had run on this tune for weeks without a fault.
+The lesson is the order of the tests: the one that changes a setting somebody else owns was
+left for last because it needed asking.
+The hangs do not follow from it. Two of the first four were in exactly this configuration
+([item 6](#item-6)), which made them look like the same fault, but a fifth came at 60 mV, in waves of
+32, nine seconds into the kernel benchmark that had run through two minutes before. What the
+hangs are (a voltage margin of another kind, the memory at 1,400 MHz, the driver or the
+card's firmware) is not known. What takes the machine down is: the driver's full reset of
+the card never returns, and 40 to 100 s later the processor's own watchdog fires for a core
+that has stopped (machine check `0xbea0000000000108` in the Execution Unit bank, read from
+the log at the next boot, three boots of three). That code is also what an unstable
+processor tune produces; here it comes after the GPU hang every time.
+The engine keeps waves of 32 regardless: it is no slower overall, and a card at the edge of
+its tune then computes correctly here.
+One more kind was seen once: a process whose five runs agreed with each other and not with
+the six other processes of the same test. Something loaded once per process was different,
+which points at the weights; the engine now has the card add up every weight buffer after
+loading and compares with the sums taken while uploading (0.6 s for 15 GB, `GFX_NO_VERIFY`
+skips it). It has not found a difference yet.
+
+<a id="item-13"></a>
+
+## 13. The delta-net state update was one token's chain long
+
+With one lane per state column
+(128 registers, the key and query through scalar loads waited for in turn) a token took
+1.4 us in every layer, 9 ms of a 117 ms batch, on a card where most lanes were idle: there
+are 5,120 columns per layer. Two lanes per column, 64 elements each, that add their halves
+of the three sums once per token (`subgroupClusteredAdd`), with the key and query as vector
+loads issued 16 elements ahead: 1,112 to 1,128 tok/s. An intermediate version that only
+stopped holding the key between two passes changed nothing.
+
+<a id="item-14"></a>
+
+## 14. Rows a whole number of pages apart evict one another
+
+Batches of 256 were slower per
+token than batches of 128 although the matrix kernel does the same work per token in both,
+and the profile put the whole difference on two matrices, the output projections of both
+kinds of layer: 4.2 times the time for twice the tokens. The kernel benchmark reproduced it
+without a model (`gfxi bench --shapes`, 10^12 multiply-adds per second, Q5_K, 5,120 rows):
+| Columns, tokens | split over 1 | 2 | 4 | 8 | 16 workgroups |
+|---|---|---|---|---|---|
+| 6,144, 128 tokens | 17.9 | 23.7 | 23.4 | 29.2 | 30.4 |
+| 6,144, 256 | 26.4 | 19.9 | **15.5** | 23.4 | 29.9 |
+| 17,408, 128 | 18.1 | 24.1 | 29.6 | 27.1 | 20.9 |
+| 17,408, 256 | 26.5 | 26.6 | 26.9 | 18.9 | 16.4 |
+| 6,144, 256, input rows 64 elements further apart | 27.1 | 31.1 | 35.0 | 34.5 | 33.8 |
+| 17,408, 256, the same | 26.7 | 31.1 | 34.5 | 35.4 | 36.3 |
+Varied one at a time: skipping the decode or the multiply kept the pattern, a different
+stride of the weights or of the output changed nothing, and any padding of the input rows
+from 8 elements up removed it. Every workgroup reads the same 64 columns of all its tokens,
+and the half-precision activations were stored as [token][column]: with 6,144 columns one
+token's row is 12,288 bytes after the last, exactly three pages, with 17,408 it is 8.5, and
+lines that far apart land in the same cache set. With 128 or 256 of them the workgroups
+that should share those lines from the cache fetch them again instead. Each token's row
+is now followed by 64 unused elements (`H_PAD` in `common.glsl`, `GpuModel::k_hpad`; the
+kernels that write those activations skip them and the matrix kernel is told the stride).
+The logits did not change by a bit. At stock settings: batches of 128 from 1,055 to 1,157
+tok/s (the feed-forward output matrix, a fifth of the time, ran 20% below what it could),
+batches of 256 from 965 to 1,219, and with them as the default and the columns split over
+960 waves instead of 1,280, 1,245. Batches of 384 and 512 reached 1,235 and 1,211 over
+3,072 tokens against 1,201 and need half as much scratch memory again, so 256 stays the
+most. It only matters where many workgroups share the data: the same padding for the
+queries of the attention kernel changed nothing 30,000 tokens deep (881 tok/s either way),
+nor did moving the planes of the key cache, which lie a context length apart and are read
+once (875); both were taken out.
+
+<a id="item-15"></a>
+
+## 15. The card has about a hundred scalar registers, and the small-batch kernel wanted 128
+
+llama.cpp was ahead at batches of 2 to 8 tokens, which is what a lookup guess and the end of
+every prompt are: 157 tok/s against 127 at 4, 237 against 154 at 8 (it multiplies up to 8
+tokens in its single-token kernel). The portable batched kernel has one lane per row, so
+the inputs are the same for all lanes and arrive by scalar loads, 16 columns of one token
+per load, in scalar registers. The nibble formats decode a word into four columns of one
+block and four of the next, so 16 columns of two blocks were in use at a time, for four
+tokens: 128 values. The disassembly showed where they went: per 64 weights 256
+multiply-adds and, around them, 86 `v_readlane`, 69 `v_writelane` and 96 scalar moves,
+the compiler parking scalars in spare lanes of a vector register. That was why a tile of 8
+tokens had been slower than two of 4 when it was tried.
+The decoders of the batched build now collect the codes of 16 consecutive columns and hand
+them over together (`acc_mul16`), and those are multiplied for two tokens at a time: 32
+scalars in use, four sums that do not wait for each other. Any tile then fits, and the
+engine takes the smallest of 2, 4, 8 and 16 that holds the batch (before: always 4). Tiles
+of 8 and 16 also need more waves (1,280 instead of 320: a wave computes longer between its
+loads). Milliseconds per batch of a 27B model, card at stock:
+| Tokens | before | now | llama.cpp |
+|---|---|---|---|
+| 2 | 31.7 | 24.0 | 24.1 |
+| 4 | 31.3 | 26.2 | 25.4 |
+| 8 | 51.7 (two passes of 4) | 32.7 | 33.8 |
+| 11 | 63.8 | 49.1 | - |
+| 16 | 69.4 (matrix instructions) | 50.2 | 91.1 |
+| 24 | 72.6 (matrix instructions) | the same | 92.8 |
+The matrix-instruction kernels now start at 17 tokens instead of 12. What is left at 4
+tokens is the wave size: these kernels run in waves of 32 as protection for a card at the
+edge of its tune ([item 12](#item-12)), and in waves of 64 the same batch takes 25.3 ms. Whether the
+new kernels are as sensitive as the old ones has not been measured on an undervolted card.
+(Item 23 found what the wave size was doing there, and gets it in waves of 32.)
+Two things follow from the cheaper small batches. A batch in the middle of a prompt no
+longer computes logits nobody reads (the output projection is a gigabyte, 1.4 ms: 24.9 ms
+for a batch of 4 instead of 26.2). And a lookup guess may be 16 tokens instead of 8, its
+length doubling from 4 while the guesses hold: the rewrite of a 70-line file went from 202
+to 251 tok/s (41 without lookup, the same bytes), a review that quotes from 49 to 50, and
+an essay with nothing to copy stayed at 43.4.
+
+<a id="item-16"></a>
+
+## 16. Attention for one query reads its weights through the scalar path again
+
+The two
+portable attention kernels had been given vector loads for the query and for the weights
+(the same address in every lane, `volatile` to force it) after the scalar loads were blamed
+for wrong values and for hangs with batches of 64 queries; that was on the undervolted
+card, before [item 12](#item-12) found the undervolt. A vector load of one value occupies the memory
+path like any other, six of them per four positions in the value sum, next to the one
+load that fetches data. For a single query, where it never failed, the kernels
+(`attn_score1`, `attn_vsum1`) use the scalar path again: the query 16 dimensions of two
+heads at a time, as in [item 15](#item-15), and the value sum with 8 positions per step (16 with the
+8-bit cache) instead of 4, which pays only now. 30,000 positions of 16 layers, ms:
+| | value sum | scores | token |
+|---|---|---|---|
+| half-precision cache, before | 1.89 | 1.37 | 25.66 |
+| now | 1.45 (678 GB/s) | 1.36 | 25.15 |
+| 8-bit cache, before | 1.94 | 1.13 | 25.60 |
+| now | 0.96 | 0.64 | 24.22 |
+The 8-bit cache is now the faster one deep in a context, as half the bytes should be:
+41.3 tok/s at 30,000 against 39.8. The kernels for several queries are unchanged. Logits
+of a 1,513-token prompt, one token at a time: 3.4e-5 from the earlier build with the
+half-precision cache; 1.0e-3 with the 8-bit cache, which is also what two builds that
+differ only in the order of a sum give there (a value near a rounding boundary lands on
+the other side).
+
+<a id="item-17"></a>
+
+## 17. The 8-bit cache got the matrix-instruction attention too, and is then the faster cache
+
+Its prompt batches had kept the one-position-per-lane kernels: 454 tok/s 30,000 tokens deep
+against 882 with the half-precision cache, 119 at 100,000. The half-precision kernels load
+their value tiles straight from the cache; 8-bit rows are bytes with a scale per 32
+dimensions, so the lanes multiply them out into half-precision tiles in shared memory first
+(`attn_score_w_kv8`, `attn_vsum_w_kv8`: for the scores as the half-precision kernel already
+relays its keys, for the value sum 16 positions of 64 dimensions per step, each lane 32
+dimensions of one position). That is more work per tile and half the bytes, and the bytes
+win. Prompt batches of 256, tok/s, card at stock:
+| Tokens deep | half-precision cache | 8-bit, before | 8-bit, now |
+|---|---|---|---|
+| 0 | 1,262 | 1,209 | 1,262 |
+| 30,000 | 882 | 454 | 946 |
+| 50,000 | 683 | 261 | 735 |
+| 100,000 | does not fit | 119 | 445 |
+| a 30,000-token prompt, average | 1,020 | - | 1,035 |
+The price is context: the scores and weights of 16 queries are 2.3 KiB per position next
+to the cache's 35, so the most that fits went from 232,448 to 218,112 tokens
+(`GFX_NO_ATTN_WMMA8=1` gives the old kernels and the old size). Logits of a 1,513-token
+prompt differ from the old kernels' by 1.7e-3 to 3.3e-3, the spread any two paths have with
+this cache ([item 16](#item-16)), and by 3.3e-3 from the half-precision reference, as the old ones do
+(3.0e-3 to 3.6e-3).
+
+<a id="item-18"></a>
+
+## 18. Loading was one thread walking the file the wrong way
+
+llama.cpp answered 4.2 s after
+its process started, this engine 7.9 s, the file being in the page cache for both. The
+weights are repacked on the way in (plane-major, see `pack.h`), and of 7.6 s the packing
+took 4.9, adding up the words for the on-card check 0.5, the copy into the staging buffer
+0.8 and the copy to the card 0.7 (`GFX_LOAD_TIMES=1`). The packing took one super-block
+and walked it down all rows of the matrix, which in the row-major file is a jump of 3 to
+12 KB per 176 bytes read: a page and a cache miss each time. On 16 threads that way still
+took 3.9 s, the memory being the limit and not the processor. In blocks of rows small
+enough to stay in the cache (512 KiB of source), on the threads: 1.6 s. Packed straight
+into the memory the card copies from, with the sum taken from the words as they are
+written (no second buffer, no pass to add up, no copy): 1.2 s, and 2.6 s for the load.
+The check on the card still passes, with sums that now come from the packing.
+Inkling's experts took the same route a little later: packed into the staging memory a
+whole tensor at a time (an upload per expert had been 6,144 submissions, 1.7 s). Process
+start to the end of a one-token reply: 4.75 s before, 3.2 s now, llama.cpp b12930 4.0 s.
+
+<a id="item-19"></a>
+
+## 19. Inkling on the card: right at once, and slow in six small kernels
+
+The Inkling engine
+had only run on Mesa's CPU driver. On the card (`Inkling-2-Mini-UD-Q4_K_M`, both engines at
+stock settings, llama.cpp b12930 because the installed b11541 does not know the
+architecture) it generated 31.4 tok/s and took prompts at 343; llama.cpp 78.2 and 2,006.
+*Right:* `gfxi compare` passed, though with a logit error of 3e-2 on the default prompt
+where the CPU driver had given 7e-5. The reference now reports its narrowest expert
+choice: on that prompt one of the 8 experts was taken over the ninth by 4e-6 in the routing
+score, the card rounds the other way, and from there the two are different computations.
+On prompts whose narrowest choice is 3e-5 or more the error is 2e-4 to 4e-4, token by
+token, in batches of 2 and 4 and as one batch. (`--all-experts` uploads every expert
+instead of those the reference picked; with the 8-bit cache the first steps are at 3e-3
+and a choice flips soon after.)
+*Slow:* a token reads only 3.5 GB of this model (8 of 128 experts), 5 ms at the memory's
+rate, and it took 32. The time was in kernels that do almost nothing: the two message
+controllers of the looped layers (150 and 120 us per call, 96 calls each), the expert
+routing (123 us), three tiny products (43 us), the depth mixing (11 us, 120 calls) and the
+attention preparation (20 us). They had been written without a card to time them on, and
+all had the same faults:
+- *One lane walks a row alone.* A lane that reads its row element by element waits for
+  memory at every step, about a microsecond each. The work is now spread over all 1,024
+  lanes of a workgroup (a segment of the columns per lane) and joined through shared memory.
+- *Loops of unknown length.* The compiler unrolls a loop only if it knows how long it is;
+  only then are its loads issued together and waited for once. The loops over memory now
+  have an inner loop of 16 or 48 steps.
+- *Rows stored one after the other, one lane per row.* A load instruction then fetches
+  from as many cache lines as the wave has lanes, and a single workgroup runs on one
+  compute unit, which gets through one load instruction in about seven cycles. Storing
+  the matrix as [column][row] fixed the lines and quadrupled the instructions (the
+  controller: 59 us row-major, 82 us that way). As [four columns][row][4], four values per
+  load and adjacent lanes on adjacent words: 25 us (`GpuModel::load_transposed`).
+- *Sums over a workgroup by one lane or by a tree.* Lane 0 adding up 128 or 256 values from
+  shared memory, or a tree with a barrier per level (18 barriers in the mixing kernel),
+  where `subgroupAdd` and one value per wave in shared memory do it with one barrier.
+| us per call | before | now |
+|---|---|---|
+| message controller (two kernels, now one) | 150 + 120 | 25 |
+| expert routing | 123 | 18 |
+| 24- and 32-row products | 43 | 3.9 |
+| depth mixing | 11 | 2.3 |
+| attention preparation | 20 | 10.8 |
+| softmax (shared with Qwen) | 9 | under 4 |
+Generation: 31.4, 45.8 (controllers and routing over all lanes), 55.4 (loops of known
+length), 59.9 (the small products), 68.6 (four columns per load), 74.6 (mixing), 77.2
+(softmax), 81.2 (preparation), and 88.0 tok/s once the two attention kernels of the window
+layers followed the same rules for a single query (scores: eight words of the key per
+step instead of one, 16.5 to 4.6 us; value sum: weights through the scalar path and eight
+positions per step, 19.8 to 10.7 us); llama.cpp 78.2 then, 78.9 measured next to the last. The softmax change also took Qwen
+from 880 to 896 tok/s for a batch 30,000 tokens deep. What a token costs now, 12.3 ms:
+the expert products 2.8 (bound by memory), the attention projections about 1.5, the
+controllers 1.2, and some 800 steps that each wait for the one before, about 4 us apiece
+before they do anything.
+Prompts are a different matter: 447 tok/s, see the next item.
+
+<a id="item-20"></a>
+
+## 20. Inkling prompts: an expert's weights once for all the tokens that chose it
+
+A batch
+of 256 tokens ran its expert products one (token, expert) pair at a time, 2,048 products
+per layer and 430 of the batch's 590 ms. Now a kernel sorts the pairs by expert on the
+card (`ink_group`: every pair counts the pairs of its expert before it and so finds its
+place; the expert tiles are dispatched indirectly, their number being known only then),
+and the batched portable kernel multiplies one expert's weights into the 16 inputs of a
+tile (`xtile_*`, the `XTILE` build of `matvec_q.comp`; the activation is a kernel of its
+own between the two products). Tok/s for a 512-token prompt in batches of 256:
+| Step | tok/s |
+|---|---|
+| as it first ran | 343 |
+| the small kernels of [item 19](#item-19) | 447 |
+| the convolution: a token needs the three inputs before it and nothing else, so the tokens of a batch no longer wait for each other (a lane had waited for memory once per token: 44 ms of a batch in 192 calls) | 468 |
+| experts by tiles | 1,253 |
+| the matrix-instruction kernels for the attention matrices (the on-card check had only looked at the other model's matrices and enabled nothing) | 1,376 |
+| tiles of 8 and 4 for what an expert's tokens leave over after the tiles of 16 (a third of all places had been empty: 3,008 for 2,048 pairs, now 2,184), and a sort in which each expert's lane numbers its pairs in one walk instead of every pair counting those before it (173 us, now 93) | 1,462 |
+| the NVFP4 codes decoded four at a time by arithmetic instead of one by one through a 64-bit table shift | 1,518 |
+| the window layers' attention on the matrix instructions (the other model's batch kernels with the cache as a ring, `RING`, and a softmax of this model's own that adds the position bias and the sink, `ink_wsoft_h`) | 1,596 then, 1,546 in later runs (as was the step before it then: these two rows differ by 5% whenever they were measured together) |
+Both engines by batch size, logits after every batch, card at stock:
+| Batch | gfxi | llama.cpp b12930 |
+|---|---|---|
+| 4 | 221 | 188 |
+| 8 | 286 | 252 |
+| 64 | 1,016 | 899 |
+| 128 | 1,293 | 1,209 |
+| 256 | 1,546 | 1,576 (measured in turn with it; 1,593 an hour before) |
+| 512 | 1,546 | 2,006 |
+| 2,048 | not possible | 2,093 |
+| generation | 88.0 | 78.9 |
+Ahead up to batches of 128, 2% behind at 256, a quarter behind at 512. llama.cpp gets
+cheaper per token as the batch grows (about 43 ms per batch and 440 us per token); this
+engine costs about 630 us per token at any size, 380 of them in the expert products. Those
+are bound by their multiply-adds: the tiles of 16 alone are 815 us of a layer's two
+products and keep the whole card's vector units busy (1.4 * 10^13 multiply-adds per
+second, one instruction each), so neither a larger batch nor fewer trips to memory changes
+them (four tokens per round of scalar loads instead of two: no difference). What would: the
+matrix instructions for experts that many tokens chose. With this kernel's cost per pass
+they pay from about 40 tokens per expert, which a batch of 256 does not have (16 on
+average) and one of 2,048 would. (Built since, [item 22](#item-22): they pay from 16, and the 512 of the
+table above was two passes of 256.)
+Tried for the same reason, both slower than the plain multiply-adds: the expert products in
+integers, NVFP4 weights being small integers times a scale and the inputs given as 16-bit
+integers with a scale per row. The instruction for two products of 16-bit pairs does not
+exist on this generation of cards (the compiler writes two multiplies: 1,238 tok/s); the
+one for four products of bytes does, and with each input in two bytes a block of 16 is
+eight of them per token instead of sixteen multiply-adds, exact to the last bit (1,291).
+*Checking it.* With more than a few tokens some expert choice is always a near-tie (the
+narrowest of a 37-token prompt: 6e-6), so the logits of the batch paths, which begin at 17
+tokens, could not be compared with the reference's at all: 1e-2 to 7e-2, with or without a
+fault. `gfxi compare --follow` runs the device first and has the reference take the
+device's experts, token by token and cache slot by cache slot (the recorded pass copies
+them out; `InklingRef::force_experts`). Then: a 37-token prompt as one batch 8.8e-4 (7.8e-4
+with the old attention kernels), in batches of 8 3.7e-4; the default prompt, 3e-2 before,
+9.2e-4; about 400 tokens in batches of 256 1.3e-3 and of 64 8.7e-4; and the 8-bit cache,
+which had not been shown right beyond its first steps, 5.0e-3 and 8.2e-3.
+Tried and left off: splitting the columns of this model's attention projections over
+workgroups as the other model's are. Each product alone is twice as fast for it (42 us
+instead of 98 for a batch), but a layer's five run side by side as they are and the step
+that adds the parts up is one more that the next waits for: 1,413 against 1,430 tok/s
+(`GFX_INK_SEG=1`).
+
+<a id="item-21"></a>
+
+## 21. Lookup decoding for Inkling, and what a mixture of experts does to "the same output"
+
+Inkling took no guesses (`guess_max()` was 1 for it). It does now, up to 16 tokens as the
+other model: its pass can give the logits after every token, and a guess that turns out
+wrong is taken back cheaply. What a wrong guess leaves wrong in this model is little: the
+caches of the full layers only look back; a sliding-window cache is a ring, and the places
+the withdrawn tokens wrote belong to positions that lie further behind any later query than
+its window reaches, and are written again before they count as anything else. That leaves
+the four short convolutions per layer, whose histories have moved on past the tokens kept.
+The guess's pass keeps what the convolutions saw (`ink_conv`, flag 32), and a small kernel
+sets the histories to the inputs of the last three kept tokens (`ink_hist`). Before that a
+wrong guess meant the kept tokens' pass again: an essay lost 4% to it, now 1%.
+| 900 tokens, `gfxi run --chat` | without | with lookup |
+|---|---|---|
+| rewrite of a 70-line file with one name changed (the model reasons first, then copies) | 76.9 tok/s | 143.7, the same bytes (after the faster single-token kernels: 82.4 and 130.4, and no longer the same text) |
+| review that quotes from the file | 76.9 | 82.6, another text |
+| essay with nothing to copy | 79.1 | 78.2, another text |
+The two that differ are the point. With the other model a guess gives the logits of one
+token at a time to within rounding, and the same token is sampled. Here a batch of guessed
+tokens and a token alone go through different kernels, an expert chosen by a margin of
+1e-6 in one is not chosen in the other, and the logits then differ by percent: some token
+comes out differently, and from there the text is another one, as good as the first. The
+same is true of this model between any two batch sizes, here and in any engine.
+Checked with the reference following the device's experts and the prompt fed as guesses,
+every other one wrong at a varying place (`gfxi compare --follow --guess`): 2.6e-4, and
+4.8e-3 with the 8-bit cache. `gfxi test-guess`, which compares guesses with single tokens on
+the device, cannot pass for this model for the reason above (5.3e-3 where it allows 5e-3).
+
+<a id="item-22"></a>
+
+## 22. Inkling prompts on the matrix instructions, in batches of 2,048
+
+Item 20 ended on
+an estimate: the matrix instructions would pay for an expert from about 40 of a batch's
+tokens. They pay from 16. And the batches of 512 of that item's table had never run: the
+guard that keeps a submission under two seconds ([item 6](#item-6)) assumed the other model's 1.5 ms
+per token and cut every pass at 256. What changed, with a 5,318-token text in the default
+batch (tok/s; this file's first 17,000 bytes, `gfxi run -n 1`):
+| Step | 256 | 2,048 |
+|---|---|---|
+| as [item 20](#item-20) left it | 1,407 | (two passes of 256 per 512: 1,515) |
+| experts on the matrix instructions (`xw_*`, the `XW` build of the kernel of [item 9](#item-9): a workgroup has 32 rows of one expert and up to eight tiles of 16 of the pairs that chose it, so an expert is decoded once per 128 pairs instead of once per 16; the sort makes the groups and puts their places first; the inputs are copied to the places in half precision, `ink_gather`, because the instruction reads a tile's rows a fixed stride apart) and passes of up to 2,048 tokens (the sort takes 16,384 pairs: its lanes are [segment of the pairs][expert] and walk their segment twice, to count and to place; a pass of more than 128 tokens goes to the card as four submissions, `Program::split`) | 1,631 | 2,508 |
+| the window layers score and sum only the places a tile of 16 queries can attend to (the ring has room for a batch beside the window: 3,072 places for batches of 2,048, of which a tile needs 1,039) | 1,631 | 2,659 |
+| the layers that attend to everything on the matrix instructions too (the other model's score and value-sum kernels as they are, between them its softmax with this model's position bias and sink, `ink_soft_h`), and four times the score scratch (fewer sub-batches of queries: this attention is a chain of small steps that wait for one another) | 1,738 | 2,799 |
+| the window softmax walks the 1,088 positions around a query instead of the ring's 3,072 places with a division each (144 us per call, now 65), and the position-bias tables are a kernel of their own with a lane per distance and the heads' vectors through the scalar path (`ink_table`; in the prepare kernel, read from shared memory per product, they were most of 1.4 ms per layer) | | 3,092 |
+| what an expert's pairs leave over after its tiles of 16 rides along as one more, partly empty tile when its last group of eight has room (as tiles of 8 and 4 on the portable kernel they were 6% of the pairs and 8% of the time) | 1,879 | 3,243 |
+Both engines on text, tok/s (llama.cpp b12930 with `-b` and `-ub` at the batch size):
+| | gfxi | llama.cpp |
+|---|---|---|
+| 5,318 tokens, batches of 256 | 1,886 | 1,408 |
+| 512 | 2,428 | 1,783 |
+| 1,024 | 2,906 | 1,986 |
+| 2,048 (the default of both) | 3,243 | 2,003 |
+| 29,790 tokens (this file and a part of it again), default batch | 2,499 | 1,796 |
+The 29,790-token text was 1,553 tok/s before the layers that attend to everything had
+their batch attention on the matrix instructions: behind llama.cpp, and 14 ns per token and
+position, which is more than everything else in a token from 25,000 tokens on.
+2,048 is now what `run`, `chat` and `serve` take for an Inkling model if no batch is given
+(the other models keep 256). It costs 1% of the generation speed (86.8 against 87.7
+tok/s: the window layers' ring is 3,072 places instead of 1,280) and nothing at load.
+*What the benchmark's tokens hid.* `gfxi bench` and `llama-bench` feed pseudo-random
+tokens. For this model those choose their experts unlike text does (fewer, with more pairs
+each), and this engine's speed depends on that as llama.cpp's does not: 2,694 tok/s
+against 2,659 on text at 2,048 when first measured, but 2,114 against 1,636 at 256. The
+prompt speeds of items [19](#item-19) and [20](#item-20) are of benchmark tokens; on text the engine of [item 20](#item-20)
+was at 1,407, not 1,546. llama.cpp is 2,093 on its benchmark and 2,014 on the text.
+*What the scale cost.* The leftover step raised the error of a 600-token prompt against
+the reference from 1.0e-3 to 3.6e-3, and that was not the step's fault: an expert's pairs
+are numbered in the order of the tokens, so what is left over are mostly the last tokens'
+pairs, the compared token's among them, and those had gone through the exact portable tiles
+until then. The error was the matrix-instruction path's own. An NVFP4 weight is a 4-bit
+code times a scale with a 3-bit mantissa: exact in half precision. The first version
+multiplied the expert's scale into the decoded weights, which rounds every one of them.
+Now the results are multiplied by it (a cooperative matrix times a scalar): the on-card
+check against the portable kernel went from 4.6e-4 to 3.5e-4, which is the inputs' rounding
+alone, and the 600-token prompt to 9.4e-4 with every pair on the matrix instructions.
+*Two processes on the card.* While this was measured a reference comparison ran past ten
+minutes in the background and a benchmark was started beside it: two processes with
+15 GiB each on 24 GB, submissions of more than two seconds, and the kernel reset the ring
+twice within a minute. Both resets succeeded and the machine stayed up, at stock settings
+(the five hangs of [item 6](#item-6) all ended in a reset that did not return).
+Where a pass of 2,048 benchmark tokens goes now (655 ms in separate submissions): the
+experts' products 225, 187 of them on the matrix instructions (3.1 * 10^13 multiply-adds
+per second, about what the other model's matrices reach), the attention matrices 78
+(3.4 * 10^13), the controllers 57, the window layers' attention 86, the full layers' 50,
+and the convolutions, routing, sorting, mixing, activation, tables and copies 150.
+Through the server the rewrite request of [item 21](#item-21) is 1,418 prompt tokens in 0.6 s and
+1,300 generated at 80 tok/s, 156 with lookup.
+
+<a id="item-23"></a>
+
+## 23. Small batches again: what they wait for is load instructions
+
+llama.cpp's current
+build (b12930) was measured on both models at every batch size from 2 up, with the last
+token's logits after every batch as llama-bench computes them. It led in more rows than
+the one known: this model's prompts in batches of 4 (158 tok/s against 152) and, never
+measured before, of 3, 5 and 6 (still behind after the three steps below: 122.7 against
+121.1, 172.4 against 162.7, 194.1 against 193.4); Inkling's in batches of exactly 16 (366
+against 350) and of 5; and it was level at 2 (83.6 against 83.8). What changed, batches of 4 over 512 tokens:
+| Step | tok/s |
+|---|---|
+| as it was | 152.2 |
+| more workgroups per product: the columns split for 640 waves instead of 320, and for 2,000 instead of 1,024 with the formats that decode through a table ([item 15](#item-15) had found the same for tiles of 8 and 16; without the logits 148.6 to 161.4) | 152.5 |
+| the delta-net step adds up its two gates' partial results itself, the lanes of a wave sharing the parts, instead of two summing steps per layer before it: 97 fewer steps per pass | 154.8 |
+| two rows per lane | 160.4 |
+The second step is in a generated token too: there the kernel had walked the 160 parts of
+each gate one after the other, 8 us of its 19 in every layer, and generation went from 44.8
+to 45.6 tok/s.
+The third came from a measurement that was not supposed to matter any more: the same
+kernels in waves of 64 ran at 161.6 against 155.1. A wave of 64 has no two-at-a-time
+multiply-adds (the compiler pairs them only in waves of 32, and had paired 91 of this
+kernel's 150 slots for Q5_K and 26 of 229 for Q6_K), so it spends more arithmetic
+instructions per row and was still faster: the kernel does not wait for arithmetic. What
+a wave of 64 halves is the load instructions per row, and most of those are not weights
+but inputs: per 256 columns a wave issues 44 loads of weight words and, for four tokens,
+64 scalar loads of inputs, the same 64 however many rows it has. So a lane now has two
+adjacent rows, their words in one 8-byte load (`ROWS` in `matvec_q.comp`; Q4_K, Q5_K,
+Q6_K, Q8_0 and IQ4_XS, for matrices of 4,096 rows and more, since Inkling's 2,304-row
+matrices lost 2% by it): a wave of 32 issues the loads of a wave of 64 and keeps the
+paired multiply-adds. Four rows per lane were slower again (156.8: twice the registers in
+use), and so were two other ideas for the same wait: loading the next super-block's words
+before multiplying this one (136 against 164 without logits) and four tokens per round of
+scalar loads (142 against 144). One token gains nothing from two rows per lane: its
+kernels are in waves of 64 already and wait for the memory itself (22.28 against 21.87 ms
+per token).
+*Tiles of exactly the batch.* A batch of 3 ran on the kernel for 4 and one of 5 to 7 on
+the kernel for 8, multiplying for tokens that are not there. Every size from 2 to 8 now has
+its kernel (an odd one's last token goes alone): 3 tokens from 121.1 to 125.7 tok/s, 5 from
+162.7 to 188.4, 6 from 193.4 to 214.1, 7 from 223.7 to 232.4. The first version wrote the loop over a
+tile's token pairs as `t + 1 < T`, which the compiler does not unroll for an unsigned `t`:
+the sums then live in memory, and 8 tokens fell from 252 to 222 tok/s until the bound was
+written as a constant.
+*Inkling.* Its matrix-instruction path began at 17 tokens because the other model's does
+(a pass of those kernels over 27B weights costs 69 ms whatever it carries). For Inkling a
+pass costs 25 to 38 ms and pays from 8 tokens: 298 tok/s against 291 at 8, 324 against 241
+at 9, 423 against 350 at 16; below 8 the portable kernels with their exact tiles are
+ahead (5 tokens: 222 against 203). The comparison with the reference caught what this
+broke: a guess of 8 to 16 tokens now took the matrix instructions for the output
+projection too, whose half-precision inputs nobody had written (logits 0.9 off; one
+line).
+Both engines in turn, card at stock, tok/s over 512 tokens with logits after every batch
+(`gfxi bench --each-logits`, `llama-bench -p 512 -b N`):
+| Batch | gfxi | llama.cpp b12930 | Inkling: gfxi | llama.cpp b12930 |
+|---|---|---|---|---|
+| 2 | 87.7 | 83.7 | 131.4 | 123.2 |
+| 3 | 125.7 | 122.7 | 182.0 | 160.0 |
+| 4 | 159.9 | 158.2 | 225.2 | 188.8 |
+| 5 | 188.4 | 172.4 | 222.6 | 206.4 |
+| 6 | 214.1 | 194.1 | 247.4 | 222.7 |
+| 7 | 232.4 | 213.0 | 269.5 | 239.1 |
+| 8 | 252.5 | 229.7 | 298.2 | 251.8 |
+| 12 | 241.5 | 161.6 | 399.4 | 299.7 |
+| 16 | 316.4 | 212.1 | 423.0 | 366.1 |
+| 24 | 324.6 | 311.4 | 569 | 481 |
+| 32 | 427.6 | 405.7 | 672 | 594 |
+| 64 | 756.2 | 668.0 | 1,101 | 909 |
+| 128 | 1,170 | 909 | 1,666 | 1,191 |
+| 256 | 1,234 | 995 | 2,326 | 1,553 |
+| generation | 45.6 | 43.3 | 87.7 | 78.9 |
+(Inkling's are benchmark tokens for both engines, which [item 22](#item-22) shows to flatter this
+engine from 256 up; on text it is 1,886 against 1,408 there.) Neither engine is monotonic:
+llama.cpp drops from 230 at 8 to 123 at 9, this engine from 316 at 16 to 234 at 17, where
+the matrix instructions begin and a pass costs 73 ms whatever it carries (the portable
+kernels would give 199 at 17). The lookup rewrite in the [comparison table](performance.md) went from 246 to 259
+tok/s by the way, the same bytes.
+
+<a id="rules"></a>
+
+## Two rules for measuring on this card
+
+**One submission may not run for two seconds.** amdgpu's `lockup_timeout` resets the GPU
+after 2 s whatever the job is doing, so the benchmark's first version reset the card, and a
+batch of prompt tokens over a very long context could. `GpuModel::batch_limit` shrinks the
+batch as the context fills. `GFX_TRACE=1` names every dispatch before it runs, which is how the
+kernel in [item 5](#item-5) was found: the last name printed before the reset.
+
+**The first measurement of anything is wrong.** The card raises its clocks under sustained
+load only, so a 10 ms measurement reads about half; and its 96 MB cache makes a repeated read of
+the same 100 MB look twice as fast as memory allows. The benchmark warms up and reads a
+different region every time.

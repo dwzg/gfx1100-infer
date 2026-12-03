@@ -1,0 +1,137 @@
+# Using gfxi
+
+- [Commands](#commands)
+- [Claude Code](#claude-code)
+- [Getting the most context out of 24 GB](#getting-the-most-context-out-of-24-gb)
+
+## Commands
+
+```sh
+build/gfxi devices                          # which device, and which hardware features are usable
+build/gfxi plan  model.gguf --vram 24       # GPU memory needed and how much context fits
+build/gfxi run   model.gguf --chat -p "Why is the sky blue?" -n 200
+build/gfxi chat  model.gguf --kv8 --ctx max                 # interactive, context kept between turns (Qwen-style and Inkling models)
+build/gfxi serve model.gguf --kv8 --ctx max                 # Messages API server, e.g. for Claude Code
+build/gfxi run   model.gguf --chat -p @edit_request.txt -n 2000 --lookup 8   # guess from the context (the server does by default)
+build/gfxi run   model.gguf --kv8 --ctx max -p @long_prompt.txt --save-state doc.ctx   # process once
+build/gfxi run   model.gguf --kv8 --load-state doc.ctx --chat -p "Summarise it."         # reuse
+build/gfxi bench                            # kernel throughput on random data, dispatch cost
+build/gfxi bench model.gguf                 # prompt and generation tokens per second (--profile: time per kernel)
+build/gfxi compare model.gguf               # GPU engine vs. CPU reference, logit by logit
+build/gfxi test-matvec 12 model.gguf        # the matrix kernels of a weight format (12 = Q4_K) on the model's own weights
+build/gfxi kernels matvec_q4_k --code       # the machine code the driver generated for a kernel
+```
+
+`run` defaults to greedy decoding; add `--temp 0.7 --top-k 20 --top-p 0.8` to sample.
+`--device cpu` uses the slow scalar reference path. `GFX_DEVICE=<index|name>` picks a Vulkan device.
+
+## Claude Code
+
+`gfxi serve` makes the model available over the Anthropic Messages API, which is what Claude Code
+speaks. Start the server, then start Claude Code with the settings the server prints:
+
+```sh
+build/gfxi serve Qwen3.8-27B-UD-Q4_K_S.gguf --kv8 --prompt-cache ~/.cache/gfxi   # listens on 127.0.0.1:8080
+
+export ANTHROPIC_BASE_URL=http://127.0.0.1:8080
+export ANTHROPIC_AUTH_TOKEN=local                       # any text, unless the server has --api-key
+export ANTHROPIC_MODEL=Qwen3.8-27B-UD-Q4_K_S            # the name the server reports (--model-id)
+export ANTHROPIC_DEFAULT_HAIKU_MODEL=$ANTHROPIC_MODEL   # background requests (titles, summaries)
+export CLAUDE_CODE_SUBAGENT_MODEL=$ANTHROPIC_MODEL
+export CLAUDE_CODE_MAX_CONTEXT_TOKENS=229376            # printed by the server for its context size
+export CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1
+claude
+```
+
+The same variables can go in the `env` block of `~/.claude/settings.json`. Claude Code does not
+know the model, so without `CLAUDE_CODE_MAX_CONTEXT_TOKENS` it assumes a window of a million
+tokens; with it, it compacts the conversation before the server's context is full. Anthropic does
+not support Claude Code with models other than Claude: expect it to work as well as the model
+follows a long system prompt and calls tools reliably, which is the model's doing, not the server's.
+
+What the server does with a request:
+
+- **Formats it as the model was trained.** The system prompt, tool definitions, tool calls, tool
+  results and reasoning are written in the model's own chat format (read from the template in the
+  model file; ChatML with tool calls as `<function=...>` blocks, as Qwen 3.5 and later use, or as
+  JSON, as Qwen 3 and Hermes-style models use). The reply is split back into `thinking`, `text`
+  and `tool_use` blocks and streamed as it is generated. Text that comes from outside (file
+  contents, tool results, the user's messages) is never read as markup: a file containing
+  `<|im_end|>` cannot end a message.
+- **Processes each token of a conversation once.** Claude Code resends the whole conversation with
+  every request. The server keeps what it has processed on the GPU and only runs the new part: in
+  the test run below, the second request of a tool loop reused 1,570 of 1,599 prompt tokens.
+  `usage` reports reused tokens as `cache_read_input_tokens`.
+- **Keeps several conversations at once.** The main conversation, background requests (titles,
+  summaries) and subagents each keep their place; the context memory is handed out to them in
+  pages of 1,024 tokens, and conversations with the same beginning (two subagents with the same
+  instructions, a conversation and a side question about it) share the pages of that beginning.
+  When the memory runs out, conversations idle for an hour go first, then the cheapest to redo.
+- **Remembers the system prompt across restarts.** With `--prompt-cache DIR`, the processed
+  context at the end of the tool list and at the end of the system prompt is written to a file
+  the first time it is computed (if it took at least 512 tokens). A later request that begins the
+  same way, after a restart or in a new session, starts from the file instead of processing
+  Claude Code's whole prompt again. The eight most recently used files are kept; for Qwen 3.8 27B
+  with the 8-bit cache a file is roughly 35 KiB per token plus 150 MiB.
+- **Keeps reasoning in the conversation.** Earlier reasoning stays in the prompt (as Qwen 3.8's
+  template does by default), so the conversation only ever grows at its end. `--drop-thinking`
+  follows templates that drop it instead, at the cost of reprocessing each turn.
+
+Options: `--think auto|on|off` (default: reason when the request enables thinking, which Claude
+Code does), `--effort low|medium|high` (overrides the request; Qwen 3.8's template has effort
+levels), `--temp/--top-k/--top-p` (defaults 0.6 / 20 / 0.95; the request's own sampling settings
+are ignored unless `--client-sampling`), `--host`, `--port`, `--api-key`, `--model-id`,
+`--conversations N`, `--checkpoints N`, `--prompt-cache DIR`, `--log-prompts`, `--dump-requests DIR`.
+
+Limits to know about:
+
+- One request generates at a time; others wait their turn (they are kept alive with pings).
+- Claude Code gives up on a request that has produced nothing after ten minutes (`API_TIMEOUT_MS`)
+  and sends it again. The server keeps what it had processed, so the retry continues from there
+  (seen in the test run on the CPU driver, where the first prompt took twenty minutes).
+- The context is shared by all conversations the server keeps, which is why the window given to
+  Claude Code above is smaller than the server's context.
+- Qwen 3.5 and later mix attention with linear-attention layers, whose state cannot be rewound.
+  The server keeps copies of that state at useful points (the end of the tool list, the end of the
+  system prompt, the end of each request); a request that diverges from a conversation elsewhere
+  reprocesses from the nearest earlier copy. For Qwen 3.8 27B a copy is about 150 MiB of main
+  memory, and up to 8 conversations x 5 copies are kept (`--conversations`, `--checkpoints`).
+- Not implemented: images and documents (replaced by a placeholder), structured-output schemas
+  (not enforced), server-side tools such as web search (ignored), and `tool_choice` beyond forcing
+  a call.
+
+## Getting the most context out of 24 GB
+
+Three things decide how much context fits: how much memory the weights take, how many bytes each
+token of context costs, and how much the desktop is already using.
+
+- `--kv8` stores the attention cache in 8 bits instead of 16: 34.1 KiB per token instead of 64.1 KiB
+  for Qwen 3.8 27B. It costs some accuracy (see Verification).
+- `--ctx max` sizes the context from the GPU memory that is actually free after the weights are
+  loaded, minus `--reserve` (default 0.25 GiB). Close browsers and other GPU-heavy programs first.
+- Pick the quantisation with `gfxi plan`. For Qwen 3.8 27B, with 1.5 GiB assumed for the desktop
+  (computed from the files' tensor lists, not measured):
+
+| File | Weights on GPU | Context, half-precision cache | Context, 8-bit cache |
+|---|---|---|---|
+| `UD-Q4_K_XL` (loaded on the card: 15.38 GiB; 0.75 GiB left for the desktop) | 15.38 GiB | 118,306 (118,784 measured with batches of 256) | 230,524 (measured: 218,112 since the 8-bit cache has matrix-instruction attention, whose scores for 16 queries take 2.3 KiB per position; 232,448 with `GFX_NO_ATTN_WMMA8=1`) |
+| `UD-Q4_K_M` | 14.44 GiB | about 122,600 | 238,521 |
+| `UD-Q4_K_S` | 13.49 GiB | about 137,600 | 262,144 (the model's trained limit) |
+| `UD-IQ4_XS` | 12.66 GiB | 156,022 | 262,144 |
+| `UD-Q3_K_XL` | 11.79 GiB | 170,290 | 262,144 |
+
+So `UD-Q4_K_S` with `--kv8` reaches the model's full 262,144 tokens on a card that also drives a
+desktop. Going past 262,144 would need YaRN position scaling, which is not implemented.
+
+Inkling 2 Mini (`UD-Q4_K_M`, 15.0 GiB of weights on the GPU) keeps a context-length cache in only
+8 of its 48 cache slots; the other 40 keep a 1,024-token sliding window. Its cache therefore costs
+32.0 KiB per token at half precision and 17.0 KiB at 8 bits, and with the same 1.5 GiB left for
+the desktop `gfxi plan` gives **228,607 tokens (half precision) or 435,120 tokens (8-bit)**.
+
+Two things to know before relying on a very long context:
+
+- **Filling it takes a while.** At about 700 tok/s a 100,000-token prompt is two and a half
+  minutes. Save a long prompt once with `--save-state` and reuse it.
+- **Generation slows down as the context fills**, because the whole cache is read for every token:
+  measured with `UD-Q4_K_XL`, 47 tok/s at the start, 36 at 100,000 tokens and 30 at 200,000 with
+  the 8-bit cache (see [Performance](performance.md)).

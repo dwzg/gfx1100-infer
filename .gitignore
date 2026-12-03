@@ -1,4 +1,3 @@
-build/
+build*/
 *.spv
 __pycache__/
-build-dev/
