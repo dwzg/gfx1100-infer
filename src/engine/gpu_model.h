@@ -209,6 +209,16 @@ class GpuModel {
     void record_ffn(Pass &pass, Layer &l);
     void record_output(Pass &pass, bool no_logits);
     void record_inkling(Program &p, uint32_t N, bool all_logits, uint32_t attn_subs);
+    // The parts of an Inkling pass (gpu_inkling.cpp).
+    struct InkPass;
+    void ink_half(InkPass &ctx, const Vec &y);
+    void ink_mv32(InkPass &ctx, const Buffer &w, uint32_t n_in, uint32_t rows, const Buffer &x, uint32_t xs, const Buffer &y, uint32_t ys);
+    void ink_mix(InkPass &ctx, const std::vector<Buffer> &states, const Buffer &query, uint32_t nq, const Buffer &out, const Buffer *norm, const Buffer *sums);
+    void ink_control(InkPass &ctx, const Buffer &cur, const Buffer &message, int ctl, const Buffer &norm, const Vec &out);
+    void ink_conv(InkPass &ctx, const Buffer &x, const Buffer &out, uint32_t channels, const Buffer &w, uint32_t offset, const Buffer *taps, uint32_t heads, const Buffer *base, bool experts);
+    void ink_attention(InkPass &ctx);
+    void ink_experts(InkPass &ctx);
+    void ink_layer(InkPass &ctx, int slot, int ip, std::vector<Buffer> &blocks, const Buffer &block_store, const Buffer *messages);
     void eval_batch(const int32_t *tokens, int n, bool all_logits = false, bool no_logits = false);   // no_logits: more of the prompt follows
     Buffer logits_all_, logits_all_host_;          // [token][vocabulary], for eval_guess
     Buffer shadow_;                                // GPU copy of the linear-attention state, to take a guess back

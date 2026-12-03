@@ -341,7 +341,313 @@ std::vector<const GpuModel::Matrix *> GpuModel::ink_matrices() const {
     return all;
 }
 
-// The forward pass for N tokens at consecutive positions.
+// What the steps of an Inkling pass share while it is recorded: the program and its tokens, the
+// model's sizes, which paths the batch takes, the kernels, and the layer being recorded.
+struct GpuModel::InkPass {
+    Program &p;
+    uint32_t N;
+    bool all_logits;
+    uint32_t attn_subs;
+    struct Dims { uint32_t n, hd, nh, nkv, nr, nc, B, HQ, HK, G, ne, U, nff, rank; } dims;
+    uint64_t vec;            // bytes of one activation of every token
+    bool halves;             // the matrix-instruction kernels get half-precision inputs,
+    uint64_t n16;            // for this many tokens (whole tiles)
+    bool full_w, attn_w;     // batch attention on the matrix instructions: full-context layers, window layers
+    Buffer rsub;             // the window layers' sub-batches of queries, as their kernels read them
+    struct Pipes { const Pipeline *p_norm, *p_mv32, *p_mix, *p_ctl, *p_conv, *p_route, *p_prep, *p_score, *p_wscore, *p_soft, *p_wsoft, *p_vsum, *p_wvsum, *p_combine; } pipes;
+    int n_recorded = 0;      // layers so far
+    // the layer being recorded
+    int slot = 0, ip = 0;
+    const Ink::Layer *l = nullptr;
+    const Ink::Slot *sl = nullptr;
+    std::vector<Buffer> *blocks = nullptr;
+    const Buffer *block_store = nullptr, *messages = nullptr;
+};
+
+// The steps of a layer are fused so that few of them have to wait for one another: every
+// dispatch that reads what an earlier one wrote costs a synchronisation point.
+void GpuModel::ink_half(InkPass &ctx, const Vec &y) { if (ctx.halves) to_half(ctx.p, y, ctx.dims.n, ctx.n16); }
+
+void GpuModel::ink_mv32(InkPass &ctx, const Buffer &w, uint32_t n_in, uint32_t rows, const Buffer &x, uint32_t xs, const Buffer &y, uint32_t ys) {
+    PcMv32 pc{n_in, rows, xs, ys};
+    ctx.p.dispatch(ctx.pipes.p_mv32, {R(w), R(x), W(y)}, &pc, sizeof pc, (rows + 63) / 64, ctx.N);
+}
+
+// Depth mixing for nq queries: out[q][token] (B vectors per query). With `norm`, the result
+// is normalised with weight norm[q] and its block sums go to `sums`.
+void GpuModel::ink_mix(InkPass &ctx, const std::vector<Buffer> &states, const Buffer &query, uint32_t nq, const Buffer &out, const Buffer *norm, const Buffer *sums) {
+    const uint32_t n = ctx.dims.n, B = ctx.dims.B;
+    if (states.size() > 5) throw std::runtime_error("internal: too many residual streams to mix");
+    std::vector<Binding> b;
+    for (size_t i = 0; i < 5; i++) b.push_back(R(i < states.size() ? states[i] : dummy_));
+    b.push_back(R(query)); b.push_back(W(out)); b.push_back(R(norm ? *norm : dummy_)); b.push_back(W(sums ? *sums : dummy_));
+    PcMix pc{n, (uint32_t)states.size(), B * n, norm ? 1u : 0u, ink_->d.norm_eps};
+    ctx.p.dispatch(ctx.pipes.p_mix, b, &pc, sizeof pc, nq, ctx.N);
+}
+
+// Message controller c of a looped layer: its low-rank gate and
+// out = norm((1 - forget) * cur + gain * message) with block sums, in one kernel.
+void GpuModel::ink_control(InkPass &ctx, const Buffer &cur, const Buffer &message, int ctl, const Buffer &norm, const Vec &out) {
+    const Ink::Layer &l = *ctx.l;
+    PcCtl pc{ctx.dims.n, ctx.dims.rank, 1u, ink_->d.norm_eps};
+    ctx.p.dispatch(ctx.pipes.p_ctl, {R(cur), R(message), R(l.ctrl_down[ctl]), R(l.ctrl_gain[ctl]), R(l.ctrl_forget[ctl]), W(out.v), R(norm), W(out.s)}, &pc, sizeof pc, ctx.N);
+}
+
+// Convolution over the slot's history at channel `offset`; see the kernel for the flags.
+void GpuModel::ink_conv(InkPass &ctx, const Buffer &x, const Buffer &out, uint32_t channels, const Buffer &w, uint32_t offset, const Buffer *taps, uint32_t heads, const Buffer *base, bool experts) {
+    Program &p = ctx.p;
+    const uint32_t N = ctx.N, nc = ctx.dims.nc, U = ctx.dims.U;
+    Ink &k = *ink_;
+    const Ink::Slot &sl = *ctx.sl;
+    PcConv pc{channels, nc, N, channels, (taps ? 1u : 0u) | (base ? 2u : 0u) | (experts ? 4u : 0u), channels / heads, nc * heads, U, k.keep_ch};
+    // A guess keeps what the convolutions saw, so that their histories can be put right for the tokens kept.
+    const bool keeping = ctx.all_logits && N > 1 && k.keep.valid();
+    if (keeping) pc.flags |= 32u;
+    const Buffer kb = keeping ? k.keep.sub(4ull * ((uint64_t)ctx.slot * guess_max() * k.keep_ch + offset), 4ull * ((uint64_t)(N - 1) * k.keep_ch + channels)) : dummy_;
+    const bool grouped = experts && N > 1;
+    if (grouped) pc.flags |= 16u;
+    p.dispatch(ctx.pipes.p_conv, {R(x), R(w), W(sl.hist.sub(4ull * offset * (nc - 1), 4ull * channels * (nc - 1))), R(taps ? *taps : dummy_), R(base ? *base : dummy_), R(experts ? k.wts : dummy_), W(out), R(grouped ? k.qof : dummy_), W(kb)},
+               &pc, sizeof pc, (channels + 63) / 64, N == 1 ? 1 : (N + 7) / 8);   // a batch's tokens do not wait for each other: 8 per workgroup
+}
+
+// The attention part of a layer: the normalised (and, in a later loop pass, message-controlled)
+// inputs, the five projections, keys and values into the slot's cache, scores, softmax and
+// value sums for every query, and the output projection with its convolution into k.cur.
+void GpuModel::ink_attention(InkPass &ctx) {
+    Program &p = ctx.p;
+    const uint32_t N = ctx.N;
+    Ink &k = *ink_;
+    const InklingDesc &D = k.d;
+    const auto &[n, hd, nh, nkv, nr, nc, B, HQ, HK, G, ne, U, nff, rank] = ctx.dims;
+    const auto &[p_norm, p_mv32, p_mix, p_ctl, p_conv, p_route, p_prep, p_score, p_wscore, p_soft, p_wsoft, p_vsum, p_wvsum, p_combine] = ctx.pipes;
+    const Ink::Layer &l = *ctx.l;
+    const Ink::Slot &sl = *ctx.sl;
+    const Buffer *messages = ctx.messages;
+    std::vector<Buffer> &blocks = *ctx.blocks;
+    const bool halves = ctx.halves, full_w = ctx.full_w, attn_w = ctx.attn_w;
+    const uint64_t n16 = ctx.n16, vec = ctx.vec;
+    const uint32_t attn_subs = ctx.attn_subs;
+    const int ip = ctx.ip;
+    const Buffer &block_store = *ctx.block_store;
+    const Buffer &rsub = ctx.rsub;
+    std::vector<Buffer> states = blocks;
+    states.push_back(k.x);
+
+    // Normalised inputs of the query, key and value projections: one for the layers with a
+    // sliding window (unless messages make them differ), three for the others.
+    const uint32_t nq = l.window ? 1 : 3;
+    Vec hin[3];
+    if (!l.attn_query.valid()) {
+        // The first layer has nothing to mix.
+        PcNorm pc{n, 4u, D.norm_eps};
+        p.dispatch(p_norm, {R(k.x), R(dummy_), R(l.attn_norms), R(dummy_), W(k.h[0].v), W(k.h[0].s)}, &pc, sizeof pc, N);
+        hin[0] = hin[1] = hin[2] = k.h[0];
+        ink_half(ctx, k.h[0]);
+    } else if (!messages) {
+        ink_mix(ctx, states, l.attn_query, nq, k.m, &l.attn_norms, &k.ms);
+        for (int j = 0; j < 3; j++) {
+            const uint64_t q = l.window ? 0 : j;
+            hin[j] = Vec{k.m.sub(q * vec, vec), k.ms.sub(q * vec / 16, vec / 16), k.h[q].h, 0};
+        }
+        for (uint32_t q = 0; q < nq; q++) ink_half(ctx, hin[q]);
+    } else {
+        ink_mix(ctx, states, l.attn_query, nq, k.m, nullptr, nullptr);
+        for (int j = 0; j < 3; j++) {
+            ink_control(ctx, k.m.sub((l.window ? 0 : j) * vec, vec), messages->sub(j * vec, vec), j, l.attn_norms.sub(l.window ? 0 : 4ull * j * n, 4ull * n), k.h[j]);
+            hin[j] = k.h[j];
+        }
+        for (int j = 0; j < 3; j++) ink_half(ctx, k.h[j]);
+    }
+    const Vec &hq = hin[0], &hk = hin[1], &hv = hin[2];
+    matmul(p, l.wq, hq, k.qraw, N); matmul(p, l.wk, hk, k.kraw, N); matmul(p, l.wv, hv, k.vraw, N);
+    matmul(p, l.rel, hq, k.rraw, N); matmul(p, l.wgate, hq, k.gate, N);
+    flush_sums(p);   // the products' columns are split over workgroups: add their parts up
+    ink_mv32(ctx, l.sink, n, nh, hq.v, n, k.sink, nh);
+    if (!l.window) { ink_mv32(ctx, l.k_taps, n, nc * nkv, hk.v, n, k.ktaps, nc * nkv); ink_mv32(ctx, l.v_taps, n, nc * nkv, hv.v, n, k.vtaps, nc * nkv); }
+    ink_conv(ctx, k.kraw, k.kcv, HK, l.k_conv, 0, l.window ? nullptr : &k.ktaps, nkv, nullptr, false);
+    ink_conv(ctx, k.vraw, k.vcv, HK, l.v_conv, HK, l.window ? nullptr : &k.vtaps, nkv, nullptr, false);
+
+    // A batch's position-bias tables are a kernel of their own (ink_table.comp).
+    const bool table_apart = N > 1 && nr == 16 && !env(Env::INK_TABLE_OLD);
+    PcPrep pp{hd, nh, nkv, nr, (l.window ? 2u : 1u) | (table_apart ? 4u : 0u), D.qk_clip, D.rel_clip, D.norm_eps, l.window ? k.ring : stride_, page_shift_, k.ring, l.extent};
+    p.dispatch(p_prep, {R(k.qraw), R(k.kcv), R(k.vcv), R(k.rraw), R(l.q_clip), R(l.rel_clip), R(ctl_), W(k.q), W(table_apart ? dummy_ : k.table), W(sl.kc), W(sl.vc), R(pt_), R(l.rel_bias), R(k.sink),
+                        W(table_apart ? k.relv : dummy_)}, &pp, sizeof pp, std::max(nh, nkv), N);
+    if (table_apart) {
+        struct { uint32_t nh, extent; } pt{nh, l.extent};
+        p.dispatch(dev_.pipeline("ink_table"), {R(l.rel_bias), R(k.relv), R(k.sink), W(k.table)}, &pt, sizeof pt, (l.extent + 1 + 63) / 64, N);
+    }
+
+    // All keys and values of the batch are cached now; each query attends up to its own position.
+    const float scale = 1.0f / std::sqrt((float)hd);
+    if (l.window ? attn_w : full_w) { struct { uint32_t n, row; } pq{(uint32_t)(n16 * HQ), 0}; p.dispatch(dev_.pipeline("to_f16"), {R(k.q), W(k.qh)}, &pq, sizeof pq, (pq.n / 2 + 63) / 64); }
+    for (uint32_t sub = 0; !l.window && full_w && sub < attn_subs; sub++) {
+        // Scores and value sums as matrix products, as the other architectures' batches: their
+        // kernels as they are, between them a softmax that adds this model's position bias and sink.
+        struct { uint32_t hd, stride, nh, page_shift, sub, window; } ps{hd, stride_, nh, page_shift_, sub, 0};
+        p.dispatch_indirect(dev_.pipeline(kv8_ ? "attn_score_w_kv8" : "attn_score_w", {G}, 32), {R(k.qh), R(sl.kc), R(ctl_), W(k.scores), R(pt_), R(sub_)}, &ps, sizeof ps, ind2_.sub(64ull * sub, 12));
+        struct { uint32_t nh; float scale; uint32_t sub, extent; } pf{nh, scale, sub, l.extent};
+        p.dispatch_indirect(dev_.pipeline("ink_soft_h"), {R(ctl_), R(k.scores), W(k.zsum), W(k.sh), R(sub_), R(k.table)}, &pf, sizeof pf, ind2_.sub(64ull * sub + 32, 12));
+        struct { uint32_t hd, nh, nkv, seg, sub, window; } pv{hd, nh, nkv, page_, sub, 0};
+        p.dispatch_indirect(dev_.pipeline(kv8_ ? "attn_vsum_w_kv8" : "attn_vsum_w", {G, k_attn_hpw}, 32), {R(sl.vc), R(k.sh), R(ctl_), W(k.part), R(pt_), R(sub_)}, &pv, sizeof pv, ind2_.sub(64ull * sub + 16, 12));
+        PcCombine pcb{hd, nh, page_, 1u, 0, sub, 0};
+        p.dispatch_indirect(dev_.pipeline("attn_combine_h", {hd}), {R(k.part), R(k.zsum), R(k.gate), R(ctl_), W(k.mix.v), W(k.mix.s), W(k.mix.h), R(sub_)}, &pcb, sizeof pcb, ind2_.sub(64ull * sub + 48, 12));
+    }
+    for (uint32_t q0 = 0, sub = 0; (l.window || !full_w) && q0 < N; q0 += q_batch_, sub++) {
+        const uint32_t nb = std::min<uint32_t>(q_batch_, N - q0);
+        if (l.window && attn_w) {
+            // On the matrix instructions, as the other model's batches (attn_score_w.comp and
+            // attn_vsum_w.comp with RING; the softmax is this model's own, ink_wsoft_h.comp).
+            const uint32_t skip_window = (uint32_t)D.window;   // only the places a tile of queries can attend to are scored and summed (ink_wsoft_h.comp counts on it)
+            struct { uint32_t hd, stride, nh, page_shift, sub, window; } ps{hd, k.ring, nh, 0, sub, skip_window};
+            p.dispatch(dev_.pipeline("attn_score_w_ring", {G}, 32), {R(k.qh), R(sl.kc), R(ctl_), W(k.scores), R(dummy_), R(rsub)}, &ps, sizeof ps, k.ring / 32, nkv, (nb + 15) / 16);
+            struct { uint32_t ring, nh, tq0; float scale; uint32_t extent, window, n_batch; } pf{k.ring, nh, q0, scale, l.extent, (uint32_t)D.window, N};
+            p.dispatch(dev_.pipeline("ink_wsoft_h"), {R(ctl_), R(k.scores), W(k.zsum), W(k.sh), R(k.table)}, &pf, sizeof pf, nh, nb);
+            const uint32_t n_hg = (G + k_attn_hpw - 1) / k_attn_hpw;
+            struct { uint32_t hd, nh, nkv, seg, sub, window; } pv{hd, nh, nkv, k_ring_seg, sub, skip_window};
+            p.dispatch(dev_.pipeline("attn_vsum_w_ring", {G, k_attn_hpw}, 32), {R(sl.vc), R(k.sh), R(ctl_), W(k.part), R(dummy_), R(rsub)}, &pv, sizeof pv, nkv * n_hg * (hd / 64), k.ring_segs, (nb + 15) / 16);
+            PcCombine pcb{hd, nh, k_ring_seg, 1u, part_stride_, q0, k.ring_segs};
+            p.dispatch(p_combine, {R(k.part), R(k.zsum), R(k.gate), R(ctl_), W(k.mix.v), W(k.mix.s)}, &pcb, sizeof pcb, nh, nb);
+        } else if (l.window) {
+            PcScore ps{hd, k.ring, k.ring, scale, nh, q0, 0, l.extent, k.ring, (uint32_t)D.window, N};
+            p.dispatch(p_wscore, {R(k.q), R(sl.kc), R(ctl_), W(k.scores), R(dummy_), R(k.table)}, &ps, sizeof ps, k.ring / 64, nkv, nb);
+            PcSoft pf{k.ring, nh, q0};
+            p.dispatch(p_wsoft, {R(ctl_), W(k.scores), W(k.zsum)}, &pf, sizeof pf, nh, nb);
+            PcVsum pv{hd, nh, nkv, k.ring, k_ring_seg, part_stride_, q0};
+            p.dispatch(p_wvsum, {R(sl.vc), R(k.scores), R(ctl_), W(k.part)}, &pv, sizeof pv, k.ring_segs, nkv, nb);
+            PcCombine pcb{hd, nh, k_ring_seg, 1u, part_stride_, q0, k.ring_segs};
+            p.dispatch(p_combine, {R(k.part), R(k.zsum), R(k.gate), R(ctl_), W(k.mix.v), W(k.mix.s)}, &pcb, sizeof pcb, nh, nb);
+        } else {
+            PcScore ps{hd, stride_, stride_, scale, nh, q0, page_shift_, l.extent, 0, 0, N};
+            p.dispatch_indirect(p_score, {R(k.q), R(sl.kc), R(ctl_), W(k.scores), R(pt_), R(k.table)}, &ps, sizeof ps, ind_.sub(32ull * sub, 12));
+            PcSoft pf{stride_, nh, q0};
+            p.dispatch(p_soft, {R(ctl_), W(k.scores), W(k.zsum)}, &pf, sizeof pf, nh, nb);
+            PcVsum pv{hd, nh, nkv, stride_, page_, part_stride_, q0};
+            p.dispatch_indirect(p_vsum, {R(sl.vc), R(k.scores), R(ctl_), W(k.part), R(pt_)}, &pv, sizeof pv, ind_.sub(32ull * sub + 16, 12));
+            PcCombine pcb{hd, nh, page_, 1u, part_stride_, q0, 0};
+            p.dispatch(p_combine, {R(k.part), R(k.zsum), R(k.gate), R(ctl_), W(k.mix.v), W(k.mix.s)}, &pcb, sizeof pcb, nh, nb);
+        }
+    }
+    if (halves && (l.window || !full_w)) to_half(p, k.mix, HQ, n16);
+    matmul(p, l.wo, k.mix, k.a, N);
+    flush_sums(p);
+
+    // The first layer of a block starts a new residual stream (its input joins the mixed
+    // streams); the others add to the stream they got.
+    if (ip % D.block == 0) {
+        p.copy(k.x.sub(0, 4ull * N * n), block_store.sub(0, 4ull * N * n));
+        blocks.push_back(block_store);
+        ink_conv(ctx, k.a, k.cur, n, l.attn_conv, 2 * HK, nullptr, 1, nullptr, false);
+    } else ink_conv(ctx, k.a, k.cur, n, l.attn_conv, 2 * HK, nullptr, 1, &k.x, false);
+}
+
+// The mixture of experts of a layer: routing, the chosen experts' products (a batch's pairs
+// sorted by expert, on the matrix instructions where an expert has enough of them), and their
+// weighted sum with its convolution and the residual into k.x.
+void GpuModel::ink_experts(InkPass &ctx) {
+    Program &p = ctx.p;
+    const uint32_t N = ctx.N;
+    Ink &k = *ink_;
+    const InklingDesc &D = k.d;
+    const auto &[n, hd, nh, nkv, nr, nc, B, HQ, HK, G, ne, U, nff, rank] = ctx.dims;
+    const auto &[p_norm, p_mv32, p_mix, p_ctl, p_conv, p_route, p_prep, p_score, p_wscore, p_soft, p_wsoft, p_vsum, p_wvsum, p_combine] = ctx.pipes;
+    const Ink::Layer &l = *ctx.l;
+    const Buffer *messages = ctx.messages;
+    std::vector<Buffer> &blocks = *ctx.blocks;
+    const bool halves = ctx.halves;
+    const uint64_t n16 = ctx.n16, vec = ctx.vec;
+    const int slot = ctx.slot;
+    std::vector<Buffer> states;
+    // Mixture of experts.
+    states = blocks;
+    states.push_back(k.cur);
+    if (!messages) ink_mix(ctx, states, l.ffn_query, 1, k.hf.v, &l.ffn_norm, &k.hf.s);
+    else {
+        ink_mix(ctx, states, l.ffn_query, 1, k.f, nullptr, nullptr);
+        ink_control(ctx, k.f, messages->sub(3 * vec, vec), 3, l.ffn_norm, k.hf);
+    }
+    PcRoute pr{ne, U, D.expert_scale, l.router_bias.valid() ? 1u : 0u, n};
+    p.dispatch(p_route, {R(k.hf.v), R(l.router), R(l.router_bias.valid() ? l.router_bias : dummy_), W(k.ids), W(k.wts)}, &pr, sizeof pr, N);
+    if (k.trace) p.copy(k.ids.sub(0, 4ull * N * U), k.ids_host.sub(4ull * slot * k.trace_stride, 4ull * N * U));
+    if (N > 1) {
+        // A batch: the pairs are sorted by expert, and each expert's weights are read once for
+        // the tokens that chose it, 16 to a workgroup (one pair at a time, the two products
+        // were 430 of the 590 ms of a 256-token batch on a 7900 XTX).
+        const uint32_t rows = 2 * nff, gstride = (rows + 63) / 64 * 64, dstride = (n + 63) / 64 * 64;
+        // the tile lists: of 16 first (at most one per 16 pairs and one more per expert), then of 8 and of 4 (one per expert each)
+        // then the groups of an expert's tiles of 16 that go to the matrix instructions instead (at most one per 128 pairs and one more per expert)
+        const uint32_t o8 = 32 * ((N * U + 15) / 16 + ne), o4 = o8 + 32 * ne, ow = o4 + 32 * ne;
+        auto xw_ok = [&](const PackFormat *f, uint32_t down) { return std::find(k.xw_ok.begin(), k.xw_ok.end(), 2 * f->type + down) != k.xw_ok.end(); };
+        const bool xw = halves && k.xg.valid() && xw_ok(l.gu_fmt, 0) && xw_ok(l.dn_fmt, 1);
+        struct { uint32_t n_pairs, used, n_expert, gx0, gx1, gx2, o8, o4, ow, wmin, gw0, gw2, gxg, flags; } pg{N * U, U, ne, gstride / 64, (nff + 63) / 64, dstride / 64, o8, o4, ow, xw ? k.xw_min : 0xFFFFu,
+                                                                                                            rows / 32, n / 32, ((n + 7) / 8 + 63) / 64, env(Env::INK_XW_NOPAD) ? 1u : 0u};
+        if (pg.n_pairs > 16384) throw std::runtime_error("internal: batch too large for the expert sort");
+        p.dispatch(dev_.pipeline("ink_group"), {R(k.ids), W(k.tinfo), W(k.xind), W(k.qof), W(k.tok)}, &pg, sizeof pg, 1);
+        const Buffer groups = k.tinfo.sub(4ull * ow, 4ull * 4 * (N * U / 128 + ne + 1));
+        if (xw) {
+            // The experts with many pairs: their inputs by place in half precision, and the product
+            // on the matrix instructions, which decodes an expert once per 128 pairs.
+            to_half(p, k.hf, n, n16);
+            struct { uint32_t n, stride, n_tokens; } pc{n / 8, (n + k_hpad) / 8, N};
+            p.dispatch_indirect(dev_.pipeline("ink_gather"), {R(k.hf.h), R(k.tok), W(k.xg)}, &pc, sizeof pc, k.xind.sub(16ull * 9, 12));
+            PcXw pw{n / l.gu_fmt->sb_cols, gstride, rows, 0, 0, 0, n + k_hpad, 0, rows};
+            p.dispatch_indirect(dev_.pipeline(std::string("xw") + (l.gu_fmt->kernel + 6), {}, 32), {R(l.gate_up), R(k.xg), R(dummy_), W(k.xy), R(l.gate_up_scale), R(dummy_), R(groups)}, &pw, sizeof pw, k.xind.sub(16ull * 7, 12));
+        }
+        const Buffer lists[3] = {k.tinfo.sub(0, 4ull * o8), k.tinfo.sub(4ull * o8, 4ull * 32 * ne), k.tinfo.sub(4ull * o4, 4ull * 32 * ne)};
+        const char *sizes[3] = {"xtile", "xtile8", "xtile4"};
+        // (Tried for the NVFP4 experts, whose weights are small integers: the products in integers,
+        // with the inputs as 16-bit integers in two bytes and the instruction that multiplies four
+        // pairs of bytes at once. Eight instructions per token and block of 16 instead of 16, and
+        // 15% slower: 1,291 against 1,514 tok/s.)
+        PcExpert pe{n / l.gu_fmt->sb_cols, gstride, rows, 0, 0u, U, n, n / 16, 0, 0};
+        for (int c = 0; c < 3; c++)
+            p.dispatch_indirect(dev_.pipeline(std::string(sizes[c]) + (l.gu_fmt->kernel + 6)), {R(l.gate_up), R(k.hf.v), R(k.hf.s), W(k.xy), R(l.gate_up_scale), R(dummy_), R(lists[c])}, &pe, sizeof pe, k.xind.sub(16ull * c, 12));
+        struct { uint32_t n_ff; float beta, lb; uint32_t h_stride; } pa{nff, D.situ_beta, D.situ_linear_beta, xw ? nff + k_hpad : 0u};
+        p.dispatch_indirect(dev_.pipeline("ink_act"), {R(k.xy), W(k.act), W(k.acts), W(xw ? k.acth : dummy_)}, &pa, sizeof pa, k.xind.sub(48, 12));
+        if (xw) {
+            PcXw pw{nff / l.dn_fmt->sb_cols, dstride, n, 0, 0, 0, nff + k_hpad, 0, n};
+            p.dispatch_indirect(dev_.pipeline(std::string("xw") + (l.dn_fmt->kernel + 6), {}, 32), {R(l.down), R(k.acth), R(dummy_), W(k.dn), R(l.down_scale), R(dummy_), R(groups)}, &pw, sizeof pw, k.xind.sub(16ull * 8, 12));
+        }
+        PcExpert pd{nff / l.dn_fmt->sb_cols, dstride, n, 0, 2u, U, nff, nff / 16, 0, 0};
+        for (int c = 0; c < 3; c++)
+            p.dispatch_indirect(dev_.pipeline(std::string(sizes[c]) + (l.dn_fmt->kernel + 6)), {R(l.down), R(k.act), R(k.acts), W(k.dn), R(l.down_scale), R(dummy_), R(lists[c])}, &pd, sizeof pd, k.xind.sub(64ull + 16ull * c, 12));
+    } else {
+      {
+        // Each chosen expert's gate and up halves, with the activation applied in the kernel.
+        const uint32_t rows = 2 * nff, stride = (rows + 63) / 64 * 64;
+        PcExpert pe{n / l.gu_fmt->sb_cols, stride, rows, 0, 8u, U, n, n / 16, D.situ_beta, D.situ_linear_beta};
+        std::string kernel = std::string("expertpair") + (l.gu_fmt->kernel + 6);
+        p.dispatch(dev_.pipeline(kernel), {R(l.gate_up), R(k.hf.v), R(k.hf.s), W(k.act), R(l.gate_up_scale), R(dummy_), R(k.ids), W(k.acts)}, &pe, sizeof pe, stride / 64, U, N);
+    }
+    {
+        const uint32_t stride = (n + 63) / 64 * 64;
+        PcExpert pe{nff / l.dn_fmt->sb_cols, stride, n, 0, 2u, U, nff, nff / 16};
+        std::string kernel = std::string("expert") + (l.dn_fmt->kernel + 6);
+        p.dispatch(dev_.pipeline(kernel), {R(l.down), R(k.act), R(k.acts), W(k.dn), R(l.down_scale), R(dummy_), R(k.ids)}, &pe, sizeof pe, stride / 64, U, N);
+      }
+    }
+    // The experts' weighted sum, its convolution and the residual, in one step.
+    ink_conv(ctx, k.dn, k.x, n, l.ffn_conv, 2 * HK + n, nullptr, 1, &k.cur, true);
+}
+
+// One layer in cache slot `slot`. x: the stream (updated in place). blocks: the inputs of the
+// blocks so far. messages: of a later loop pass, four vectors per token.
+// A batch of more than 128 tokens goes to the card in four parts: a submission that runs for
+// two seconds is taken for a hang, and a pass of 2,048 tokens takes most of one (batch_limit
+// counts on the parts).
+void GpuModel::ink_layer(InkPass &ctx, int slot, int ip, std::vector<Buffer> &blocks, const Buffer &block_store, const Buffer *messages) {
+    Ink &k = *ink_;
+    if (ctx.N > 128 && ctx.n_recorded > 0 && ctx.n_recorded % ((k.d.n_slots() + 3) / 4) == 0) ctx.p.split();
+    ctx.n_recorded++;
+    ctx.slot = slot; ctx.ip = ip;
+    ctx.l = &k.layers[ip]; ctx.sl = &k.slots[slot];
+    ctx.blocks = &blocks; ctx.block_store = &block_store; ctx.messages = messages;
+    ink_attention(ctx);
+    ink_experts(ctx);
+}
+
+// The forward pass of an Inkling model for N tokens: the layers before the loop, the loop's
+// passes (each layer of a later pass in a cache slot of its own, steered by messages mixed
+// from the pass before), the layers after it, and the logits.
 void GpuModel::record_inkling(Program &p, uint32_t N, bool all_logits, uint32_t attn_subs) {
     // The columns of this model's matrix products are not split over workgroups as the other
     // model's are (GFX_INK_SEG=1 does it): each product alone is twice as fast for it (a batch's
@@ -380,235 +686,8 @@ void GpuModel::record_inkling(Program &p, uint32_t N, bool all_logits, uint32_t 
     const Pipeline *p_vsum = dev_.pipeline(kv8_ ? "attn_vsum_kv8" : "attn_vsum", {vwords, G}), *p_wvsum = dev_.pipeline(std::string(N == 1 ? "ink_wvsum1" : "ink_wvsum") + (kv8_ ? "_kv8" : ""), {vwords, G});   // a single query: the weights through the scalar path (see attn_vsum.comp)
     const Pipeline *p_combine = dev_.pipeline("attn_combine", {hd});
 
-    // The steps of a layer are fused so that few of them have to wait for one another: every
-    // dispatch that reads what an earlier one wrote costs a synchronisation point.
-    auto half = [&](const Vec &y) { if (halves) to_half(p, y, n, n16); };
-    auto mv32 = [&](const Buffer &w, uint32_t n_in, uint32_t rows, const Buffer &x, uint32_t xs, const Buffer &y, uint32_t ys) {
-        PcMv32 pc{n_in, rows, xs, ys};
-        p.dispatch(p_mv32, {R(w), R(x), W(y)}, &pc, sizeof pc, (rows + 63) / 64, N);
-    };
-    // Depth mixing for nq queries: out[q][token] (B vectors per query). With `norm`, the result
-    // is normalised with weight norm[q] and its block sums go to `sums`.
-    auto mix = [&](const std::vector<Buffer> &states, const Buffer &query, uint32_t nq, const Buffer &out, const Buffer *norm, const Buffer *sums) {
-        if (states.size() > 5) throw std::runtime_error("internal: too many residual streams to mix");
-        std::vector<Binding> b;
-        for (size_t i = 0; i < 5; i++) b.push_back(R(i < states.size() ? states[i] : dummy_));
-        b.push_back(R(query)); b.push_back(W(out)); b.push_back(R(norm ? *norm : dummy_)); b.push_back(W(sums ? *sums : dummy_));
-        PcMix pc{n, (uint32_t)states.size(), B * n, norm ? 1u : 0u, D.norm_eps};
-        p.dispatch(p_mix, b, &pc, sizeof pc, nq, N);
-    };
-    // Message controller c of a looped layer: its low-rank gate and
-    // out = norm((1 - forget) * cur + gain * message) with block sums, in one kernel.
-    auto control = [&](const Buffer &cur, const Buffer &message, const Ink::Layer &l, int c, const Buffer &norm, const Vec &out) {
-        PcCtl pc{n, rank, 1u, D.norm_eps};
-        p.dispatch(p_ctl, {R(cur), R(message), R(l.ctrl_down[c]), R(l.ctrl_gain[c]), R(l.ctrl_forget[c]), W(out.v), R(norm), W(out.s)}, &pc, sizeof pc, N);
-    };
-    // Convolution over the slot's history at channel `offset`; see the kernel for the flags.
-    int cur_slot = 0;   // the cache slot of the layer being recorded
-    auto conv = [&](const Buffer &x, const Buffer &out, uint32_t channels, const Buffer &w, const Ink::Slot &sl, uint32_t offset, const Buffer *taps, uint32_t heads, const Buffer *base, bool experts) {
-        PcConv pc{channels, nc, N, channels, (taps ? 1u : 0u) | (base ? 2u : 0u) | (experts ? 4u : 0u), channels / heads, nc * heads, U, k.keep_ch};
-        // A guess keeps what the convolutions saw, so that their histories can be put right for the tokens kept.
-        const bool keeping = all_logits && N > 1 && k.keep.valid();
-        if (keeping) pc.flags |= 32u;
-        const Buffer kb = keeping ? k.keep.sub(4ull * ((uint64_t)cur_slot * guess_max() * k.keep_ch + offset), 4ull * ((uint64_t)(N - 1) * k.keep_ch + channels)) : dummy_;
-        const bool grouped = experts && N > 1;
-        if (grouped) pc.flags |= 16u;
-        p.dispatch(p_conv, {R(x), R(w), W(sl.hist.sub(4ull * offset * (nc - 1), 4ull * channels * (nc - 1))), R(taps ? *taps : dummy_), R(base ? *base : dummy_), R(experts ? k.wts : dummy_), W(out), R(grouped ? k.qof : dummy_), W(kb)},
-                   &pc, sizeof pc, (channels + 63) / 64, N == 1 ? 1 : (N + 7) / 8);   // a batch's tokens do not wait for each other: 8 per workgroup
-    };
-
-    // One layer in cache slot `slot`. x: the stream (updated in place). blocks: the inputs of the
-    // blocks so far. messages: of a later loop pass, four vectors per token.
-    // A batch of more than 128 tokens goes to the card in four parts: a submission that runs for
-    // two seconds is taken for a hang, and a pass of 2,048 tokens takes most of one (batch_limit
-    // counts on the parts).
-    int n_recorded = 0;
-    auto layer = [&](int slot, int ip, std::vector<Buffer> &blocks, const Buffer &block_store, const Buffer *messages) {
-        if (N > 128 && n_recorded > 0 && n_recorded % ((D.n_slots() + 3) / 4) == 0) p.split();
-        n_recorded++;
-        cur_slot = slot;
-        const Ink::Layer &l = k.layers[ip];
-        const Ink::Slot &sl = k.slots[slot];
-        std::vector<Buffer> states = blocks;
-        states.push_back(k.x);
-
-        // Normalised inputs of the query, key and value projections: one for the layers with a
-        // sliding window (unless messages make them differ), three for the others.
-        const uint32_t nq = l.window ? 1 : 3;
-        Vec hin[3];
-        if (!l.attn_query.valid()) {
-            // The first layer has nothing to mix.
-            PcNorm pc{n, 4u, D.norm_eps};
-            p.dispatch(p_norm, {R(k.x), R(dummy_), R(l.attn_norms), R(dummy_), W(k.h[0].v), W(k.h[0].s)}, &pc, sizeof pc, N);
-            hin[0] = hin[1] = hin[2] = k.h[0];
-            half(k.h[0]);
-        } else if (!messages) {
-            mix(states, l.attn_query, nq, k.m, &l.attn_norms, &k.ms);
-            for (int j = 0; j < 3; j++) {
-                const uint64_t q = l.window ? 0 : j;
-                hin[j] = Vec{k.m.sub(q * vec, vec), k.ms.sub(q * vec / 16, vec / 16), k.h[q].h, 0};
-            }
-            for (uint32_t q = 0; q < nq; q++) half(hin[q]);
-        } else {
-            mix(states, l.attn_query, nq, k.m, nullptr, nullptr);
-            for (int j = 0; j < 3; j++) {
-                control(k.m.sub((l.window ? 0 : j) * vec, vec), messages->sub(j * vec, vec), l, j, l.attn_norms.sub(l.window ? 0 : 4ull * j * n, 4ull * n), k.h[j]);
-                hin[j] = k.h[j];
-            }
-            for (int j = 0; j < 3; j++) half(k.h[j]);
-        }
-        const Vec &hq = hin[0], &hk = hin[1], &hv = hin[2];
-        matmul(p, l.wq, hq, k.qraw, N); matmul(p, l.wk, hk, k.kraw, N); matmul(p, l.wv, hv, k.vraw, N);
-        matmul(p, l.rel, hq, k.rraw, N); matmul(p, l.wgate, hq, k.gate, N);
-        flush_sums(p);   // the products' columns are split over workgroups: add their parts up
-        mv32(l.sink, n, nh, hq.v, n, k.sink, nh);
-        if (!l.window) { mv32(l.k_taps, n, nc * nkv, hk.v, n, k.ktaps, nc * nkv); mv32(l.v_taps, n, nc * nkv, hv.v, n, k.vtaps, nc * nkv); }
-        conv(k.kraw, k.kcv, HK, l.k_conv, sl, 0, l.window ? nullptr : &k.ktaps, nkv, nullptr, false);
-        conv(k.vraw, k.vcv, HK, l.v_conv, sl, HK, l.window ? nullptr : &k.vtaps, nkv, nullptr, false);
-
-        // A batch's position-bias tables are a kernel of their own (ink_table.comp).
-        const bool table_apart = N > 1 && nr == 16 && !env(Env::INK_TABLE_OLD);
-        PcPrep pp{hd, nh, nkv, nr, (l.window ? 2u : 1u) | (table_apart ? 4u : 0u), D.qk_clip, D.rel_clip, D.norm_eps, l.window ? k.ring : stride_, page_shift_, k.ring, l.extent};
-        p.dispatch(p_prep, {R(k.qraw), R(k.kcv), R(k.vcv), R(k.rraw), R(l.q_clip), R(l.rel_clip), R(ctl_), W(k.q), W(table_apart ? dummy_ : k.table), W(sl.kc), W(sl.vc), R(pt_), R(l.rel_bias), R(k.sink),
-                            W(table_apart ? k.relv : dummy_)}, &pp, sizeof pp, std::max(nh, nkv), N);
-        if (table_apart) {
-            struct { uint32_t nh, extent; } pt{nh, l.extent};
-            p.dispatch(dev_.pipeline("ink_table"), {R(l.rel_bias), R(k.relv), R(k.sink), W(k.table)}, &pt, sizeof pt, (l.extent + 1 + 63) / 64, N);
-        }
-
-        // All keys and values of the batch are cached now; each query attends up to its own position.
-        const float scale = 1.0f / std::sqrt((float)hd);
-        if (l.window ? attn_w : full_w) { struct { uint32_t n, row; } pq{(uint32_t)(n16 * HQ), 0}; p.dispatch(dev_.pipeline("to_f16"), {R(k.q), W(k.qh)}, &pq, sizeof pq, (pq.n / 2 + 63) / 64); }
-        for (uint32_t sub = 0; !l.window && full_w && sub < attn_subs; sub++) {
-            // Scores and value sums as matrix products, as the other architectures' batches: their
-            // kernels as they are, between them a softmax that adds this model's position bias and sink.
-            struct { uint32_t hd, stride, nh, page_shift, sub, window; } ps{hd, stride_, nh, page_shift_, sub, 0};
-            p.dispatch_indirect(dev_.pipeline(kv8_ ? "attn_score_w_kv8" : "attn_score_w", {G}, 32), {R(k.qh), R(sl.kc), R(ctl_), W(k.scores), R(pt_), R(sub_)}, &ps, sizeof ps, ind2_.sub(64ull * sub, 12));
-            struct { uint32_t nh; float scale; uint32_t sub, extent; } pf{nh, scale, sub, l.extent};
-            p.dispatch_indirect(dev_.pipeline("ink_soft_h"), {R(ctl_), R(k.scores), W(k.zsum), W(k.sh), R(sub_), R(k.table)}, &pf, sizeof pf, ind2_.sub(64ull * sub + 32, 12));
-            struct { uint32_t hd, nh, nkv, seg, sub, window; } pv{hd, nh, nkv, page_, sub, 0};
-            p.dispatch_indirect(dev_.pipeline(kv8_ ? "attn_vsum_w_kv8" : "attn_vsum_w", {G, k_attn_hpw}, 32), {R(sl.vc), R(k.sh), R(ctl_), W(k.part), R(pt_), R(sub_)}, &pv, sizeof pv, ind2_.sub(64ull * sub + 16, 12));
-            PcCombine pcb{hd, nh, page_, 1u, 0, sub, 0};
-            p.dispatch_indirect(dev_.pipeline("attn_combine_h", {hd}), {R(k.part), R(k.zsum), R(k.gate), R(ctl_), W(k.mix.v), W(k.mix.s), W(k.mix.h), R(sub_)}, &pcb, sizeof pcb, ind2_.sub(64ull * sub + 48, 12));
-        }
-        for (uint32_t q0 = 0, sub = 0; (l.window || !full_w) && q0 < N; q0 += q_batch_, sub++) {
-            const uint32_t nb = std::min<uint32_t>(q_batch_, N - q0);
-            if (l.window && attn_w) {
-                // On the matrix instructions, as the other model's batches (attn_score_w.comp and
-                // attn_vsum_w.comp with RING; the softmax is this model's own, ink_wsoft_h.comp).
-                const uint32_t skip_window = (uint32_t)D.window;   // only the places a tile of queries can attend to are scored and summed (ink_wsoft_h.comp counts on it)
-                struct { uint32_t hd, stride, nh, page_shift, sub, window; } ps{hd, k.ring, nh, 0, sub, skip_window};
-                p.dispatch(dev_.pipeline("attn_score_w_ring", {G}, 32), {R(k.qh), R(sl.kc), R(ctl_), W(k.scores), R(dummy_), R(rsub)}, &ps, sizeof ps, k.ring / 32, nkv, (nb + 15) / 16);
-                struct { uint32_t ring, nh, tq0; float scale; uint32_t extent, window, n_batch; } pf{k.ring, nh, q0, scale, l.extent, (uint32_t)D.window, N};
-                p.dispatch(dev_.pipeline("ink_wsoft_h"), {R(ctl_), R(k.scores), W(k.zsum), W(k.sh), R(k.table)}, &pf, sizeof pf, nh, nb);
-                const uint32_t n_hg = (G + k_attn_hpw - 1) / k_attn_hpw;
-                struct { uint32_t hd, nh, nkv, seg, sub, window; } pv{hd, nh, nkv, k_ring_seg, sub, skip_window};
-                p.dispatch(dev_.pipeline("attn_vsum_w_ring", {G, k_attn_hpw}, 32), {R(sl.vc), R(k.sh), R(ctl_), W(k.part), R(dummy_), R(rsub)}, &pv, sizeof pv, nkv * n_hg * (hd / 64), k.ring_segs, (nb + 15) / 16);
-                PcCombine pcb{hd, nh, k_ring_seg, 1u, part_stride_, q0, k.ring_segs};
-                p.dispatch(p_combine, {R(k.part), R(k.zsum), R(k.gate), R(ctl_), W(k.mix.v), W(k.mix.s)}, &pcb, sizeof pcb, nh, nb);
-            } else if (l.window) {
-                PcScore ps{hd, k.ring, k.ring, scale, nh, q0, 0, l.extent, k.ring, (uint32_t)D.window, N};
-                p.dispatch(p_wscore, {R(k.q), R(sl.kc), R(ctl_), W(k.scores), R(dummy_), R(k.table)}, &ps, sizeof ps, k.ring / 64, nkv, nb);
-                PcSoft pf{k.ring, nh, q0};
-                p.dispatch(p_wsoft, {R(ctl_), W(k.scores), W(k.zsum)}, &pf, sizeof pf, nh, nb);
-                PcVsum pv{hd, nh, nkv, k.ring, k_ring_seg, part_stride_, q0};
-                p.dispatch(p_wvsum, {R(sl.vc), R(k.scores), R(ctl_), W(k.part)}, &pv, sizeof pv, k.ring_segs, nkv, nb);
-                PcCombine pcb{hd, nh, k_ring_seg, 1u, part_stride_, q0, k.ring_segs};
-                p.dispatch(p_combine, {R(k.part), R(k.zsum), R(k.gate), R(ctl_), W(k.mix.v), W(k.mix.s)}, &pcb, sizeof pcb, nh, nb);
-            } else {
-                PcScore ps{hd, stride_, stride_, scale, nh, q0, page_shift_, l.extent, 0, 0, N};
-                p.dispatch_indirect(p_score, {R(k.q), R(sl.kc), R(ctl_), W(k.scores), R(pt_), R(k.table)}, &ps, sizeof ps, ind_.sub(32ull * sub, 12));
-                PcSoft pf{stride_, nh, q0};
-                p.dispatch(p_soft, {R(ctl_), W(k.scores), W(k.zsum)}, &pf, sizeof pf, nh, nb);
-                PcVsum pv{hd, nh, nkv, stride_, page_, part_stride_, q0};
-                p.dispatch_indirect(p_vsum, {R(sl.vc), R(k.scores), R(ctl_), W(k.part), R(pt_)}, &pv, sizeof pv, ind_.sub(32ull * sub + 16, 12));
-                PcCombine pcb{hd, nh, page_, 1u, part_stride_, q0, 0};
-                p.dispatch(p_combine, {R(k.part), R(k.zsum), R(k.gate), R(ctl_), W(k.mix.v), W(k.mix.s)}, &pcb, sizeof pcb, nh, nb);
-            }
-        }
-        if (halves && (l.window || !full_w)) to_half(p, k.mix, HQ, n16);
-        matmul(p, l.wo, k.mix, k.a, N);
-        flush_sums(p);
-
-        // The first layer of a block starts a new residual stream (its input joins the mixed
-        // streams); the others add to the stream they got.
-        if (ip % D.block == 0) {
-            p.copy(k.x.sub(0, 4ull * N * n), block_store.sub(0, 4ull * N * n));
-            blocks.push_back(block_store);
-            conv(k.a, k.cur, n, l.attn_conv, sl, 2 * HK, nullptr, 1, nullptr, false);
-        } else conv(k.a, k.cur, n, l.attn_conv, sl, 2 * HK, nullptr, 1, &k.x, false);
-
-        // Mixture of experts.
-        states = blocks;
-        states.push_back(k.cur);
-        if (!messages) mix(states, l.ffn_query, 1, k.hf.v, &l.ffn_norm, &k.hf.s);
-        else {
-            mix(states, l.ffn_query, 1, k.f, nullptr, nullptr);
-            control(k.f, messages->sub(3 * vec, vec), l, 3, l.ffn_norm, k.hf);
-        }
-        PcRoute pr{ne, U, D.expert_scale, l.router_bias.valid() ? 1u : 0u, n};
-        p.dispatch(p_route, {R(k.hf.v), R(l.router), R(l.router_bias.valid() ? l.router_bias : dummy_), W(k.ids), W(k.wts)}, &pr, sizeof pr, N);
-        if (k.trace) p.copy(k.ids.sub(0, 4ull * N * U), k.ids_host.sub(4ull * slot * k.trace_stride, 4ull * N * U));
-        if (N > 1) {
-            // A batch: the pairs are sorted by expert, and each expert's weights are read once for
-            // the tokens that chose it, 16 to a workgroup (one pair at a time, the two products
-            // were 430 of the 590 ms of a 256-token batch on a 7900 XTX).
-            const uint32_t rows = 2 * nff, gstride = (rows + 63) / 64 * 64, dstride = (n + 63) / 64 * 64;
-            // the tile lists: of 16 first (at most one per 16 pairs and one more per expert), then of 8 and of 4 (one per expert each)
-            // then the groups of an expert's tiles of 16 that go to the matrix instructions instead (at most one per 128 pairs and one more per expert)
-            const uint32_t o8 = 32 * ((N * U + 15) / 16 + ne), o4 = o8 + 32 * ne, ow = o4 + 32 * ne;
-            auto xw_ok = [&](const PackFormat *f, uint32_t down) { return std::find(k.xw_ok.begin(), k.xw_ok.end(), 2 * f->type + down) != k.xw_ok.end(); };
-            const bool xw = halves && k.xg.valid() && xw_ok(l.gu_fmt, 0) && xw_ok(l.dn_fmt, 1);
-            struct { uint32_t n_pairs, used, n_expert, gx0, gx1, gx2, o8, o4, ow, wmin, gw0, gw2, gxg, flags; } pg{N * U, U, ne, gstride / 64, (nff + 63) / 64, dstride / 64, o8, o4, ow, xw ? k.xw_min : 0xFFFFu,
-                                                                                                                rows / 32, n / 32, ((n + 7) / 8 + 63) / 64, env(Env::INK_XW_NOPAD) ? 1u : 0u};
-            if (pg.n_pairs > 16384) throw std::runtime_error("internal: batch too large for the expert sort");
-            p.dispatch(dev_.pipeline("ink_group"), {R(k.ids), W(k.tinfo), W(k.xind), W(k.qof), W(k.tok)}, &pg, sizeof pg, 1);
-            const Buffer groups = k.tinfo.sub(4ull * ow, 4ull * 4 * (N * U / 128 + ne + 1));
-            if (xw) {
-                // The experts with many pairs: their inputs by place in half precision, and the product
-                // on the matrix instructions, which decodes an expert once per 128 pairs.
-                to_half(p, k.hf, n, n16);
-                struct { uint32_t n, stride, n_tokens; } pc{n / 8, (n + k_hpad) / 8, N};
-                p.dispatch_indirect(dev_.pipeline("ink_gather"), {R(k.hf.h), R(k.tok), W(k.xg)}, &pc, sizeof pc, k.xind.sub(16ull * 9, 12));
-                PcXw pw{n / l.gu_fmt->sb_cols, gstride, rows, 0, 0, 0, n + k_hpad, 0, rows};
-                p.dispatch_indirect(dev_.pipeline(std::string("xw") + (l.gu_fmt->kernel + 6), {}, 32), {R(l.gate_up), R(k.xg), R(dummy_), W(k.xy), R(l.gate_up_scale), R(dummy_), R(groups)}, &pw, sizeof pw, k.xind.sub(16ull * 7, 12));
-            }
-            const Buffer lists[3] = {k.tinfo.sub(0, 4ull * o8), k.tinfo.sub(4ull * o8, 4ull * 32 * ne), k.tinfo.sub(4ull * o4, 4ull * 32 * ne)};
-            const char *sizes[3] = {"xtile", "xtile8", "xtile4"};
-            // (Tried for the NVFP4 experts, whose weights are small integers: the products in integers,
-            // with the inputs as 16-bit integers in two bytes and the instruction that multiplies four
-            // pairs of bytes at once. Eight instructions per token and block of 16 instead of 16, and
-            // 15% slower: 1,291 against 1,514 tok/s.)
-            PcExpert pe{n / l.gu_fmt->sb_cols, gstride, rows, 0, 0u, U, n, n / 16, 0, 0};
-            for (int c = 0; c < 3; c++)
-                p.dispatch_indirect(dev_.pipeline(std::string(sizes[c]) + (l.gu_fmt->kernel + 6)), {R(l.gate_up), R(k.hf.v), R(k.hf.s), W(k.xy), R(l.gate_up_scale), R(dummy_), R(lists[c])}, &pe, sizeof pe, k.xind.sub(16ull * c, 12));
-            struct { uint32_t n_ff; float beta, lb; uint32_t h_stride; } pa{nff, D.situ_beta, D.situ_linear_beta, xw ? nff + k_hpad : 0u};
-            p.dispatch_indirect(dev_.pipeline("ink_act"), {R(k.xy), W(k.act), W(k.acts), W(xw ? k.acth : dummy_)}, &pa, sizeof pa, k.xind.sub(48, 12));
-            if (xw) {
-                PcXw pw{nff / l.dn_fmt->sb_cols, dstride, n, 0, 0, 0, nff + k_hpad, 0, n};
-                p.dispatch_indirect(dev_.pipeline(std::string("xw") + (l.dn_fmt->kernel + 6), {}, 32), {R(l.down), R(k.acth), R(dummy_), W(k.dn), R(l.down_scale), R(dummy_), R(groups)}, &pw, sizeof pw, k.xind.sub(16ull * 8, 12));
-            }
-            PcExpert pd{nff / l.dn_fmt->sb_cols, dstride, n, 0, 2u, U, nff, nff / 16, 0, 0};
-            for (int c = 0; c < 3; c++)
-                p.dispatch_indirect(dev_.pipeline(std::string(sizes[c]) + (l.dn_fmt->kernel + 6)), {R(l.down), R(k.act), R(k.acts), W(k.dn), R(l.down_scale), R(dummy_), R(lists[c])}, &pd, sizeof pd, k.xind.sub(64ull + 16ull * c, 12));
-        } else {
-          {
-            // Each chosen expert's gate and up halves, with the activation applied in the kernel.
-            const uint32_t rows = 2 * nff, stride = (rows + 63) / 64 * 64;
-            PcExpert pe{n / l.gu_fmt->sb_cols, stride, rows, 0, 8u, U, n, n / 16, D.situ_beta, D.situ_linear_beta};
-            std::string kernel = std::string("expertpair") + (l.gu_fmt->kernel + 6);
-            p.dispatch(dev_.pipeline(kernel), {R(l.gate_up), R(k.hf.v), R(k.hf.s), W(k.act), R(l.gate_up_scale), R(dummy_), R(k.ids), W(k.acts)}, &pe, sizeof pe, stride / 64, U, N);
-        }
-        {
-            const uint32_t stride = (n + 63) / 64 * 64;
-            PcExpert pe{nff / l.dn_fmt->sb_cols, stride, n, 0, 2u, U, nff, nff / 16};
-            std::string kernel = std::string("expert") + (l.dn_fmt->kernel + 6);
-            p.dispatch(dev_.pipeline(kernel), {R(l.down), R(k.act), R(k.acts), W(k.dn), R(l.down_scale), R(dummy_), R(k.ids)}, &pe, sizeof pe, stride / 64, U, N);
-          }
-        }
-        // The experts' weighted sum, its convolution and the residual, in one step.
-        conv(k.dn, k.x, n, l.ffn_conv, sl, 2 * HK + n, nullptr, 1, &k.cur, true);
-    };
+    InkPass ctx{p, N, all_logits, attn_subs, {n, hd, nh, nkv, nr, nc, B, HQ, HK, G, ne, U, nff, rank}, vec, halves, n16, full_w, attn_w, rsub,
+              {p_norm, p_mv32, p_mix, p_ctl, p_conv, p_route, p_prep, p_score, p_wscore, p_soft, p_wsoft, p_vsum, p_wvsum, p_combine}};
 
     p.copy(embd_.sub(0, 4ull * N * n), k.xraw.sub(0, 4ull * N * n));
     {
@@ -626,10 +705,10 @@ void GpuModel::record_inkling(Program &p, uint32_t N, bool all_logits, uint32_t 
     };
     if (D.loop_count <= 1) {
         if (D.n_layer / D.block > 4) throw std::runtime_error("internal: more residual blocks than this engine keeps");
-        for (int il = 0; il < D.n_layer; il++) layer(il, il, blocks, k.blk[il / D.block], nullptr);
+        for (int il = 0; il < D.n_layer; il++) ink_layer(ctx, il, il, blocks, k.blk[il / D.block], nullptr);
     } else {
         if (start != D.block || end != 3 * D.block || D.n_layer != 4 * D.block) throw std::runtime_error("this loop layout is not supported on the GPU path yet");
-        for (int il = 0; il < start; il++) layer(il, il, blocks, k.blk[0], nullptr);
+        for (int il = 0; il < start; il++) ink_layer(ctx, il, il, blocks, k.blk[0], nullptr);
         // Every pass starts from the output of the layers before the loop, which is also the
         // input of the loop's first block (kept in blk[1]).
         std::vector<Buffer> before = blocks;
@@ -642,24 +721,24 @@ void GpuModel::record_inkling(Program &p, uint32_t N, bool all_logits, uint32_t 
                 blocks = before;
             }
             for (int ip = start; ip < end; ip++) {
-                if (pass == 0) { layer(ip, ip, blocks, store(ip, pass), nullptr); continue; }
+                if (pass == 0) { ink_layer(ctx, ip, ip, blocks, store(ip, pass), nullptr); continue; }
                 const int slot = D.n_layer + (pass - 1) * (end - start) + (ip - start);
-                mix(bank, k.layers[ip].msg_query, 4, k.msg, nullptr, nullptr);
-                layer(slot, ip, blocks, store(ip, pass), &k.msg);
+                ink_mix(ctx, bank, k.layers[ip].msg_query, 4, k.msg, nullptr, nullptr);
+                ink_layer(ctx, slot, ip, blocks, store(ip, pass), &k.msg);
             }
             if (pass + 1 < D.loop_count) p.copy(k.x.sub(0, 4ull * N * n), k.pass_out[pass % 2].sub(0, 4ull * N * n));
         }
-        for (int il = end; il < D.n_layer; il++) layer(il, il, blocks, k.blk[3], nullptr);
+        for (int il = end; il < D.n_layer; il++) ink_layer(ctx, il, il, blocks, k.blk[3], nullptr);
     }
     // Output: mix the streams once more; only the last token's logits are needed.
     std::vector<Buffer> states = blocks;
     states.push_back(k.x);
-    mix(states, k.output_query, 1, k.f, nullptr, nullptr);
+    ink_mix(ctx, states, k.output_query, 1, k.f, nullptr, nullptr);
     if (all_logits) {
         // A guess (eval_guess): the logits after every token, one read of the output projection for all of them.
         PcNorm pc{n, 4u, D.norm_eps};
         p.dispatch(p_norm, {R(k.f), R(dummy_), R(k.output_norm), R(dummy_), W(k.hf.v), W(k.hf.s)}, &pc, sizeof pc, N);
-        half(k.hf);   // a guess of wmma_min_ tokens or more takes the matrix instructions here too
+        ink_half(ctx, k.hf);   // a guess of wmma_min_ tokens or more takes the matrix instructions here too
         matmul(p, k.output, k.hf, logits_all_, N);
         flush_sums(p);
         p.copy(logits_all_.sub(0, 4ull * N * k.output.n_out), logits_all_host_.sub(0, 4ull * N * k.output.n_out));
