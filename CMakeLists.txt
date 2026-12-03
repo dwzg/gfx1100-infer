@@ -137,7 +137,8 @@ gfx_shader(ink_wvsum1_kv8 attn_vsum.comp KV8 RING SCALAR_W NP16)
 gfx_shaders_finish()
 
 add_library(gfxgpu STATIC
-  src/engine/gpu_model.cpp src/engine/gpu_inkling.cpp src/engine/context.cpp
+  src/engine/gpu_model.cpp src/engine/gpu_cache.cpp src/engine/gpu_weights.cpp src/engine/gpu_matmul.cpp
+  src/engine/gpu_program.cpp src/engine/gpu_inkling.cpp src/engine/context.cpp
   src/engine/pack.cpp
   src/vk/vk.cpp
   src/vk/shaders.cpp)

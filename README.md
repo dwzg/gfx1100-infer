@@ -113,7 +113,7 @@ Every command, the setup for Claude Code and how to get the most context out of 
 ```
 src/core/     GGUF reader, weight decoders, tokenizer, model descriptions, CPU references (ref.cpp, inkling.cpp), sampler
 src/vk/       Vulkan device, memory, pipelines, recorded programs
-src/engine/   GPU weight layouts, the GPU engine, the conversation cache
+src/engine/   GPU weight layouts, the GPU engine (gpu_*.cpp: weights, matrix products, the recorded pass, the cache), the conversation cache
 src/shaders/  compute kernels (GLSL)
 src/server/   Messages API server: prompt formatting, reply parsing, HTTP
 src/tools/    gfxi command line, one file per group of commands

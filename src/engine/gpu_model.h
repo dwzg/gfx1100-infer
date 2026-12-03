@@ -164,6 +164,8 @@ class GpuModel {
     Vec scratch_vec(uint64_t n);
     // y[t] = M x[t] for the first n_tokens vectors of x; y holds vectors of m.n_out elements.
     void matmul(Program &p, const Matrix &m, const Vec &x, const Buffer &y, uint32_t n_tokens);
+    uint32_t batch_tile(uint32_t n_tokens) const;
+    void dispatch_batched(Program &p, const Matrix &m, size_t c, uint32_t row0, std::vector<Binding> b, const Buffer &y, uint32_t n_tokens);
     // Single-token products of matrices with few rows are computed in column segments (see
     // matvec_q.comp) into a partial buffer; the sums are emitted together by flush_sums(), which
     // must run before anything reads the results.
@@ -197,6 +199,15 @@ class GpuModel {
     Program &program(int n_tokens, bool all_logits = false, uint32_t attn_subs = 0, bool no_logits = false);
     struct Ink;                                    // everything specific to Inkling 2 models (gpu_inkling.cpp)
     std::shared_ptr<Ink> ink_;
+    // What the steps of a pass share while it is recorded: the program, its tokens, whether every
+    // token's logits are wanted (a guess), the attention sub-batches, and whether the
+    // matrix-instruction kernels get half-precision inputs (for n16 tokens: whole tiles).
+    struct Pass { Program &p; uint32_t N; bool all_logits; uint32_t attn_subs; bool halves; uint64_t n16; };
+    bool record_norm(Pass &pass, const Buffer &xin, const Buffer &add, const Buffer &w, const Buffer &gt, const Vec &y, uint32_t len, uint32_t groups, bool half = false);
+    void record_delta_net(Pass &pass, Layer &l);
+    void record_attention(Pass &pass, Layer &l);
+    void record_ffn(Pass &pass, Layer &l);
+    void record_output(Pass &pass, bool no_logits);
     void record_inkling(Program &p, uint32_t N, bool all_logits, uint32_t attn_subs);
     void eval_batch(const int32_t *tokens, int n, bool all_logits = false, bool no_logits = false);   // no_logits: more of the prompt follows
     Buffer logits_all_, logits_all_host_;          // [token][vocabulary], for eval_guess

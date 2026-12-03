@@ -1,0 +1,280 @@
+// GPU engine: recording the forward pass of the Qwen-style and Llama-style models.
+#include "gpu_model.h"
+
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <stdexcept>
+
+#include "core/env.h"
+#include "core/quant.h"
+#include "gpu_internal.h"
+#include "pack.h"
+
+namespace gfx {
+
+// The forward pass for N tokens at consecutive positions, recorded once per N and resubmitted.
+// Everything position dependent (first position, rotation tables, dispatch sizes of the
+// position-parallel attention kernels) is read from host buffers at submission time.
+Program &GpuModel::program(int n_tokens, bool all_logits, uint32_t attn_subs, bool no_logits) {
+    if (ink_) no_logits = false;
+    auto &slot = programs_[n_tokens + (all_logits ? k_all_logits : 0) + (no_logits ? k_no_logits : 0) + (int)attn_subs * k_attn_subs];
+    if (slot) return *slot;
+    if (ink_) {
+        slot = std::make_unique<Program>(dev_);
+        record_inkling(*slot, (uint32_t)n_tokens, all_logits, attn_subs);
+        slot->finish();
+        return *slot;
+    }
+    // Qwen-style and Llama-style models: one layer after the other, each a delta-net or an
+    // attention part followed by the feed-forward part.
+    slot = std::make_unique<Program>(dev_);
+    const uint32_t N = (uint32_t)n_tokens;
+    const int n = d_.n_embd;
+    // Inputs of the matrix-instruction kernels: half-precision copies, for whole tiles of tokens.
+    Pass pass{*slot, N, all_logits, attn_subs, wmma_ && !wmma_ok_.empty() && N >= wmma_min_, (N + k_wmma_tile - 1) / k_wmma_tile * k_wmma_tile};
+    Program &p = pass.p;
+    Act &a = act_;
+    p.copy(embd_.sub(0, 4ull * N * n), a.x.sub(0, 4ull * N * n));
+    seg_ = !env(Env::NO_SEG);
+    watch_sums(p);
+    for (int il = 0; il < d_.n_layer; il++) {
+        Layer &l = layers_[il];
+        p.label("norm");
+        if (!record_norm(pass, a.x, il > 0 ? a.a : Buffer{}, l.attn_norm, Buffer{}, a.h, n, N, pass.halves) && pass.halves) to_half(p, a.h, n, pass.n16);
+        if (l.recurrent) record_delta_net(pass, l);
+        else record_attention(pass, l);
+        record_ffn(pass, l);
+    }
+    record_output(pass, no_logits);
+    p.finish();
+    seg_ = false;
+    p.before_step = nullptr;
+    return p;
+}
+
+// Normalise `groups` spans of `len` elements into y, with its 16-element block sums. Returns
+// whether it also wrote y in half precision (asked for with `half`).
+bool GpuModel::record_norm(Pass &pass, const Buffer &xin, const Buffer &add, const Buffer &w, const Buffer &gt, const Vec &y, uint32_t len, uint32_t groups, bool half) {
+    Program &p = pass.p;
+    if (len % 16 == 0 && len <= 8192 && !gt.valid() && !env(Env::NORM_OLD)) {
+        // A product still waiting for its partial results to be summed is summed by the norm itself.
+        half = half && y.h.valid();
+        struct { uint32_t n, segs, seg_stride; float eps; uint32_t flags; } pc{len, add.valid() ? 1u : 0u, 0, d_.norm_eps, half ? 1u : 0u};
+        Buffer addend = add.valid() ? add : dummy_;
+        for (size_t i = 0; i < sums_.size(); i++) {
+            const PendingSum &ps = sums_[i];
+            if (!add.valid() || ps.y.handle != add.handle || ps.y.offset != add.offset || ps.n != len * groups) continue;
+            pc.segs = ps.segs; pc.seg_stride = ps.stride; addend = ps.part;
+            sums_.erase(sums_.begin() + i);
+            break;
+        }
+        flush_sums(p);
+        p.dispatch(dev_.pipeline("norm2"), {W(xin), R(addend), R(w), W(y.v), W(y.s), W(half ? y.h : dummy_)}, &pc, sizeof pc, groups);
+        return half;
+    }
+    flush_sums(p);
+    PcNorm pc{len, (add.valid() ? 1u : 0u) | (gt.valid() ? 2u : 0u) | 4u, d_.norm_eps};
+    p.dispatch(dev_.pipeline("norm"), {W(xin), R(add.valid() ? add : dummy_), R(w), R(gt.valid() ? gt : dummy_), W(y.v), W(y.s)}, &pc, sizeof pc, groups);
+    return false;
+}
+
+// A gated delta-net layer: its four products, the convolution and normalisation of what they
+// give, the state update with its read-out, and the output projection. Leaves the result in act_.a.
+void GpuModel::record_delta_net(Pass &pass, Layer &l) {
+    Program &p = pass.p;
+    const uint32_t N = pass.N;
+    Act &a = act_;
+    const bool halves = pass.halves, all_logits = pass.all_logits;
+    const uint64_t n16 = pass.n16;
+    const int S = d_.dn_head_dim, HK = d_.dn_k_heads, HV = d_.dn_v_heads, C = d_.dn_conv_dim();
+    const bool dn_reg = S == 128 && !env(Env::DN_OLD);   // the kernels that keep the state in registers
+    // A guess (eval_guess): what this layer feeds its state update goes to buffers of its
+    // own instead of the shared scratch, so the update can be done again for fewer tokens.
+    const bool keep = all_logits && dn_reg && l.g_qkv.valid();
+    const Buffer &b_mixed = keep ? l.g_mixed : a.mixed, &b_qkv = keep ? l.g_qkv : a.qkv, &b_alpha = keep ? l.g_alpha : a.alpha, &b_beta = keep ? l.g_beta : a.beta;
+    p.label("dn.qkv"); matmul(p, l.wqkv, a.h, b_mixed, N);
+    p.label("dn.z"); matmul(p, l.wz, a.h, a.z, N);
+    p.label("dn.beta/alpha"); matmul(p, l.wbeta, a.h, b_beta, N); matmul(p, l.walpha, a.h, b_alpha, N);
+    p.label("dn");
+    // These kernels add up the partial results of the products above themselves, the two
+    // gates' included (a few values each; a guess keeps them in buffers of its own, summed).
+    const Parts pm = keep ? Parts{b_mixed, 1, 0} : take_parts(b_mixed), pz = dn_reg ? take_parts(a.z) : Parts{a.z, 1, 0};
+    Parts pal{b_alpha, 1, 0}, pbe{b_beta, 1, 0};
+    if (dn_reg && !keep && !env(Env::DN_GATE_PSUM)) {
+        auto pending = [&](const Buffer &y) -> const PendingSum * { for (const PendingSum &ps : sums_) if (ps.y.handle == y.handle && ps.y.offset == y.offset) return &ps; return nullptr; };
+        const PendingSum *sa = pending(b_alpha), *sb = pending(b_beta);
+        if (sa && sb && sa->segs == sb->segs && sa->stride == sb->stride && sa->segs <= 256) { pal = take_parts(b_alpha); pbe = take_parts(b_beta); }
+    }
+    flush_sums(p);
+    const bool fuse_hist = N == 1 && d_.dn_conv <= 8;
+    PcDnPrep pp{(uint32_t)(2 * HK), (uint32_t)d_.dn_conv, d_.norm_eps, (uint32_t)C, pm.segs, pm.stride, fuse_hist ? 1u : 0u};
+    p.dispatch(dev_.pipeline("dn_prep", {(uint32_t)S}), {R(pm.buf), fuse_hist ? W(l.hist) : R(l.hist), R(l.conv_w), W(b_qkv)}, &pp, sizeof pp, C / S, N);
+    if (!fuse_hist) {
+        PcDnHist ph{(uint32_t)C, (uint32_t)(d_.dn_conv - 1), N, pm.segs, pm.stride};
+        p.dispatch(dev_.pipeline("dn_hist"), {R(pm.buf), W(l.hist)}, &ph, sizeof ph, (C + 63) / 64);
+    }
+    // State update, read-out, and the gated per-head norm of the read-out, in one step.
+    if (dn_reg) {
+        // The state stays in registers for the whole batch; the read-out's norm is a separate, parallel step.
+        struct { uint32_t hk, n_tokens, hv_total, c_total, g_segs, g_stride; } ps{(uint32_t)HK, N, (uint32_t)HV, (uint32_t)C, pal.segs, pal.stride};
+        p.dispatch(dev_.pipeline("dn_step"), {R(b_qkv), R(pal.buf), R(pbe.buf), R(l.dt), R(l.a), W(l.state), W(a.dn_o)}, &ps, sizeof ps, 4 * HV);
+        struct { uint32_t hv_total; float eps; uint32_t segs, stride, flags; } pn{(uint32_t)HV, d_.norm_eps, pz.segs, pz.stride, halves ? 1u : 0u};
+        p.dispatch(dev_.pipeline("dn_norm", {(uint32_t)S}), {R(a.dn_o), R(l.ssm_norm), R(pz.buf), W(a.dn_on.v), W(a.dn_on.s), W(halves ? a.dn_on.h : dummy_)}, &pn, sizeof pn, HV, N);
+    } else {
+        PcDnUpdate pu{(uint32_t)HK, (uint32_t)S, N, (uint32_t)HV, (uint32_t)C, d_.norm_eps};
+        p.dispatch(dev_.pipeline("dn_update", {(uint32_t)S}), {R(a.qkv), R(a.alpha), R(a.beta), R(l.dt), R(l.a), W(l.state), W(a.dn_on.v), R(l.ssm_norm), R(a.z), W(a.dn_on.s)}, &pu, sizeof pu, HV);
+    }
+    if (halves && !dn_reg) to_half(p, a.dn_on, HV * S, n16);
+    p.label("dn.out"); matmul(p, l.ssm_out, a.dn_on, a.a, N);
+}
+
+// An attention layer: query, key and value products, keys and values into the cache, scores,
+// softmax and value sums for every query of the batch, and the output projection into act_.a.
+void GpuModel::record_attention(Pass &pass, Layer &l) {
+    Program &p = pass.p;
+    const uint32_t N = pass.N;
+    Act &a = act_;
+    const bool halves = pass.halves;
+    const uint64_t n16 = pass.n16;
+    const uint32_t attn_subs = pass.attn_subs;
+    const int hd = d_.head_dim, nh = d_.n_head, nkv = d_.n_head_kv, qw = d_.q_has_gate ? 2 * hd : hd;
+    const uint32_t G = (uint32_t)(nh / nkv);
+    // One query: the kernels that read the caches in waves of 64 like the single-token matrix
+    // kernels (0 of 15 runs deviated with them at 64; deep in a context a token is 0.5 ms faster).
+    const uint32_t wq = N == 1 ? wave_single() : 0;
+    const Pipeline *p_soft = dev_.pipeline("attn_soft", {}, wq);
+    // A single query has kernels of its own, whose weights and query come through the scalar path.
+    const std::string one = N == 1 && !env(Env::ATTN_OLD) ? "1" : "", k8 = kv8_ ? "_kv8" : "";
+    const Pipeline *p_score = dev_.pipeline("attn_score" + one + k8, {G}, wq);
+    const Pipeline *p_vsum = dev_.pipeline("attn_vsum" + one + k8, {(uint32_t)(kv8_ ? hd / 4 : hd / 2), G}, wq);
+    const Pipeline *p_combine = dev_.pipeline("attn_combine", {(uint32_t)hd});
+    const Pipeline *p_prep = dev_.pipeline(kv8_ ? "attn_prep_kv8" : "attn_prep", {(uint32_t)hd});
+    p.label("attn.q"); matmul(p, l.wq, a.h, a.qfull, N);
+    p.label("attn.k/v"); matmul(p, l.wk, a.h, a.kraw, N); matmul(p, l.wv, a.h, a.vraw, N);
+    p.label("attn");
+    flush_sums(p);
+    PcAttnPrep pp{(uint32_t)hd, (uint32_t)nh, (uint32_t)nkv, (uint32_t)qw, (uint32_t)d_.rope_dim,
+                  (l.has_qk_norm ? 1u : 0u) | (d_.q_has_gate ? 2u : 0u) | (d_.rope_half_split ? 4u : 0u), d_.norm_eps, stride_, page_shift_};
+    p.dispatch(p_prep, {R(a.qfull), R(a.kraw), R(a.vraw), R(l.has_qk_norm ? l.qk_norm : dummy_), R(ctl_), W(a.q), W(a.gate), W(l.kc), W(l.vc), R(pt_)}, &pp, sizeof pp, std::max(nh, nkv), N);
+    // All keys and values of the batch are in the cache now; each query attends up to its own position.
+    const bool attn_w = attn_wmma_ && N >= wmma_min_;
+    if (attn_w) { struct { uint32_t n, row; } pq{(uint32_t)(n16 * nh * hd), 0}; p.dispatch(dev_.pipeline("to_f16"), {R(a.q), W(a.qh)}, &pq, sizeof pq, (pq.n / 2 + 63) / 64); }
+    for (uint32_t sub = 0; attn_w && sub < (attn_subs ? attn_subs : (N + k_attn_tile - 1) / k_attn_tile); sub++) {
+        // Scores and value sums as matrix products on the matrix instructions. How many
+        // queries a sub-batch takes depends on the position (eval_batch fills in sub_ and
+        // the workgroup counts): all of them near the start of a context, 16 at its end.
+        struct { uint32_t hd, stride, nh, page_shift, sub; } ps{(uint32_t)hd, stride_, (uint32_t)nh, page_shift_, sub};
+        p.dispatch_indirect(dev_.pipeline(kv8_ ? "attn_score_w_kv8" : "attn_score_w", {G}, 32), {R(a.qh), R(l.kc), R(ctl_), W(a.scores), R(pt_), R(sub_)}, &ps, sizeof ps, ind2_.sub(64ull * sub, 12));
+        struct { uint32_t nh; float scale; uint32_t sub; } pf{(uint32_t)nh, 1.0f / std::sqrt((float)hd), sub};
+        p.dispatch_indirect(dev_.pipeline("attn_soft_h"), {R(ctl_), R(a.scores), W(a.zsum), W(a.sh), R(sub_)}, &pf, sizeof pf, ind2_.sub(64ull * sub + 32, 12));
+        struct { uint32_t hd, nh, nkv, seg, sub; } pv{(uint32_t)hd, (uint32_t)nh, (uint32_t)nkv, page_, sub};
+        p.dispatch_indirect(dev_.pipeline(kv8_ ? "attn_vsum_w_kv8" : "attn_vsum_w", {G, k_attn_hpw}, 32), {R(l.vc), R(a.sh), R(ctl_), W(a.part), R(pt_), R(sub_)}, &pv, sizeof pv, ind2_.sub(64ull * sub + 16, 12));
+        PcCombine pcb{(uint32_t)hd, (uint32_t)nh, page_, d_.q_has_gate ? 1u : 0u, 0, sub, 0};
+        p.dispatch_indirect(dev_.pipeline("attn_combine_h", {(uint32_t)hd}), {R(a.part), R(a.zsum), R(a.gate), R(ctl_), W(a.mix.v), W(a.mix.s), W(a.mix.h), R(sub_)}, &pcb, sizeof pcb, ind2_.sub(64ull * sub + 48, 12));
+    }
+    for (uint32_t q0 = 0, sub = 0; !attn_w && q0 < N; q0 += q_batch_, sub++) {
+        uint32_t nb = std::min<uint32_t>(q_batch_, N - q0);
+        PcScore ps{(uint32_t)hd, stride_, stride_, 1.0f / std::sqrt((float)hd), (uint32_t)nh, q0, page_shift_};
+        p.dispatch_indirect(p_score, {R(a.q), R(l.kc), R(ctl_), W(a.scores), R(pt_)}, &ps, sizeof ps, ind_.sub(32ull * sub, 12));
+        PcSoft pf{stride_, (uint32_t)nh, q0};
+        p.dispatch(p_soft, {R(ctl_), W(a.scores), W(a.zsum)}, &pf, sizeof pf, nh, nb);
+        PcVsum pv{(uint32_t)hd, (uint32_t)nh, (uint32_t)nkv, stride_, page_, part_stride_, q0};
+        // Stress aid: GFX_VSUM_REPEAT=n runs this step n times (see the note on scalar loads in attn_vsum.comp).
+        for (int rep = 0, reps = env(Env::VSUM_REPEAT) ? atoi(env(Env::VSUM_REPEAT)) : 1; rep < reps; rep++)
+            p.dispatch_indirect(p_vsum, {R(l.vc), R(a.scores), R(ctl_), W(a.part), R(pt_)}, &pv, sizeof pv, ind_.sub(32ull * sub + 16, 12));
+        PcCombine pcb{(uint32_t)hd, (uint32_t)nh, page_, d_.q_has_gate ? 1u : 0u, part_stride_, q0, 0};
+        p.dispatch(p_combine, {R(a.part), R(a.zsum), R(a.gate), R(ctl_), W(a.mix.v), W(a.mix.s)}, &pcb, sizeof pcb, nh, nb);
+    }
+    if (halves && !attn_w) to_half(p, a.mix, nh * hd, n16);
+    p.label("attn.o"); matmul(p, l.wo, a.mix, a.a, N);
+}
+
+// The feed-forward part of a layer: normalisation, gate and up products with the activation,
+// and the down projection into act_.a.
+void GpuModel::record_ffn(Pass &pass, Layer &l) {
+    Program &p = pass.p;
+    const uint32_t N = pass.N;
+    Act &a = act_;
+    const bool halves = pass.halves;
+    const uint64_t n16 = pass.n16;
+    const int n = d_.n_embd;
+    p.label("norm");
+    if (!record_norm(pass, a.x, a.a, l.ffn_norm, Buffer{}, a.h, n, N, halves) && halves) to_half(p, a.h, n, n16);
+    p.label("ffn.gate+up");
+    // The activation adds up the products' partial results itself, and writes what the down
+    // projection reads: half precision for the matrix-instruction kernels (whole tiles of
+    // tokens, as those read them), else single precision with its block sums.
+    const bool act_half = halves && use_wmma(l.ffn_down, N);
+    auto activation = [&](const Buffer &g, const Buffer &u, bool paired) {
+        if (d_.n_ff % 16 != 0) {
+            uint32_t nff = N * d_.n_ff;
+            flush_sums(p);
+            p.dispatch(dev_.pipeline(paired ? "swiglu_pair" : "swiglu"), {R(g), R(paired ? dummy_ : u), W(a.act.v), W(a.act.s)}, &nff, sizeof nff, (nff / 16 + 63) / 64);
+            if (halves) to_half(p, a.act, d_.n_ff, n16);
+            return;
+        }
+        const Parts pg = take_parts(g), pu = paired ? Parts{dummy_, 1, 0} : take_parts(u);
+        struct { uint32_t n, flags, g_segs, g_stride, u_segs, u_stride, row; } pc{(uint32_t)((act_half ? n16 : N) * d_.n_ff), act_half ? 2u : 1u, pg.segs, pg.stride, pu.segs, pu.stride, (uint32_t)d_.n_ff};
+        p.dispatch(dev_.pipeline(paired ? "act_pair" : "act"), {R(pg.buf), R(pu.buf), W(act_half ? dummy_ : a.act.v), W(act_half ? dummy_ : a.act.s), W(act_half ? a.act.h : dummy_)}, &pc, sizeof pc,
+                   (pc.n / 16 + 63) / 64);
+        if (halves && !act_half) to_half(p, a.act, d_.n_ff, n16);
+    };
+    if (l.ffn_gu.chunks.empty()) {
+        matmul(p, l.ffn_gate, a.h, a.g, N); matmul(p, l.ffn_up, a.h, a.u, N);
+        activation(a.g, a.u, false);
+    } else if (N == 1) {
+        // Gate, up and the activation in one kernel.
+        const Matrix &m = l.ffn_gu;
+        uint32_t row0 = 0;
+        for (size_t c = 0; c < m.chunks.size(); c++) {
+            Buffer table = dummy_;
+            if (m.fmt->needs_table) for (auto &t : tables_) if (t.first == m.fmt->type) table = t.second;
+            PcMatvecQ pc{m.n_in / m.fmt->sb_cols, m.stride(c), m.chunk_rows[c], row0, 0};
+            p.dispatch(dev_.pipeline(std::string("pair") + (m.fmt->kernel + 6), {}, wave_single()), {R(m.chunks[c]), R(a.h.v), R(a.h.s), W(a.act.v), R(dummy_), R(table), R(dummy_), W(a.act.s)}, &pc, sizeof pc,
+                       (m.chunk_rows[c] + 63) / 64);
+            row0 += m.chunk_rows[c];
+        }
+    } else {
+        matmul(p, l.ffn_gu, a.h, a.gu, N);
+        activation(a.gu, dummy_, true);
+    }
+    p.label("ffn.down"); matmul(p, l.ffn_down, a.act, a.a, N);
+}
+
+// The logits: of every token (a guess), of none (a batch in the middle of a prompt), or of the last.
+void GpuModel::record_output(Pass &pass, bool no_logits) {
+    Program &p = pass.p;
+    const uint32_t N = pass.N;
+    Act &a = act_;
+    const bool all_logits = pass.all_logits;
+    const int n = d_.n_embd;
+    p.label("output");
+    if (all_logits) {
+        // One read of the output projection for all tokens (the portable batched kernels: a guess is a few tokens).
+        record_norm(pass, a.x, a.a, output_norm_, Buffer{}, a.h, n, N);
+        matmul(p, output_, a.h, logits_all_, N);
+        flush_sums(p);
+        p.copy(logits_all_.sub(0, 4ull * N * d_.n_vocab), logits_all_host_.sub(0, 4ull * N * d_.n_vocab));
+    } else if (no_logits) {
+        // A batch in the middle of a prompt: nobody reads its logits, and the output projection is a
+        // gigabyte to read (1.4 ms on a 7900 XTX, a twentieth of a batch of 4 tokens).
+        flush_sums(p);
+    } else {
+        // Only the last token's logits are needed.
+        const uint64_t last = 4ull * (N - 1) * n;
+        record_norm(pass, a.x.sub(last, 4ull * n), a.a.sub(last, 4ull * n), output_norm_, Buffer{}, a.h_last, n, 1);
+        matmul(p, output_, a.h_last, a.logits, 1);
+        flush_sums(p);
+        p.copy(a.logits, logits_host_);
+    }
+}
+
+size_t GpuModel::dispatches_per_token() const { return programs_.at(1)->n_dispatches(); }
+
+size_t GpuModel::barriers_per_token() const { return programs_.at(1)->n_barriers(); }
+
+}  // namespace gfx
