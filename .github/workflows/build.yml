@@ -12,12 +12,18 @@ concurrency:
   group: build-${{ github.ref }}
   cancel-in-progress: true
 
+# The runners have no GPU and no model files. What runs here: the build with both compilers and
+# warnings as errors, every kernel's compilation to SPIR-V, the unit tests, the weight decoders
+# against the gguf package and the kernels against the scalar decoder on generated blocks (on
+# Mesa's CPU Vulkan driver), the same under sanitizers, and a short fuzzing of the two parsers
+# that read untrusted input. The comparisons of whole models against the CPU reference and the
+# speeds are measured on the card (docs/verification.md).
+
+env:
+  PACKAGES: cmake ninja-build libvulkan-dev glslang-tools mesa-vulkan-drivers clang python3-venv
+
 jobs:
   build:
-    # Builds the engine and compiles every compute kernel to SPIR-V, with both compilers, and
-    # starts the binary on Mesa's CPU Vulkan driver. The runners have no GPU and no model files:
-    # the comparisons against the CPU reference and the speeds are measured on the card
-    # (docs/verification.md).
     runs-on: ubuntu-24.04
     strategy:
       fail-fast: false
@@ -28,12 +34,68 @@ jobs:
       - name: Install the build requirements
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends cmake ninja-build libvulkan-dev glslang-tools mesa-vulkan-drivers clang
+          sudo apt-get install -y --no-install-recommends $PACKAGES
       - name: Configure
         run: cmake -S . -B build -G Ninja -DCMAKE_CXX_COMPILER=${{ matrix.cxx }} -DGFX_NATIVE=OFF -DGFX_WERROR=ON
       - name: Build
         run: cmake --build build
+      - name: Unit tests
+        run: ctest --test-dir build --output-on-failure
       - name: Start it on the CPU driver
         run: |
           build/gfxi devices
           build/gfxi switches
+      - name: Weight decoders against the gguf package
+        run: |
+          python3 -m venv venv
+          venv/bin/pip install --quiet gguf numpy
+          venv/bin/python tests/make_samples.py samples
+          raw=(); for f in samples/q_*.bin; do t=${f##*q_}; raw+=(--raw "${t%.bin}:$f"); done
+          venv/bin/python tests/test_quant.py build/gfxi "${raw[@]}"
+      - name: Kernels against the scalar decoder, on the CPU driver
+        run: |
+          for t in 12 13 14 8 23 20; do
+            echo "--- format $t"
+            build/gfxi test-matvec $t samples/q_$t.bin 5120
+          done
+
+  sanitizers:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v5
+      - name: Install the build requirements
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends $PACKAGES
+      - name: Build with the address and undefined-behaviour sanitizers
+        run: |
+          cmake -S . -B build -G Ninja -DCMAKE_CXX_COMPILER=clang++ -DGFX_NATIVE=OFF -DGFX_SANITIZE=address,undefined
+          cmake --build build
+      - name: Unit tests
+        run: ctest --test-dir build --output-on-failure
+      - name: Weight decoders against the gguf package
+        env:
+          ASAN_OPTIONS: detect_leaks=0
+        run: |
+          python3 -m venv venv
+          venv/bin/pip install --quiet gguf numpy
+          venv/bin/python tests/make_samples.py samples 16
+          raw=(); for f in samples/q_*.bin; do t=${f##*q_}; raw+=(--raw "${t%.bin}:$f"); done
+          venv/bin/python tests/test_quant.py build/gfxi "${raw[@]}"
+
+  fuzz:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v5
+      - name: Install the build requirements
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends $PACKAGES
+      - name: Build the fuzz targets
+        run: |
+          cmake -S . -B build -G Ninja -DCMAKE_CXX_COMPILER=clang++ -DGFX_NATIVE=OFF -DGFX_FUZZ=ON
+          cmake --build build --target fuzz_json fuzz_gguf
+      - name: The JSON parser, one minute
+        run: build/fuzz_json -max_total_time=60 -max_len=4096
+      - name: The GGUF reader, one minute
+        run: build/fuzz_gguf -max_total_time=60 -max_len=8192

@@ -8,6 +8,12 @@ if(NOT CMAKE_BUILD_TYPE)
   set(CMAKE_BUILD_TYPE Release)
 endif()
 add_compile_options(-Wall -Wextra -Wno-unused-parameter -Wno-missing-field-initializers)
+# For example -DGFX_SANITIZE=address,undefined (the CI does).
+set(GFX_SANITIZE "" CACHE STRING "Sanitizers to build with, as -fsanitize= takes them")
+if(GFX_SANITIZE)
+  add_compile_options(-fsanitize=${GFX_SANITIZE} -fno-sanitize-recover=undefined -fno-omit-frame-pointer -g)
+  add_link_options(-fsanitize=${GFX_SANITIZE})
+endif()
 option(GFX_WERROR "Treat compiler warnings as errors (the CI builds do)" OFF)
 if(GFX_WERROR)
   add_compile_options(-Werror)
@@ -159,3 +165,23 @@ add_executable(gfxi
   src/tools/verify.cpp
   src/tools/bench.cpp)
 target_link_libraries(gfxi PRIVATE gfxserver)
+
+# Tests that need neither a model nor a GPU. The others are run by tests/run_tests.sh.
+include(CTest)
+if(BUILD_TESTING)
+  add_executable(gfx_unit tests/unit.cpp)
+  target_link_libraries(gfx_unit PRIVATE gfxcore)
+  add_test(NAME unit COMMAND gfx_unit)
+endif()
+
+# The fuzz targets of the parsers that read untrusted input (Clang's libFuzzer; run one with
+# build/fuzz_json -max_total_time=60).
+option(GFX_FUZZ "Build the fuzz targets (needs Clang)" OFF)
+if(GFX_FUZZ)
+  foreach(target json gguf)
+    add_executable(fuzz_${target} tests/fuzz/fuzz_${target}.cpp src/core/json.cpp src/core/gguf.cpp)
+    target_include_directories(fuzz_${target} PRIVATE src)
+    target_compile_options(fuzz_${target} PRIVATE -g -O1 -fsanitize=fuzzer,address,undefined -fno-sanitize-recover=undefined)
+    target_link_options(fuzz_${target} PRIVATE -fsanitize=fuzzer,address,undefined)
+  endforeach()
+endif()

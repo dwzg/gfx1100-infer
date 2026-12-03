@@ -101,8 +101,22 @@ With Qwen 3.8 27B `UD-Q4_K_XL`, and Inkling 2 Mini `UD-Q4_K_M` where a row says 
 
 ## Running the tests
 
-Every push is built by GitHub Actions with GCC and Clang (`.github/workflows/build.yml`), which
-also compiles every kernel to SPIR-V and starts the binary on Mesa's CPU driver. The runners
-have no GPU and no model files, so nothing below runs there.
+`tests/run_tests.sh <models-dir> [python]` runs the suite that needs model files and a device.
 
-`tests/run_tests.sh <models-dir> [python]` runs the suite.
+Without either (`ctest --test-dir build`, and what GitHub Actions runs on every push,
+`.github/workflows/build.yml`):
+
+| Check | Against | Where |
+|---|---|---|
+| Build with GCC and Clang, warnings as errors; every kernel compiled to SPIR-V | | CI |
+| Unit tests: the JSON value, the lookup of guesses, the tables of switches and weight formats (`tests/unit.cpp`, 902 checks) | Expected values | CTest, CI |
+| Weight decoders of 13 formats on generated blocks (`tests/make_samples.py`, `tests/test_quant.py --raw`) | `gguf` Python package | CI: bit-identical |
+| Matrix kernels of six formats on the same blocks (`gfxi test-matvec`) | Scalar decoder | CI, on Mesa's CPU Vulkan driver |
+| The unit tests and the decoders again, built with the address and undefined-behaviour sanitizers (`-DGFX_SANITIZE=address,undefined`) | | CI |
+| Fuzzing of the JSON parser and the GGUF reader, the two parsers of untrusted input (`-DGFX_FUZZ=ON`, `tests/fuzz/`), one minute each | No crash, no sanitizer report | CI |
+
+The first fuzzing of the GGUF reader found two defects, both fixed: a metadata number outside
+the range of a 64-bit integer was converted to one (undefined behaviour), and header counts
+were believed up to 16 million entries before anything checked them against the file's size (a
+2 GB allocation from a 40-byte file). The unit tests found that the JSON parser took numbers
+with leading zeros.

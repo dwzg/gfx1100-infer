@@ -1,0 +1,126 @@
+// Unit tests of the parts that need neither a model nor a GPU: the JSON value, the lookup of
+// guesses, and the weight decoders' block sizes. Run by CTest (`ctest --test-dir build`).
+#include <cmath>
+#include <cstdio>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+#include "core/env.h"
+#include "core/json.h"
+#include "core/lookup.h"
+#include "core/gguf.h"
+
+using namespace gfx;
+
+namespace {
+
+int g_failed = 0, g_checked = 0;
+void check(bool ok, const char *what, int line) {
+    g_checked++;
+    if (!ok) { g_failed++; fprintf(stderr, "FAILED line %d: %s\n", line, what); }
+}
+#define CHECK(cond) check((cond), #cond, __LINE__)
+
+bool parse_fails(const char *text) {
+    try { Json::parse(text); } catch (const std::runtime_error &) { return true; }
+    return false;
+}
+
+void test_json() {
+    // A document comes back the way it went in: key order and number spelling are kept.
+    const std::string doc = R"({"b":1,"a":[1.50,true,null,"x\ny"],"n":-0.0,"big":12345678901234567890})";
+    CHECK(Json::parse(doc).dump() == doc);
+    CHECK(Json::parse(" { \"k\" : [ 1 , 2 ] } ").dump() == R"({"k":[1,2]})");
+    CHECK(Json::parse(R"({"k":[1,2]})").dump(true) == R"({"k": [1, 2]})");
+    CHECK(Json::parse(R"({"b":1,"a":{"d":1,"c":2}})").dump_sorted() == R"({"a":{"c":2,"d":1},"b":1})");
+
+    const Json j = Json::parse(R"({"s":"text","i":42,"f":2.5,"t":true,"a":[1,2,3],"o":{"x":null}})");
+    CHECK(j.is_object() && j.members().size() == 6);
+    CHECK(j["s"].str() == "text" && j["i"].integer() == 42 && j["f"].number() == 2.5 && j["t"].boolean());
+    CHECK(j["a"].items().size() == 3 && j["a"].items()[2].integer() == 3);
+    CHECK(j["o"]["x"].is_null() && j.has("o") && !j.has("missing"));
+    // Lenient readers: a missing member or another type gives the default.
+    CHECK(j["missing"].is_null() && j["missing"].str().empty() && j["s"].integer(7) == 7 && j["i"].str().empty());
+
+    // Escapes, both ways.
+    CHECK(Json::parse(R"("a\"b\\c\/d\u0041\u00e9\ud83d\ude00")").str() == "a\"b\\c/dA\xC3\xA9\xF0\x9F\x98\x80");
+    std::string quoted;
+    json_quote(quoted, "tab\there \"quoted\" \x01");
+    CHECK(Json::parse(quoted).str() == "tab\there \"quoted\" \x01");
+    quoted.clear();
+    json_quote(quoted, "bad \xFF byte");   // not UTF-8: replaced, and still a valid document
+    CHECK(Json::parse(quoted).str() == "bad \xEF\xBF\xBD byte");
+
+    // Building.
+    Json o = Json::object();
+    o.set("n", 1).set("list", Json::array().push(1).push("two"));
+    o.set("n", 2);   // replaces
+    CHECK(o.dump() == R"({"n":2,"list":[1,"two"]})");
+
+    for (const char *bad : {"", "{", "[1,]", "{\"a\":}", "{\"a\" 1}", "tru", "\"unterminated", "[1 2]", "{} x", "\"\\u12\"", "01"}) CHECK(parse_fails(bad));
+}
+
+void test_lookup() {
+    // A passage that occurred before is guessed once its first tokens recur, and followed on.
+    Lookup lk(4);
+    std::vector<int32_t> passage;
+    for (int32_t t = 100; t < 140; t++) passage.push_back(t);
+    for (int32_t t : passage) lk.push(t);
+    for (int32_t t = 500; t < 520; t++) lk.push(t);   // something else in between
+    int32_t out[16];
+    // The passage begins again: nothing to go by for the first three tokens (min_match is 4).
+    for (int i = 0; i < 3; i++) { CHECK(lk.guess(passage[i], out, 16) == 0); lk.push(passage[i]); }
+    int n = lk.guess(passage[3], out, 16);
+    CHECK(n == 16);
+    bool follows = true;
+    for (int i = 0; i < n; i++) follows = follows && out[i] == passage[4 + i];
+    CHECK(follows);
+    // All of it was right: the passage is followed without a new match.
+    lk.push(passage[3]);
+    for (int i = 0; i < 15; i++) lk.push(out[i]);
+    lk.result(16, 16);
+    n = lk.guess(out[15], out, 8);
+    CHECK(n == 8 && out[0] == passage[20]);
+    // Text with nothing to copy gives no guess.
+    Lookup fresh(4);
+    for (int32_t t = 0; t < 50; t++) fresh.push(t);
+    CHECK(fresh.guess(50, out, 16) == 0);
+    // The number of tokens asked for is respected.
+    Lookup small(2);
+    for (int32_t t : {1, 2, 3, 4, 5, 1}) small.push(t);
+    CHECK(small.guess(2, out, 2) == 2 && out[0] == 3 && out[1] == 4);
+}
+
+void test_env() {
+    // Every switch has a name, a kind and a description, and no name twice.
+    for (int a = 0; a < (int)Env::count_; a++) {
+        const EnvSwitch &s = env_switch((Env)a);
+        CHECK(std::string(s.name).rfind("GFX_", 0) == 0 && s.kind[0] && s.doc[0]);
+        for (int b = 0; b < a; b++) CHECK(std::string(s.name) != env_switch((Env)b).name);
+    }
+}
+
+void test_quant_types() {
+    // Block sizes of the weight formats, as the GGUF format defines them.
+    struct { uint32_t type; const char *name; uint32_t elems, bytes; } want[] = {
+        {2, "Q4_0", 32, 18}, {8, "Q8_0", 32, 34}, {11, "Q3_K", 256, 110}, {12, "Q4_K", 256, 144}, {13, "Q5_K", 256, 176},
+        {14, "Q6_K", 256, 210}, {20, "IQ4_NL", 32, 18}, {23, "IQ4_XS", 256, 136},
+    };
+    for (const auto &w : want) {
+        const TypeInfo *t = type_info(w.type);
+        CHECK(t && std::string(t->name) == w.name && t->block_elems == w.elems && t->block_bytes == w.bytes);
+    }
+    CHECK(type_info(9999) == nullptr);
+}
+
+}  // namespace
+
+int main() {
+    test_json();
+    test_lookup();
+    test_env();
+    test_quant_types();
+    printf("%d checks, %d failed\n", g_checked, g_failed);
+    return g_failed ? 1 : 0;
+}

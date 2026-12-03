@@ -103,6 +103,7 @@ struct Parser {
             size_t b = p;
             if (t[p] == '-') p++;
             if (p >= t.size() || t[p] < '0' || t[p] > '9') fail("bad number");
+            if (t[p] == '0' && p + 1 < t.size() && t[p + 1] >= '0' && t[p + 1] <= '9') fail("bad number");   // no leading zeros
             while (p < t.size() && t[p] >= '0' && t[p] <= '9') p++;
             if (p < t.size() && t[p] == '.') { p++; if (p >= t.size() || t[p] < '0' || t[p] > '9') fail("bad number"); while (p < t.size() && t[p] >= '0' && t[p] <= '9') p++; }
             if (p < t.size() && (t[p] == 'e' || t[p] == 'E')) {

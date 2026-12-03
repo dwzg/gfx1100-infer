@@ -35,6 +35,15 @@ const TypeInfo *type_info(uint32_t type) {
 
 static const uint32_t k_meta_size[] = {1, 1, 2, 2, 4, 4, 4, 1, 0, 0, 8, 8, 8};
 
+// A floating-point metadata value as an integer: a file may hold any bit pattern, and converting
+// a value outside the integer's range (or not a number) is undefined, so it is clamped.
+static int64_t to_i64(double v) {
+    if (!(v == v)) return 0;
+    if (v >= 9223372036854775807.0) return INT64_MAX;
+    if (v <= -9223372036854775808.0) return INT64_MIN;
+    return (int64_t)v;
+}
+
 static double load_num(const uint8_t *p, MetaType t, int64_t *iout) {
     double f = 0; int64_t i = 0;
     switch (t) {
@@ -44,18 +53,18 @@ static double load_num(const uint8_t *p, MetaType t, int64_t *iout) {
         case M_I16: { int16_t v; memcpy(&v, p, 2); i = v; f = (double)i; break; }
         case M_U32: { uint32_t v; memcpy(&v, p, 4); i = v; f = (double)i; break; }
         case M_I32: { int32_t v; memcpy(&v, p, 4); i = v; f = (double)i; break; }
-        case M_F32: { float v; memcpy(&v, p, 4); f = v; i = (int64_t)v; break; }
+        case M_F32: { float v; memcpy(&v, p, 4); f = v; i = to_i64(v); break; }
         case M_BOOL: i = *p != 0; f = (double)i; break;
         case M_U64: { uint64_t v; memcpy(&v, p, 8); i = (int64_t)v; f = (double)v; break; }
         case M_I64: { int64_t v; memcpy(&v, p, 8); i = v; f = (double)v; break; }
-        case M_F64: { double v; memcpy(&v, p, 8); f = v; i = (int64_t)v; break; }
+        case M_F64: { double v; memcpy(&v, p, 8); f = v; i = to_i64(v); break; }
         default: break;
     }
     if (iout) *iout = i;
     return f;
 }
 
-int64_t MetaValue::as_int() const { return (type == M_F32 || type == M_F64) ? (int64_t)f : i; }
+int64_t MetaValue::as_int() const { return (type == M_F32 || type == M_F64) ? to_i64(f) : i; }
 double MetaValue::as_float() const { return (type == M_F32 || type == M_F64) ? f : (double)i; }
 int64_t MetaValue::arr_int(uint64_t idx) const {
     if (type != M_ARR || idx >= count || !raw) throw std::runtime_error("gguf: bad array access");
@@ -99,6 +108,9 @@ void GGUF::open(const std::string &path, bool allow_truncated) {
     if (version < 2 || version > 3) throw std::runtime_error("unsupported GGUF version " + std::to_string(version));
     uint64_t n_tensors = c.rd<uint64_t>(), n_kv = c.rd<uint64_t>();
     if (n_tensors > (1u << 24) || n_kv > (1u << 24)) throw std::runtime_error("gguf: implausible header counts");
+    // A key-value pair is at least 12 bytes of the file and a tensor's description 24: counts the
+    // file cannot hold are refused before anything is allocated for them.
+    if (n_kv > map_size_ / 12 || n_tensors > map_size_ / 24) throw std::runtime_error("gguf: header counts larger than the file");
 
     meta.reserve(n_kv);
     for (uint64_t k = 0; k < n_kv; k++) {
