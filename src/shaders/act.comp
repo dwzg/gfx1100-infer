@@ -18,7 +18,7 @@ layout(binding = 3) writeonly buffer BYS { float ys[]; };
 layout(binding = 4) writeonly buffer BYH { uvec4 yh[]; };   // eight halves per element
 layout(push_constant) uniform PC { uint n; uint flags; uint g_segs; uint g_stride; uint u_segs; uint u_stride; uint row; } pc;   // row: elements per token
 vec4 silu4(vec4 x) { return x / (1.0 + exp(-x)); }
-uvec2 halves(vec4 v) { v = clamp(v, vec4(-65504.0), vec4(65504.0)); return uvec2(packHalf2x16(v.xy), packHalf2x16(v.zw)); }
+#include "half.glsl"
 void main() {
     uint blk = gl_GlobalInvocationID.x;
     if (16u * blk >= pc.n) return;

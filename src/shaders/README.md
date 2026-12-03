@@ -1,0 +1,85 @@
+# The compute kernels
+
+Each `.comp` file is one kernel source; `CMakeLists.txt` builds one or more kernels from it by
+setting preprocessor symbols (`gfx_shader(<kernel> <file> <symbols...>)`). The head of every
+file says what the kernel computes, what its bindings and push constants are, and what was
+measured to decide how it is written. `gfxi kernels <name> --code` prints the machine code the
+driver generates for a kernel on this device.
+
+Includes: `common.glsl` (extensions, activation functions), `coopmat.glsl` (the matrix
+instructions), `half.glsl` (half-precision packing), `kv8_quantise.glsl` (the 8-bit cache's
+quantiser), and, for `matvec_q.comp`, `matvec_acc.glsl` and `matvec_formats.glsl`.
+
+## Matrix products
+
+| File | Kernels | |
+|---|---|---|
+| `matvec_q.comp` | `matvec_<fmt>` | A quantised matrix times one vector, one lane per row. For each of 14 weight formats |
+| | `pair_<fmt>` | The same for the fused gate and up matrices, with the activation applied |
+| | `matmat<T>_<fmt>`, T = 2 to 8, 16 | Times a tile of T tokens (the portable batched kernels) |
+| | `matmat<T>_r2_<fmt>` | The same with two rows per lane (Q4_K, Q5_K, Q6_K, Q8_0, IQ4_XS) |
+| | `wmma_<fmt>`, `wmmaemu_<fmt>` | Times up to 128 tokens on the matrix instructions; emulated with plain arithmetic for testing |
+| | `expert_<fmt>`, `expertpair_<fmt>` | One expert of a mixture, one (token, expert) pair per workgroup (Inkling, single token) |
+| | `xtile_<fmt>`, `xtile8_`, `xtile4_` | One expert times a tile of 16, 8 or 4 of the pairs that chose it (Inkling, batches) |
+| | `xw_<fmt>` | One expert times up to 128 of its pairs on the matrix instructions |
+| `matvec_f16.comp`, `matmat_f16.comp` | `matvec_f16`, `matmat_f16`, `matmat2_f16` | Half-precision matrices (formats without a native layout) |
+| `matvec_f32.comp` | `matvec_f32` | A small single-precision matrix, stored four columns to a load (Inkling) |
+| `psum.comp` | `psum` | Adds up the partial results of a product whose columns were split over workgroups |
+| `blocksum.comp` | `blocksum` | Sums of an input over blocks of 16 columns, which the quantised kernels use for the formats' offsets |
+| `to_f16.comp` | `to_f16` | Half-precision copy of a vector, for the matrix-instruction kernels |
+
+## Normalisation and activation
+
+| File | Kernels | |
+|---|---|---|
+| `norm2.comp` | `norm2` | RMS normalisation with block sums; adds up a pending product's parts itself |
+| `norm.comp` | `norm` | The first version, for spans that are not multiples of 16 (and `GFX_NORM_OLD`) |
+| `act.comp` | `act`, `act_pair` | Feed-forward activation silu(g) * u from the products' partial results |
+| `swiglu.comp` | `swiglu`, `swiglu_pair` | The same for widths that are not multiples of 16 |
+
+## Attention
+
+| File | Kernels | |
+|---|---|---|
+| `attn_prep.comp` | `attn_prep`, `attn_prep_kv8` | Normalises and rotates queries and keys, writes keys and values into the cache |
+| `attn_score.comp` | `attn_score`, `attn_score1`, each also `_kv8` | Scores of each query against the cached positions; `1`: a single query through the scalar path |
+| `attn_soft.comp` | `attn_soft`, `attn_soft_h`; `ink_soft`, `ink_soft_h`, `ink_wsoft` | Softmax over a query head's scores; `_h`: half-precision output for the matrix instructions; `ink_`: with Inkling's sink (and position bias), `w`: a sliding window |
+| `attn_vsum.comp` | `attn_vsum`, `attn_vsum1`, `ink_wvsum`, `ink_wvsum1`, each also `_kv8` | Weighted sum of cached values, a page of positions per workgroup |
+| `attn_combine.comp` | `attn_combine`, `attn_combine_h` | Adds the pages' partial sums, applies the gate |
+| `attn_score_w.comp` | `attn_score_w`, `_kv8`, `_ring` | Scores of a batch of queries on the matrix instructions; `_ring`: a sliding-window cache |
+| `attn_vsum_w.comp` | `attn_vsum_w`, `_kv8`, `_ring` | Value sums of a batch on the matrix instructions |
+
+## Delta-net layers
+
+| File | Kernels | |
+|---|---|---|
+| `dn_prep.comp` | `dn_prep` | Convolution over the last projections and normalisation of queries and keys |
+| `dn_hist.comp` | `dn_hist` | Keeps the last projections for the next batch's convolution |
+| `dn_step.comp` | `dn_step` | State update and read-out for a batch, the state in registers |
+| `dn_norm.comp` | `dn_norm` | Normalisation and gate of the read-out, all tokens at once |
+| `dn_update.comp` | `dn_update` | The first version, state in memory (heads that are not 128 wide, and `GFX_DN_OLD`) |
+
+## Inkling
+
+| File | Kernels | |
+|---|---|---|
+| `ink_mix.comp` | `ink_mix` | Attention over the depth: mixes up to five residual streams of a token |
+| `ink_ctl.comp` | `ink_ctl` | Message controller of a looped layer |
+| `ink_conv.comp`, `ink_conv_seq.comp` | `ink_conv`, `ink_conv_seq` | Short causal convolution with a residual: a batch in parallel, a single token in order |
+| `ink_hist.comp` | `ink_hist` | The convolutions' histories after only the kept tokens of a guess |
+| `ink_prep.comp` | `ink_prep`, `ink_prep_kv8` | Prepares queries, keys and values and writes the cache (pages, or a ring for the window layers) |
+| `ink_table.comp` | `ink_table` | The position bias by distance for the tokens of a batch |
+| `ink_score.comp` | `ink_score`, `ink_wscore`, each also `_kv8` | Scores with the position bias; `w`: a sliding window |
+| `ink_wsoft_h.comp` | `ink_wsoft_h` | Softmax of the window layers for a batch on the matrix instructions |
+| `ink_route.comp` | `ink_route` | Expert routing: the router's logits and the choice of experts |
+| `ink_group.comp` | `ink_group` | Sorts a batch's (token, expert) pairs by expert and makes the tile lists |
+| `ink_gather.comp` | `ink_gather` | Copies the experts' inputs by place, in half precision |
+| `ink_act.comp` | `ink_act` | The experts' activation for a batch |
+
+## Measurement
+
+| File | Kernels | |
+|---|---|---|
+| `memread.comp` | `memread` | Reads a buffer with the access pattern of the quantised kernels (`gfxi bench`) |
+| `wmma_peak.comp` | `wmma_peak` | The matrix instruction on tiles in registers: its ceiling |
+| `wsum.comp` | `wsum` | Checksum of a buffer on the card, to verify uploads |

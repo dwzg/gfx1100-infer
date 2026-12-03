@@ -75,17 +75,23 @@ foreach(fmt Q4_K Q5_K Q6_K Q3_K IQ4_XS IQ4_NL Q4_0 Q8_0 NVFP4 IQ3_S IQ3_XXS IQ2_
   gfx_shader(pair_${fmt_lower} matvec_q.comp FMT_${fmt} PAIR)
   gfx_shader(expertpair_${fmt_lower} matvec_q.comp FMT_${fmt} EXPERT PAIR)
 endforeach()
+# Matrix products besides matvec_q.comp
 gfx_shader(blocksum blocksum.comp)
 gfx_shader(psum psum.comp)
-gfx_shader(memread memread.comp)
-gfx_shader(wsum wsum.comp)
-gfx_shader(wmma_peak wmma_peak.comp)
+gfx_shader(matmat_f16 matmat_f16.comp)
+gfx_shader(matmat2_f16 matmat_f16.comp TILE2)
+gfx_shader(to_f16 to_f16.comp)
+gfx_shader(matvec_f32 matvec_f32.comp)
+
+# Normalisation and activation
 gfx_shader(norm norm.comp)
 gfx_shader(norm2 norm2.comp)
 gfx_shader(swiglu swiglu.comp)
 gfx_shader(swiglu_pair swiglu.comp PAIRED)
 gfx_shader(act act.comp)
 gfx_shader(act_pair act.comp PAIRED)
+
+# Attention (src/shaders/README.md says what the symbols select)
 gfx_shader(attn_prep attn_prep.comp)
 gfx_shader(attn_prep_kv8 attn_prep.comp KV8)
 gfx_shader(attn_score attn_score.comp)
@@ -106,17 +112,16 @@ gfx_shader(attn_soft_h attn_soft.comp HALF_OUT)
 gfx_shader(attn_vsum_w attn_vsum_w.comp)
 gfx_shader(attn_vsum_w_kv8 attn_vsum_w.comp KV8)
 gfx_shader(attn_vsum_w_ring attn_vsum_w.comp RING)
-gfx_shader(ink_wsoft_h ink_wsoft_h.comp)
+
+# Delta-net layers
 gfx_shader(dn_prep dn_prep.comp)
 gfx_shader(dn_update dn_update.comp)
 gfx_shader(dn_step dn_step.comp)
 gfx_shader(dn_norm dn_norm.comp)
 gfx_shader(dn_hist dn_hist.comp)
-gfx_shader(matmat_f16 matmat_f16.comp)
-gfx_shader(matmat2_f16 matmat_f16.comp TILE2)
-gfx_shader(to_f16 to_f16.comp)
-# Inkling 2
-gfx_shader(matvec_f32 matvec_f32.comp)
+
+# Inkling
+gfx_shader(ink_wsoft_h ink_wsoft_h.comp)
 gfx_shader(ink_mix ink_mix.comp)
 gfx_shader(ink_ctl ink_ctl.comp)
 gfx_shader(ink_conv ink_conv.comp)
@@ -140,6 +145,11 @@ gfx_shader(ink_wvsum attn_vsum.comp RING)
 gfx_shader(ink_wvsum_kv8 attn_vsum.comp KV8 RING)
 gfx_shader(ink_wvsum1 attn_vsum.comp RING SCALAR_W NP8)
 gfx_shader(ink_wvsum1_kv8 attn_vsum.comp KV8 RING SCALAR_W NP16)
+
+# Measurement
+gfx_shader(memread memread.comp)
+gfx_shader(wsum wsum.comp)
+gfx_shader(wmma_peak wmma_peak.comp)
 gfx_shaders_finish()
 
 add_library(gfxgpu STATIC

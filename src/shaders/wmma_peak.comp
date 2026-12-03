@@ -4,15 +4,11 @@
 // registers into 16 independent accumulators, with no memory access inside the loop. What this
 // reaches with every unit busy is what a matrix kernel can at most approach.
 #include "common.glsl"
-#extension GL_KHR_cooperative_matrix : require
-#extension GL_KHR_memory_scope_semantics : require
-#extension GL_KHR_shader_subgroup_basic : require
+#include "coopmat.glsl"
 layout(local_size_x = 32) in;
 layout(binding = 0) readonly buffer BX { float16_t xh[]; };
 layout(binding = 1) buffer BY { float y[]; };
 layout(push_constant) uniform PC { uint iters; uint n_acc; } pc;
-#define CM(use) coopmat<float16_t, gl_ScopeSubgroup, 16, 16, use>
-#define CMACC coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>
 void main() {
     CM(gl_MatrixUseA) a; CM(gl_MatrixUseB) b0, b1;
     coopMatLoad(a, xh, 0u, 16u, gl_CooperativeMatrixLayoutRowMajor);

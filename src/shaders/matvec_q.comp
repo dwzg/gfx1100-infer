@@ -64,9 +64,7 @@
 // WMMA_EMU replaces only the matrix calls with plain arithmetic, so everything else in that path
 // (decoding into shared memory, tiling, half-precision inputs) can be tested on any device.
 #if defined(WMMA) && !defined(WMMA_EMU)
-#extension GL_KHR_cooperative_matrix : require
-#extension GL_KHR_memory_scope_semantics : require
-#extension GL_KHR_shader_subgroup_basic : require
+#include "coopmat.glsl"
 #endif
 #if defined(WMMA)
 #define WG 32u                     // rows per workgroup = lanes = one wave
@@ -298,10 +296,6 @@ uint g_base;                       // index of word 0 of the current super-block
 #include "matvec_formats.glsl"
 
 #if defined(WMMA)
-#ifndef WMMA_EMU
-#define CM(use) coopmat<float16_t, gl_ScopeSubgroup, 16, 16, use>
-#define CMACC coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>
-#endif
 #define NRT (WG / 16u)             // 16-row tiles per workgroup
 #define PARTS (SB / CHUNK)         // chunks per super-block: 4 for the 256-column formats, 1 for the others
 #define ST4(t) ST(t, 0u) ST(t, 1u) ST(t + 1u, 0u) ST(t + 1u, 1u) ST(t + 2u, 0u) ST(t + 2u, 1u) ST(t + 3u, 0u) ST(t + 3u, 1u)

@@ -84,6 +84,9 @@ what it does, and read with `env(Env::NAME)`.
 
 ## Kernels
 
+`src/shaders/README.md` is the index: every kernel source, the kernels built from it, and what
+they compute.
+
 One source file gives many kernels: `matvec_q.comp` is the product of a quantised matrix with
 one vector, with a tile of 2 to 16 tokens, with two rows per lane, on the matrix instructions,
 for one expert of many, each for fourteen weight formats. The variants are preprocessor

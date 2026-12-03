@@ -11,9 +11,7 @@
 // queries for each of the G query heads that share the key head. The scores are not scaled here
 // (attn_soft.comp, HALF_OUT, does that).
 #include "common.glsl"
-#extension GL_KHR_cooperative_matrix : require
-#extension GL_KHR_memory_scope_semantics : require
-#extension GL_KHR_shader_subgroup_basic : require
+#include "coopmat.glsl"
 layout(local_size_x = 32) in;
 layout(constant_id = 0) const uint G = 1u;       // query heads per key head, at most 8
 layout(binding = 0) readonly buffer BQ { float16_t qh[]; };  // queries, half precision, [query][head][hd]
@@ -34,8 +32,6 @@ shared f16vec4 kbuf[32 * 16];      // [position][64 dimensions], four values per
 #else
 shared uvec2 kbuf[32 * 16];        // [position][64 dimensions], four values per element
 #endif
-#define CM(use) coopmat<float16_t, gl_ScopeSubgroup, 16, 16, use>
-#define CMACC coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>
 void main() {
     // Workgroup (x, y, z): positions 32x .. 32x+31, key head y, queries tq0 + 16z .. +15.
     uvec4 sp = subs[pc.sub];

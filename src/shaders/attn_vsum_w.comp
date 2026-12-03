@@ -8,9 +8,7 @@
 // half precision, and attn_soft.comp (HALF_OUT) writes the weights in half precision, zero from
 // each query's own position to the end of the last tile. attn_combine adds the segments up.
 #include "common.glsl"
-#extension GL_KHR_cooperative_matrix : require
-#extension GL_KHR_memory_scope_semantics : require
-#extension GL_KHR_shader_subgroup_basic : require
+#include "coopmat.glsl"
 layout(local_size_x = 32) in;
 layout(constant_id = 0) const uint G = 1u;       // query heads per value head
 layout(constant_id = 1) const uint HPW = 1u;     // of them per workgroup, at most 4
@@ -29,8 +27,6 @@ layout(binding = 3) writeonly buffer BP { float part[]; };    // [query][segment
 layout(binding = 4) readonly buffer BPT { uint pt[]; };       // page of the cache for each segment (a segment is one page)
 layout(binding = 5) readonly buffer BSB { uvec4 subs[]; };   // per sub-batch: first query, queries, length of a score row, size of a query's partial sums (see attn_score_w.comp)
 layout(push_constant) uniform PC { uint hd; uint nh; uint nkv; uint seg; uint sub; uint window; } pc;   // window: RING only
-#define CM(use) coopmat<float16_t, gl_ScopeSubgroup, 16, 16, use>
-#define CMACC coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>
 void main() {
     // Workgroup (x, y, z): x = ((value head) * groups + group of HPW query heads) * (hd/64) + block of 64 dimensions; segment y; queries tq0 + 16z .. +15.
     uvec4 sp = subs[pc.sub];
