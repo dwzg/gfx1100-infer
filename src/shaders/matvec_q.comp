@@ -423,8 +423,17 @@ float lut(uint c) {
     // IQ4 non-linear levels {-127,-104,-83,-65,-49,-35,-22,-10, 1,13,25,38,53,69,89,113}, biased by +127
     const uint64_t lo = 0x75695C4E3E2C1700UL, hi = 0xF0D8C4B4A5988C80UL;
 #endif
+#if (defined(FMT_IQ4_XS) || defined(FMT_IQ4_NL)) && !defined(LUT_SHIFT)
+    // The 16 levels as a polynomial: degree 4 passes within 0.433 of every one of them, and
+    // rounding gives them exactly (a byte to a float, four multiply-adds and a rounding, where
+    // picking a byte out of two 64-bit constants was a compare, two selects, a 64-bit shift,
+    // a mask and a conversion per weight).
+    float x = float(c);
+    return roundEven(fma(fma(fma(fma(0.0015860428102314472, x, 0.03108643926680088), x, -1.37192702293396), x, 24.173830032348633), x, 0.4329896867275238));
+#else
     uint64_t t = (c & 8u) != 0u ? hi : lo;
     return float(uint(t >> ((c & 7u) * 8u)) & 0xFFu);
+#endif
 }
 #if defined(BATCH) && defined(ROWS)
 #if ROWS == 2

@@ -31,6 +31,7 @@ the current ones are in [Performance](performance.md) and in the last notes.
 21. [Lookup decoding for Inkling, and what a mixture of experts does to "the same output"](#item-21)
 22. [Inkling prompts on the matrix instructions, in batches of 2,048](#item-22)
 23. [Small batches again: what they wait for is load instructions](#item-23)
+24. [A table of sixteen levels is a polynomial](#item-24)
 
 Two rules that apply to every measurement here are [at the end](#rules).
 
@@ -752,6 +753,30 @@ llama.cpp drops from 230 at 8 to 123 at 9, this engine from 316 at 16 to 234 at 
 the matrix instructions begin and a pass costs 73 ms whatever it carries (the portable
 kernels would give 199 at 17). The lookup rewrite in the [comparison table](performance.md) went from 246 to 259
 tok/s by the way, the same bytes.
+
+<a id="item-24"></a>
+
+## 24. A table of sixteen levels is a polynomial
+
+With the small batches within two milliseconds of a single token, what is left is the single
+token, and the kernels alone (`gfxi bench`, a 34816x5120 matrix, card at stock) showed where:
+Q4_K read at 873 GB/s and IQ4_XS at 650, and 3.1 GB of this file is IQ4_XS. An IQ4 weight is
+one of sixteen levels that follow no rule (-127, -104, -83, ... 89, 113), and the kernel picked
+each out of two 64-bit constants: a compare, two selects, a 64-bit shift, a mask and a
+conversion per weight. A polynomial of degree 4 passes within 0.433 of all sixteen, so
+rounding it gives them exactly: a byte to a float, four multiply-adds, one rounding.
+| | before | now |
+|---|---|---|
+| IQ4_XS kernel alone | 650 GB/s | 756 |
+| IQ4_NL kernel alone | 686 | 805 |
+| Generation | 45.6 tok/s | 46.9 |
+| Generation, 30,000 tokens in | 40.6 | 41.5 (8-bit cache: 43.2) |
+| Prompt, batches of 4 / 8 / 16, logits after each | 159.9 / 252.5 / 316.4 | 165.9 / 262.7 / 327.6 |
+| Lookup, the rewrite | 259 | 267, the same bytes |
+The matrix instructions' batches do not change (1,240 tok/s at 256: their decode is a small
+part of a pass). The logits are the same to the last digit of every comparison, as they
+should be for the same weights. The least-squares fit of degree 4 leaves 0.476, too close to
+a half for comfort; the coefficients in the kernel are a minimax fit. Degree 3 misses by 0.98.
 
 <a id="rules"></a>
 

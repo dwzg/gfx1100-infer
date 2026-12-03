@@ -22,8 +22,9 @@ What is open, roughly in the order it would be taken up.
 6. Small batches ([item 23](lab-notes.md#item-23)): two rows per lane are unwritten for Q3_K, IQ4_NL and IQ3_S; the attention layers still sum their three products' parts in
    steps of their own (48 per pass); a batch of 17 to 20 tokens is slower per token than one
    of 16.
-7. Generation at the start: the matrix products take about 20 of the 21.9 ms at stock clocks. Left to
-   try are the table formats (IQ4_XS: 3.1 GB of this file) and fewer dependent steps
+7. Generation at the start: the matrix products take about 19.5 of the 21.3 ms at stock clocks.
+   The table formats were one lever ([item 24](lab-notes.md#item-24): IQ4_XS still reads at 756
+   GB/s where Q4_K reads at 873, and Q6_K at 810); left to try are fewer dependent steps
    ([item 7](lab-notes.md#item-7)).
 8. `gfxi chat` with lookup; longer Claude Code sessions; the test suite on the card (small
    models, Python packages); a real 100,000-token context.
