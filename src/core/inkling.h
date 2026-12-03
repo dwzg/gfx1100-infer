@@ -49,7 +49,8 @@ struct InklingDesc {
     int n_head = 0, n_head_kv = 0, head_dim = 0;
     float norm_eps = 1e-6f, qk_clip = 0, rel_clip = 0;
     int n_rel = 0, rel_extent = 0, window = 0, n_conv = 0, block = 0;
-    int log_floor = 0; float log_alpha = 0;
+    int log_floor = 0;
+    float log_alpha = 0;
     int n_expert = 0, n_expert_used = 0, n_ff = 0;
     float expert_scale = 1, situ_beta = 0, situ_linear_beta = 0, softcap = 0;
     int loop_start = 0, loop_end = 0, loop_count = 1, gate_rank = 0;
@@ -60,7 +61,11 @@ struct InklingDesc {
     int n_slots() const { return n_layer + (loop_count - 1) * (loop_end - loop_start); }
     int slot_layer(int slot) const { return slot < n_layer ? slot : loop_start + (slot - n_layer) % (loop_end - loop_start); }
     int conv_channels() const { return 2 * n_head_kv * head_dim + 2 * n_embd; }
-    int n_full_slots() const { int n = 0; for (int s = 0; s < n_slots(); s++) n += !layers[slot_layer(s)].window; return n; }
+    int n_full_slots() const {
+        int n = 0;
+        for (int s = 0; s < n_slots(); s++) n += !layers[slot_layer(s)].window;
+        return n;
+    }
 };
 
 bool is_inkling(const GGUF &g);
@@ -88,7 +93,13 @@ class InklingRef {
     // The narrowest expert choice since the last call: the gap in the routing score between the
     // last expert taken and the first left out, and the cache slot it was in. A device that
     // rounds differently takes the other expert when this is within its rounding.
-    float take_closest_gap(int *slot = nullptr) { float g = closest_gap_; if (slot) *slot = closest_slot_; closest_gap_ = 1e30f; closest_slot_ = -1; return g; }
+    float take_closest_gap(int *slot = nullptr) {
+        float g = closest_gap_;
+        if (slot) *slot = closest_slot_;
+        closest_gap_ = 1e30f;
+        closest_slot_ = -1;
+        return g;
+    }
 
   private:
     using Vec = std::vector<float>;
@@ -106,7 +117,8 @@ class InklingRef {
     std::unordered_map<const TensorInfo *, std::vector<float>> decoded_;   // the small tensors
     std::vector<Vec> k_cache_, v_cache_;    // per slot: [position][kv head][head_dim]
     std::vector<Vec> conv_;                 // per slot: [channel][n_conv - 1], oldest first
-    float closest_gap_ = 1e30f; int closest_slot_ = -1;
+    float closest_gap_ = 1e30f;
+    int closest_slot_ = -1;
     std::vector<std::vector<int>> experts_, forced_;
     Vec logits_;
     float tau_ = 1.0f;

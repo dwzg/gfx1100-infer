@@ -28,7 +28,10 @@ void GpuModel::state_clear() {
 
 void GpuModel::skip_to(int n) {
     reset();
-    for (auto &c : caches_) { dev_.fill_zero(c.first); dev_.fill_zero(c.second); }
+    for (auto &c : caches_) {
+        dev_.fill_zero(c.first);
+        dev_.fill_zero(c.second);
+    }
     if (n > 0) take_pages(0, (uint32_t)n);
     seqs_[active_].len = n;
 }
@@ -42,14 +45,19 @@ void GpuModel::write_page_table() {
 }
 
 int GpuModel::seq_create() {
-    for (size_t i = 0; i < seqs_.size(); i++) if (!seqs_[i].live) { seqs_[i] = Seq{true, 0, {}}; return (int)i; }
+    for (size_t i = 0; i < seqs_.size(); i++)
+        if (!seqs_[i].live) {
+            seqs_[i] = Seq{true, 0, {}};
+            return (int)i;
+        }
     seqs_.push_back(Seq{true, 0, {}});
     return (int)seqs_.size() - 1;
 }
 
 void GpuModel::release_pages(Seq &s, size_t keep) {
     while (s.pages.size() > keep) {
-        uint32_t pg = s.pages.back(); s.pages.pop_back();
+        uint32_t pg = s.pages.back();
+        s.pages.pop_back();
         if (--page_ref_[pg] == 0) free_pages_.push_back(pg);
     }
 }
@@ -109,10 +117,14 @@ void GpuModel::take_pages(uint32_t pos0, uint32_t n) {
     for (size_t pi = pos0 / page_; pi <= (pos0 + n - 1) / page_; pi++) {
         if (pi < s.pages.size() && page_ref_[s.pages[pi]] == 1) continue;
         if (free_pages_.empty()) throw std::runtime_error("context is full");
-        uint32_t pg = free_pages_.back(); free_pages_.pop_back();
+        uint32_t pg = free_pages_.back();
+        free_pages_.pop_back();
         page_ref_[pg] = 1;
-        if (pi < s.pages.size()) { copy_page(s.pages[pi], pg); page_ref_[s.pages[pi]]--; s.pages[pi] = pg; }
-        else s.pages.push_back(pg);
+        if (pi < s.pages.size()) {
+            copy_page(s.pages[pi], pg);
+            page_ref_[s.pages[pi]]--;
+            s.pages[pi] = pg;
+        } else s.pages.push_back(pg);
         pt[pi] = pg;
     }
 }
@@ -157,15 +169,21 @@ void GpuModel::read_regions(const Buffer &b, const Regions &regs, std::vector<ui
     uint64_t fill = 0;
     auto flush = [&] {
         if (batch.empty()) return;
-        Program p(dev_); p.copy_many(b, xfer_, batch); p.run();
+        Program p(dev_);
+        p.copy_many(b, xfer_, batch);
+        p.run();
         memcpy(out.data() + done, xfer_.mapped, fill);
-        done += fill; fill = 0; batch.clear();
+        done += fill;
+        fill = 0;
+        batch.clear();
     };
     for (auto [off, bytes] : regs)
         while (bytes) {
             uint64_t n = std::min(bytes, xfer_.size - fill);
             batch.push_back({off, fill, n});
-            fill += n; off += n; bytes -= n;
+            fill += n;
+            off += n;
+            bytes -= n;
             if (fill == xfer_.size || batch.size() >= 4096) flush();
         }
     flush();
@@ -178,14 +196,20 @@ void GpuModel::write_regions(const Buffer &b, const Regions &regs, const uint8_t
     auto flush = [&] {
         if (batch.empty()) return;
         memcpy(xfer_.mapped, data + done, fill);
-        Program p(dev_); p.copy_many(xfer_, b, batch); p.run();
-        done += fill; fill = 0; batch.clear();
+        Program p(dev_);
+        p.copy_many(xfer_, b, batch);
+        p.run();
+        done += fill;
+        fill = 0;
+        batch.clear();
     };
     for (auto [off, bytes] : regs)
         while (bytes) {
             uint64_t n = std::min(bytes, xfer_.size - fill);
             batch.push_back({fill, off, n});
-            fill += n; off += n; bytes -= n;
+            fill += n;
+            off += n;
+            bytes -= n;
             if (fill == xfer_.size || batch.size() >= 4096) flush();
         }
     flush();
@@ -193,13 +217,19 @@ void GpuModel::write_regions(const Buffer &b, const Regions &regs, const uint8_t
 
 void GpuModel::state_save(std::vector<uint8_t> &out) {
     out.resize(state_size());
-    if (recurrent_bytes_) { snap_save_->run(); memcpy(out.data(), snap_.mapped, recurrent_bytes_); }
+    if (recurrent_bytes_) {
+        snap_save_->run();
+        memcpy(out.data(), snap_.mapped, recurrent_bytes_);
+    }
     memcpy(out.data() + recurrent_bytes_, logits_.data(), 4 * logits_.size());
 }
 
 void GpuModel::state_load(const std::vector<uint8_t> &in) {
     if (in.size() != state_size()) throw std::runtime_error("internal: state of the wrong size");
-    if (recurrent_bytes_) { memcpy(snap_.mapped, in.data(), recurrent_bytes_); snap_load_->run(); }
+    if (recurrent_bytes_) {
+        memcpy(snap_.mapped, in.data(), recurrent_bytes_);
+        snap_load_->run();
+    }
     memcpy(logits_.data(), in.data() + recurrent_bytes_, 4 * logits_.size());
 }
 
@@ -212,11 +242,20 @@ struct StateHeader {
 const char k_state_magic[8] = {'G', 'F', 'X', 'C', 'T', 'X', '1', 0};
 
 struct File {
-    FILE *f; std::string path;
-    File(const std::string &p, const char *mode) : f(fopen(p.c_str(), mode)), path(p) { if (!f) throw std::runtime_error("cannot open " + p); }
-    ~File() { if (f) fclose(f); }
-    void write(const void *d, size_t n) { if (n && fwrite(d, 1, n, f) != n) throw std::runtime_error("write failed: " + path); }
-    void read(void *d, size_t n) { if (n && fread(d, 1, n, f) != n) throw std::runtime_error("state file is truncated: " + path); }
+    FILE *f;
+    std::string path;
+    File(const std::string &p, const char *mode) : f(fopen(p.c_str(), mode)), path(p) {
+        if (!f) throw std::runtime_error("cannot open " + p);
+    }
+    ~File() {
+        if (f) fclose(f);
+    }
+    void write(const void *d, size_t n) {
+        if (n && fwrite(d, 1, n, f) != n) throw std::runtime_error("write failed: " + path);
+    }
+    void read(void *d, size_t n) {
+        if (n && fread(d, 1, n, f) != n) throw std::runtime_error("state file is truncated: " + path);
+    }
 };
 }  // namespace
 
@@ -225,18 +264,33 @@ void GpuModel::save_state(const std::string &path, const std::vector<int32_t> &t
     const Seq &sq = seqs_[active_];
     StateHeader h{};
     memcpy(h.magic, k_state_magic, 8);
-    h.version = 2; h.kv8 = kv8_; h.n_layer = d_.n_layer; h.n_attn = d_.n_attn_layers(); h.head_dim = d_.head_dim; h.n_head_kv = d_.n_head_kv;
-    h.kv_words = kv_words_; h.n_embd = d_.n_embd; h.n_vocab = d_.n_vocab; h.n_past = sq.len; h.n_tokens = (uint32_t)tokens.size(); h.model_bytes = g_.file_size;
+    h.version = 2;
+    h.kv8 = kv8_;
+    h.n_layer = d_.n_layer;
+    h.n_attn = d_.n_attn_layers();
+    h.head_dim = d_.head_dim;
+    h.n_head_kv = d_.n_head_kv;
+    h.kv_words = kv_words_;
+    h.n_embd = d_.n_embd;
+    h.n_vocab = d_.n_vocab;
+    h.n_past = sq.len;
+    h.n_tokens = (uint32_t)tokens.size();
+    h.model_bytes = g_.file_size;
     f.write(&h, sizeof h);
     f.write(tokens.data(), tokens.size() * 4);
     f.write(logits_.data(), logits_.size() * 4);
     std::vector<uint8_t> buf;
     const Regions kr = key_regions(sq, sq.len), vr = value_regions(sq, sq.len);
-    for (const Buffer &b : state_bufs_) { read_regions(b, {{0, b.size}}, buf); f.write(buf.data(), buf.size()); }
+    for (const Buffer &b : state_bufs_) {
+        read_regions(b, {{0, b.size}}, buf);
+        f.write(buf.data(), buf.size());
+    }
     for (const auto &c : caches_) {
         // each key plane's filled positions, then the value rows, in sequence order
-        read_regions(c.first, kr, buf); f.write(buf.data(), buf.size());
-        read_regions(c.second, vr, buf); f.write(buf.data(), buf.size());
+        read_regions(c.first, kr, buf);
+        f.write(buf.data(), buf.size());
+        read_regions(c.second, vr, buf);
+        f.write(buf.data(), buf.size());
     }
 }
 
@@ -245,10 +299,13 @@ std::vector<int32_t> GpuModel::saved_tokens(const std::string &path) const {
     if (!f) return {};
     StateHeader h;
     std::vector<int32_t> tokens;
-    const bool ok = fread(&h, 1, sizeof h, f) == sizeof h && !memcmp(h.magic, k_state_magic, 8) && h.version == 2 && h.model_bytes == g_.file_size && h.n_layer == (uint32_t)d_.n_layer &&
-                    h.head_dim == (uint32_t)d_.head_dim && h.n_embd == (uint32_t)d_.n_embd && h.n_vocab == (uint32_t)d_.n_vocab && h.kv8 == (uint32_t)kv8_ && h.kv_words == kv_words_ &&
-                    (int)h.n_past < n_ctx_ && h.n_tokens == h.n_past;
-    if (ok) { tokens.resize(h.n_tokens); if (fread(tokens.data(), 4, tokens.size(), f) != tokens.size()) tokens.clear(); }
+    const bool ok = fread(&h, 1, sizeof h, f) == sizeof h && !memcmp(h.magic, k_state_magic, 8) && h.version == 2 && h.model_bytes == g_.file_size &&
+                    h.n_layer == (uint32_t)d_.n_layer && h.head_dim == (uint32_t)d_.head_dim && h.n_embd == (uint32_t)d_.n_embd &&
+                    h.n_vocab == (uint32_t)d_.n_vocab && h.kv8 == (uint32_t)kv8_ && h.kv_words == kv_words_ && (int)h.n_past < n_ctx_ && h.n_tokens == h.n_past;
+    if (ok) {
+        tokens.resize(h.n_tokens);
+        if (fread(tokens.data(), 4, tokens.size(), f) != tokens.size()) tokens.clear();
+    }
     fclose(f);
     return tokens;
 }
@@ -261,7 +318,8 @@ std::vector<int32_t> GpuModel::load_state(const std::string &path) {
     if (h.model_bytes != g_.file_size || h.n_layer != (uint32_t)d_.n_layer || h.head_dim != (uint32_t)d_.head_dim || h.n_head_kv != (uint32_t)d_.n_head_kv ||
         h.n_embd != (uint32_t)d_.n_embd || h.n_vocab != (uint32_t)d_.n_vocab)
         throw std::runtime_error("the saved context was made with a different model");
-    if (h.kv8 != (uint32_t)kv8_ || h.kv_words != kv_words_) throw std::runtime_error(std::string("the saved context uses the ") + (h.kv8 ? "8-bit" : "half-precision") + " cache; run with the same cache type");
+    if (h.kv8 != (uint32_t)kv8_ || h.kv_words != kv_words_)
+        throw std::runtime_error(std::string("the saved context uses the ") + (h.kv8 ? "8-bit" : "half-precision") + " cache; run with the same cache type");
     if ((int)h.n_past >= n_ctx_) throw std::runtime_error("the saved context (" + std::to_string(h.n_past) + " tokens) does not fit the current context size");
     std::vector<int32_t> tokens(h.n_tokens);
     f.read(tokens.data(), tokens.size() * 4);
@@ -273,11 +331,16 @@ std::vector<int32_t> GpuModel::load_state(const std::string &path) {
     auto restore = [&](const Buffer &b, const Regions &r) {
         uint64_t total = 0;
         for (auto &x : r) total += x.second;
-        buf.resize(total); f.read(buf.data(), total); write_regions(b, r, buf.data());
+        buf.resize(total);
+        f.read(buf.data(), total);
+        write_regions(b, r, buf.data());
     };
     const Regions kr = key_regions(sq, (int)h.n_past), vr = value_regions(sq, (int)h.n_past);
     for (const Buffer &b : state_bufs_) restore(b, {{0, b.size}});
-    for (const auto &c : caches_) { restore(c.first, kr); restore(c.second, vr); }
+    for (const auto &c : caches_) {
+        restore(c.first, kr);
+        restore(c.second, vr);
+    }
     sq.len = (int)h.n_past;
     return tokens;
 }

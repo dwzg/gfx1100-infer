@@ -37,7 +37,8 @@ Buffer GpuModel::load_transposed(const TensorInfo *t) {
     if (cols % 4) throw std::runtime_error("tensor " + t->name + ": the number of columns is not a multiple of four");
     std::vector<float> v(t->nelems), tr(t->nelems + 4 * 64, 0.0f);   // a lane past the last row may read on
     if (!dequantize(t->type, t->data, v.data(), t->nelems)) throw std::runtime_error("no decoder for tensor " + t->name);
-    for (uint64_t r = 0; r < rows; r++) for (uint64_t c = 0; c < cols; c++) tr[((c >> 2) * rows + r) * 4 + (c & 3)] = v[r * cols + c];
+    for (uint64_t r = 0; r < rows; r++)
+        for (uint64_t c = 0; c < cols; c++) tr[((c >> 2) * rows + r) * 4 + (c & 3)] = v[r * cols + c];
     Buffer b = dev_.alloc(tr.size() * 4);
     dev_.upload(b, tr.data(), tr.size() * 4);
     weight_bytes_ += b.size;
@@ -48,7 +49,9 @@ Buffer GpuModel::load_transposed(const TensorInfo *t) {
 // is stored as half-precision rows. Either way the matrix is split into row chunks that fit the
 // device's storage-binding limit.
 GpuModel::Matrix GpuModel::load_matrix(const TensorInfo *w, const TensorInfo *bias) {
-    Matrix m; m.n_in = (uint32_t)w->dim(0); m.n_out = (uint32_t)w->dim(1);
+    Matrix m;
+    m.n_in = (uint32_t)w->dim(0);
+    m.n_out = (uint32_t)w->dim(1);
     const TypeInfo *ti = type_info(w->type);
     if (m.n_in % ti->block_elems) throw std::runtime_error("tensor " + w->name + ": rows are not block aligned");
     const uint64_t limit = std::min<uint64_t>(dev_.caps().max_storage_range, 1ull << 30);
@@ -58,8 +61,10 @@ GpuModel::Matrix GpuModel::load_matrix(const TensorInfo *w, const TensorInfo *bi
         bool have = false;
         for (auto &t : tables_) have |= t.first == m.fmt->type;
         if (!have) {
-            uint32_t count; const uint32_t *data = pack_table(*m.fmt, &count);
-            Buffer b = dev_.alloc(count * 4ull); dev_.upload(b, data, count * 4ull);
+            uint32_t count;
+            const uint32_t *data = pack_table(*m.fmt, &count);
+            Buffer b = dev_.alloc(count * 4ull);
+            dev_.upload(b, data, count * 4ull);
             tables_.emplace_back(m.fmt->type, b);
         }
     }
@@ -77,8 +82,10 @@ GpuModel::Matrix GpuModel::load_matrix(const TensorInfo *w, const TensorInfo *bi
             g_t_pack += std::chrono::duration<double>(std::chrono::steady_clock::now() - tp0).count();
             Buffer b = dev_.alloc(n_words * 4);
             dev_.upload_staged(b, n_words * 4, sum);
-            m.chunks.push_back(b); m.chunk_rows.push_back(rows);
-            weight_bytes_ += b.size; r0 += rows;
+            m.chunks.push_back(b);
+            m.chunk_rows.push_back(rows);
+            weight_bytes_ += b.size;
+            r0 += rows;
         }
     } else {
         uint64_t row_bytes = 2ull * m.n_in;
@@ -90,13 +97,15 @@ GpuModel::Matrix GpuModel::load_matrix(const TensorInfo *w, const TensorInfo *bi
             uint32_t rows = std::min(rows_per_chunk, m.n_out - r0);
             hbuf.resize((size_t)rows * m.n_in);
             for (uint32_t r = 0; r < rows; r++) {
-                if (!dequantize(w->type, w->data + (uint64_t)(r0 + r) * src_row_bytes, f.data(), m.n_in)) throw std::runtime_error("no decoder for tensor " + w->name);
+                if (!dequantize(w->type, w->data + (uint64_t)(r0 + r) * src_row_bytes, f.data(), m.n_in))
+                    throw std::runtime_error("no decoder for tensor " + w->name);
                 uint16_t *o = &hbuf[(size_t)r * m.n_in];
                 for (uint32_t i = 0; i < m.n_in; i++) o[i] = fp32_to_fp16(f[i]);
             }
             Buffer b = dev_.alloc(hbuf.size() * 2);
             dev_.upload(b, hbuf.data(), hbuf.size() * 2);
-            m.chunks.push_back(b); m.chunk_rows.push_back(rows);
+            m.chunks.push_back(b);
+            m.chunk_rows.push_back(rows);
             weight_bytes_ += b.size;
         }
     }
@@ -106,7 +115,10 @@ GpuModel::Matrix GpuModel::load_matrix(const TensorInfo *w, const TensorInfo *bi
 
 GpuModel::Vec GpuModel::scratch_vec(uint64_t n) {
     Vec v{scratch(n), scratch((n + 15) / 16), Buffer{}, 0};
-    if (wmma_) { v.h = dev_.alloc(2 * n + 2ull * k_hpad * (batch_cap_ + k_wmma_tile) + 4); dev_.fill_zero(v.h); }
+    if (wmma_) {
+        v.h = dev_.alloc(2 * n + 2ull * k_hpad * (batch_cap_ + k_wmma_tile) + 4);
+        dev_.fill_zero(v.h);
+    }
     return v;
 }
 
@@ -114,10 +126,21 @@ void GpuModel::alloc_activations() {
     const uint64_t B = batch_cap_, n = d_.n_embd, hd = d_.head_dim, nh = d_.n_head, nkv = d_.n_head_kv, qw = d_.q_has_gate ? 2 * hd : hd;
     const uint64_t S = d_.dn_head_dim, HV = d_.dn_v_heads, C = d_.dn_conv_dim(), n_seg_max = (uint64_t)n_ctx_ / page_;
     Act &a = act_;
-    a.x = scratch(B * n); a.a = scratch(B * n); a.g = scratch(B * d_.n_ff); a.u = scratch(B * d_.n_ff); a.gu = scratch(B * 2 * d_.n_ff);
-    a.h = scratch_vec(B * n); a.act = scratch_vec(B * d_.n_ff); a.mix = scratch_vec(B * nh * hd); a.h_last = scratch_vec(n);
-    a.qfull = scratch(B * nh * qw); a.kraw = scratch(B * nkv * hd); a.vraw = scratch(B * nkv * hd);
-    a.q = scratch(B * nh * hd); a.gate = scratch(B * nh * hd); a.zsum = scratch(B * nh);
+    a.x = scratch(B * n);
+    a.a = scratch(B * n);
+    a.g = scratch(B * d_.n_ff);
+    a.u = scratch(B * d_.n_ff);
+    a.gu = scratch(B * 2 * d_.n_ff);
+    a.h = scratch_vec(B * n);
+    a.act = scratch_vec(B * d_.n_ff);
+    a.mix = scratch_vec(B * nh * hd);
+    a.h_last = scratch_vec(n);
+    a.qfull = scratch(B * nh * qw);
+    a.kraw = scratch(B * nkv * hd);
+    a.vraw = scratch(B * nkv * hd);
+    a.q = scratch(B * nh * hd);
+    a.gate = scratch(B * nh * hd);
+    a.zsum = scratch(B * nh);
     // Scores need one row of n_ctx per query head and query token, so queries are scored in
     // sub-batches small enough for the scratch budget.
     uint64_t budget = k_scores_budget;
@@ -127,16 +150,26 @@ void GpuModel::alloc_activations() {
     if (attn_wmma_) {
         // Whole tiles of queries; their scores, and the weights in half precision.
         q_batch_ = (int)k_attn_tile;
-        a.sh = dev_.alloc(2ull * nh * stride_ * q_batch_); dev_.fill_zero(a.sh);
-        a.qh = dev_.alloc(2ull * B * nh * hd + 64); dev_.fill_zero(a.qh);
-        for (auto &c : caches_) { dev_.fill_zero(c.first); dev_.fill_zero(c.second); }   // a tile reaches up to 15 positions past the last one written
+        a.sh = dev_.alloc(2ull * nh * stride_ * q_batch_);
+        dev_.fill_zero(a.sh);
+        a.qh = dev_.alloc(2ull * B * nh * hd + 64);
+        dev_.fill_zero(a.qh);
+        for (auto &c : caches_) {
+            dev_.fill_zero(c.first);
+            dev_.fill_zero(c.second);
+        }   // a tile reaches up to 15 positions past the last one written
     }
     part_stride_ = (uint32_t)(n_seg_max * nh * hd);
     a.scores = dev_.alloc(per_query * q_batch_);
     a.part = dev_.alloc(4ull * part_stride_ * q_batch_);
     if (C > 0) {
-        a.mixed = scratch(B * C); a.z = scratch(B * HV * S); a.alpha = scratch(B * HV); a.beta = scratch(B * HV);
-        a.qkv = scratch(B * C); a.dn_o = scratch(B * HV * S); a.dn_on = scratch_vec(B * HV * S);
+        a.mixed = scratch(B * C);
+        a.z = scratch(B * HV * S);
+        a.alpha = scratch(B * HV);
+        a.beta = scratch(B * HV);
+        a.qkv = scratch(B * C);
+        a.dn_o = scratch(B * HV * S);
+        a.dn_on = scratch_vec(B * HV * S);
     }
     a.logits = scratch(d_.n_vocab);
 }

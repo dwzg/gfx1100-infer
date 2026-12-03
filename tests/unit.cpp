@@ -18,12 +18,17 @@ namespace {
 int g_failed = 0, g_checked = 0;
 void check(bool ok, const char *what, int line) {
     g_checked++;
-    if (!ok) { g_failed++; fprintf(stderr, "FAILED line %d: %s\n", line, what); }
+    if (!ok) {
+        g_failed++;
+        fprintf(stderr, "FAILED line %d: %s\n", line, what);
+    }
 }
 #define CHECK(cond) check((cond), #cond, __LINE__)
 
 bool parse_fails(const char *text) {
-    try { Json::parse(text); } catch (const std::runtime_error &) { return true; }
+    try {
+        Json::parse(text);
+    } catch (const std::runtime_error &) { return true; }
     return false;
 }
 
@@ -70,7 +75,10 @@ void test_lookup() {
     for (int32_t t = 500; t < 520; t++) lk.push(t);   // something else in between
     int32_t out[16];
     // The passage begins again: nothing to go by for the first three tokens (min_match is 4).
-    for (int i = 0; i < 3; i++) { CHECK(lk.guess(passage[i], out, 16) == 0); lk.push(passage[i]); }
+    for (int i = 0; i < 3; i++) {
+        CHECK(lk.guess(passage[i], out, 16) == 0);
+        lk.push(passage[i]);
+    }
     int n = lk.guess(passage[3], out, 16);
     CHECK(n == 16);
     bool follows = true;
@@ -103,9 +111,13 @@ void test_env() {
 
 void test_quant_types() {
     // Block sizes of the weight formats, as the GGUF format defines them.
-    struct { uint32_t type; const char *name; uint32_t elems, bytes; } want[] = {
-        {2, "Q4_0", 32, 18}, {8, "Q8_0", 32, 34}, {11, "Q3_K", 256, 110}, {12, "Q4_K", 256, 144}, {13, "Q5_K", 256, 176},
-        {14, "Q6_K", 256, 210}, {20, "IQ4_NL", 32, 18}, {23, "IQ4_XS", 256, 136},
+    struct {
+        uint32_t type;
+        const char *name;
+        uint32_t elems, bytes;
+    } want[] = {
+        {2, "Q4_0", 32, 18},    {8, "Q8_0", 32, 34},    {11, "Q3_K", 256, 110}, {12, "Q4_K", 256, 144},
+        {13, "Q5_K", 256, 176}, {14, "Q6_K", 256, 210}, {20, "IQ4_NL", 32, 18}, {23, "IQ4_XS", 256, 136},
     };
     for (const auto &w : want) {
         const TypeInfo *t = type_info(w.type);

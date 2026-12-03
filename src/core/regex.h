@@ -19,6 +19,7 @@ class Regex {
     long match_at(const std::vector<uint32_t> &text, size_t pos) const;
 
     struct Impl;
+
   private:
     std::unique_ptr<Impl> impl_;
 };

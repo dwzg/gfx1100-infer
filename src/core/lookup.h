@@ -15,7 +15,13 @@ class Lookup {
     // min_match: how many of the latest tokens must have occurred before, in the same order,
     // for the tokens after that occurrence to count as a guess.
     explicit Lookup(int min_match = 4) : m_(min_match < 2 ? 2 : min_match) {}
-    void clear() { toks_.clear(); last_.clear(); cur_ = k_none; credit_ = k_credit; pause_ = 0; }
+    void clear() {
+        toks_.clear();
+        last_.clear();
+        cur_ = k_none;
+        credit_ = k_credit;
+        pause_ = 0;
+    }
     size_t size() const { return toks_.size(); }
     // The next token of the context (prompt or generated), in order.
     void push(int32_t t) {
@@ -40,7 +46,12 @@ class Lookup {
         size_t from = k_none;
         if (cur_ < n) {
             if (toks_[cur_] == next) from = cur_ + 1;
-            else for (size_t q = cur_ + 1; q < n && q <= cur_ + k_reach; q++) if (toks_[q] == next) { from = q + 1; break; }
+            else
+                for (size_t q = cur_ + 1; q < n && q <= cur_ + k_reach; q++)
+                    if (toks_[q] == next) {
+                        from = q + 1;
+                        break;
+                    }
         }
         fresh_ = false;
         if (pause_ > 0) pause_--;
@@ -50,13 +61,25 @@ class Lookup {
             if (it != last_.end() && toks_[it->second] == next) {
                 const size_t e = it->second;                  // the earlier occurrence ends at toks_[e]
                 bool same = true;
-                for (int i = 0; i < m_ - 1; i++) if (toks_[e - (m_ - 1) + i] != tail[i]) { same = false; break; }
-                if (same) { from = e + 1; fresh_ = true; }
+                for (int i = 0; i < m_ - 1; i++)
+                    if (toks_[e - (m_ - 1) + i] != tail[i]) {
+                        same = false;
+                        break;
+                    }
+                if (same) {
+                    from = e + 1;
+                    fresh_ = true;
+                }
             }
         }
         int k = 0;
-        if (from != k_none) for (size_t i = from; i < n && k < max; i++) out[k++] = toks_[i];
-        if (k == 0) { fresh_ = false; if (cur_ != k_none && --patience_ <= 0) cur_ = k_none; return 0; }
+        if (from != k_none)
+            for (size_t i = from; i < n && k < max; i++) out[k++] = toks_[i];
+        if (k == 0) {
+            fresh_ = false;
+            if (cur_ != k_none && --patience_ <= 0) cur_ = k_none;
+            return 0;
+        }
         base_ = from;
         return k;
     }
@@ -64,12 +87,16 @@ class Lookup {
     void result(int right, int used) {
         if (fresh_) {
             if (right > 0) credit_ = std::min(credit_ + 1, 2 * k_credit);
-            else if (--credit_ <= 0) { pause_ = k_pause; credit_ = k_credit / 2; }
+            else if (--credit_ <= 0) {
+                pause_ = k_pause;
+                credit_ = k_credit / 2;
+            }
         }
         cur_ = base_ + (size_t)right;                         // the token of the passage expected next (or the one that was not right)
         if (right == used || right > 0) patience_ = k_patience;
         else if ((patience_ -= k_patience / 4) <= 0) cur_ = k_none;
     }
+
   private:
     static uint64_t hash(const int32_t *t, int n, int32_t last) {
         uint64_t h = 1469598103934665603ull;
@@ -77,13 +104,13 @@ class Lookup {
         return (h ^ (uint32_t)last) * 1099511628211ull;
     }
     static constexpr size_t k_none = ~(size_t)0, k_reach = 8;   // k_reach: how far on in the passage a token is looked for
-    static constexpr int k_patience = 16;                       // tokens without a guess, or four guesses wrong from the start, before a passage is given up
-    static constexpr int k_credit = 4, k_pause = 32;            // rule 3: wrong guesses in a row before it rests, and for how many tokens
+    static constexpr int k_patience = 16;   // tokens without a guess, or four guesses wrong from the start, before a passage is given up
+    static constexpr int k_credit = 4, k_pause = 32;   // rule 3: wrong guesses in a row before it rests, and for how many tokens
     int m_, patience_ = 0, credit_ = k_credit, pause_ = 0;
-    bool fresh_ = false;                                        // the last guess came from rule 3
+    bool fresh_ = false;   // the last guess came from rule 3
     size_t cur_ = k_none, base_ = 0;
     std::vector<int32_t> toks_;
     std::unordered_map<uint64_t, uint32_t> last_;   // hash of m_ consecutive tokens -> index of the last of them, most recent occurrence
 };
 
-}  // namespace gfx
+}   // namespace gfx

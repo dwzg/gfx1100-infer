@@ -59,7 +59,8 @@ void rms_norm(const float *x, const float *w, float *y, int n, float eps) {
 
 // Scale a vector down to an L2 norm of at most `limit`, after an optional per-element scale.
 void clip(float *x, const float *scale, int n, float limit) {
-    if (scale) for (int i = 0; i < n; i++) x[i] *= scale[i];
+    if (scale)
+        for (int i = 0; i < n; i++) x[i] *= scale[i];
     float norm = std::sqrt(dot(x, x, n)) + 1e-6f;
     float f = std::min(std::max(limit / norm, 0.0f), 1.0f);
     for (int i = 0; i < n; i++) x[i] *= f;
@@ -116,46 +117,86 @@ InklingDesc describe_inkling(const GGUF &g) {
         return t;
     };
     auto shape = [](const TensorInfo *t, uint64_t d0, uint64_t d1, uint64_t d2 = 1) {
-        if (t && (t->dim(0) != d0 || t->dim(1) != d1 || t->dim(2) != d2))
-            throw std::runtime_error("tensor " + t->name + " has an unexpected shape");
+        if (t && (t->dim(0) != d0 || t->dim(1) != d1 || t->dim(2) != d2)) throw std::runtime_error("tensor " + t->name + " has an unexpected shape");
     };
     const uint64_t E = d.n_embd, HQ = (uint64_t)d.n_head * d.head_dim, HK = (uint64_t)d.n_head_kv * d.head_dim;
-    d.tok_embd = get("token_embd.weight"); d.tok_norm = get("token_embd_norm.weight");
-    d.output = get("output.weight"); d.output_norm = get("output_norm.weight"); d.output_query = get("output_res_query.weight");
-    shape(d.tok_embd, E, d.n_vocab_padded); shape(d.output, E, d.n_vocab_padded);
+    d.tok_embd = get("token_embd.weight");
+    d.tok_norm = get("token_embd_norm.weight");
+    d.output = get("output.weight");
+    d.output_norm = get("output_norm.weight");
+    d.output_query = get("output_res_query.weight");
+    shape(d.tok_embd, E, d.n_vocab_padded);
+    shape(d.output, E, d.n_vocab_padded);
     d.layers.resize(d.n_layer);
     for (int i = 0; i < d.n_layer; i++) {
         InklingLayer &l = d.layers[i];
         const std::string p = "blk." + std::to_string(i) + ".";
         l.window = number_at(g, "attention.sliding_window_pattern", i) != 0;
-        l.wq = get(p + "attn_q.weight"); l.wk = get(p + "attn_k.weight"); l.wv = get(p + "attn_v.weight"); l.wo = get(p + "attn_output.weight");
-        l.wgate = get(p + "attn_gate.weight"); l.q_clip = get(p + "attn_q_clip.weight"); l.sink = get(p + "attn_sink_proj.weight");
-        l.rel = get(p + "attn_rel.weight"); l.rel_bias = get(p + "attn_rel_bias.weight"); l.rel_clip = get(p + "attn_rel_clip.weight");
-        l.k_conv = get(p + "attn_k_conv.weight"); l.v_conv = get(p + "attn_v_conv.weight");
-        l.attn_conv = get(p + "attn_post_conv.weight"); l.ffn_conv = get(p + "ffn_post_conv.weight");
+        l.wq = get(p + "attn_q.weight");
+        l.wk = get(p + "attn_k.weight");
+        l.wv = get(p + "attn_v.weight");
+        l.wo = get(p + "attn_output.weight");
+        l.wgate = get(p + "attn_gate.weight");
+        l.q_clip = get(p + "attn_q_clip.weight");
+        l.sink = get(p + "attn_sink_proj.weight");
+        l.rel = get(p + "attn_rel.weight");
+        l.rel_bias = get(p + "attn_rel_bias.weight");
+        l.rel_clip = get(p + "attn_rel_clip.weight");
+        l.k_conv = get(p + "attn_k_conv.weight");
+        l.v_conv = get(p + "attn_v_conv.weight");
+        l.attn_conv = get(p + "attn_post_conv.weight");
+        l.ffn_conv = get(p + "ffn_post_conv.weight");
         if (l.window) l.attn_norm = get(p + "attn_norm.weight");
         else {
-            l.q_norm = get(p + "attn_q_inp_norm.weight"); l.k_norm = get(p + "attn_k_inp_norm.weight"); l.v_norm = get(p + "attn_v_inp_norm.weight");
-            l.k_taps = get(p + "attn_k_conv_proj.weight"); l.v_taps = get(p + "attn_v_conv_proj.weight");
-            shape(l.k_taps, E, (uint64_t)d.n_conv * d.n_head_kv); shape(l.v_taps, E, (uint64_t)d.n_conv * d.n_head_kv);
+            l.q_norm = get(p + "attn_q_inp_norm.weight");
+            l.k_norm = get(p + "attn_k_inp_norm.weight");
+            l.v_norm = get(p + "attn_v_inp_norm.weight");
+            l.k_taps = get(p + "attn_k_conv_proj.weight");
+            l.v_taps = get(p + "attn_v_conv_proj.weight");
+            shape(l.k_taps, E, (uint64_t)d.n_conv * d.n_head_kv);
+            shape(l.v_taps, E, (uint64_t)d.n_conv * d.n_head_kv);
         }
-        if (i > 0) { l.attn_query = get(p + "attn_res_query.weight"); shape(l.attn_query, E, l.window ? 1 : 3); }
+        if (i > 0) {
+            l.attn_query = get(p + "attn_res_query.weight");
+            shape(l.attn_query, E, l.window ? 1 : 3);
+        }
         l.ffn_query = get(p + "ffn_res_query.weight");
-        l.ffn_norm = get(p + "ffn_norm.weight"); l.router = get(p + "ffn_gate_inp.weight"); l.router_bias = get(p + "exp_probs_b.bias", false);
-        l.gate_up = get(p + "ffn_gate_up_exps.weight"); l.gate_up_scale = get(p + "ffn_gate_up_exps.scale", false);
-        l.down = get(p + "ffn_down_exps.weight"); l.down_scale = get(p + "ffn_down_exps.scale", false);
-        shape(l.wq, E, HQ); shape(l.wk, E, HK); shape(l.wv, E, HK); shape(l.wo, HQ, E); shape(l.wgate, E, HQ);
-        shape(l.q_clip, d.head_dim, d.n_head); shape(l.sink, E, d.n_head); shape(l.rel, E, (uint64_t)d.n_rel * d.n_head);
-        shape(l.rel_bias, d.n_rel, l.window ? d.window : d.rel_extent); shape(l.rel_clip, d.n_rel, d.n_head);
-        shape(l.k_conv, d.n_conv, HK); shape(l.v_conv, d.n_conv, HK); shape(l.attn_conv, d.n_conv, E); shape(l.ffn_conv, d.n_conv, E);
-        shape(l.router, E, d.n_expert); shape(l.gate_up, E, 2ull * d.n_ff, d.n_expert); shape(l.down, d.n_ff, E, d.n_expert);
+        l.ffn_norm = get(p + "ffn_norm.weight");
+        l.router = get(p + "ffn_gate_inp.weight");
+        l.router_bias = get(p + "exp_probs_b.bias", false);
+        l.gate_up = get(p + "ffn_gate_up_exps.weight");
+        l.gate_up_scale = get(p + "ffn_gate_up_exps.scale", false);
+        l.down = get(p + "ffn_down_exps.weight");
+        l.down_scale = get(p + "ffn_down_exps.scale", false);
+        shape(l.wq, E, HQ);
+        shape(l.wk, E, HK);
+        shape(l.wv, E, HK);
+        shape(l.wo, HQ, E);
+        shape(l.wgate, E, HQ);
+        shape(l.q_clip, d.head_dim, d.n_head);
+        shape(l.sink, E, d.n_head);
+        shape(l.rel, E, (uint64_t)d.n_rel * d.n_head);
+        shape(l.rel_bias, d.n_rel, l.window ? d.window : d.rel_extent);
+        shape(l.rel_clip, d.n_rel, d.n_head);
+        shape(l.k_conv, d.n_conv, HK);
+        shape(l.v_conv, d.n_conv, HK);
+        shape(l.attn_conv, d.n_conv, E);
+        shape(l.ffn_conv, d.n_conv, E);
+        shape(l.router, E, d.n_expert);
+        shape(l.gate_up, E, 2ull * d.n_ff, d.n_expert);
+        shape(l.down, d.n_ff, E, d.n_expert);
         if (i >= d.loop_start && i < d.loop_end && d.loop_count > 1) {
             static const char *who[4] = {"q", "k", "v", "ffn"};
-            l.msg_query = get(p + "loop_msg_query.weight"); shape(l.msg_query, E, 4);
+            l.msg_query = get(p + "loop_msg_query.weight");
+            shape(l.msg_query, E, 4);
             for (int c = 0; c < 4; c++) {
                 const std::string q = p + "loop_" + who[c] + "_ctrl_";
-                l.ctrl_down[c] = get(q + "down.weight"); l.ctrl_gain[c] = get(q + "gain.weight"); l.ctrl_forget[c] = get(q + "forget.weight");
-                shape(l.ctrl_down[c], 2 * E, d.gate_rank); shape(l.ctrl_gain[c], d.gate_rank, E); shape(l.ctrl_forget[c], d.gate_rank, E);
+                l.ctrl_down[c] = get(q + "down.weight");
+                l.ctrl_gain[c] = get(q + "gain.weight");
+                l.ctrl_forget[c] = get(q + "forget.weight");
+                shape(l.ctrl_down[c], 2 * E, d.gate_rank);
+                shape(l.ctrl_gain[c], d.gate_rank, E);
+                shape(l.ctrl_forget[c], d.gate_rank, E);
             }
         }
     }
@@ -165,7 +206,8 @@ InklingDesc describe_inkling(const GGUF &g) {
 InklingRef::InklingRef(const GGUF &g, const InklingDesc &desc, int n_ctx, int n_threads) : d_(desc), n_ctx_(n_ctx) {
     pool_ = std::make_unique<ThreadPool>(n_threads < 1 ? 1 : n_threads);
     const size_t kv = (size_t)n_ctx_ * d_.n_head_kv * d_.head_dim;
-    k_cache_.assign(d_.n_slots(), Vec(kv)); v_cache_.assign(d_.n_slots(), Vec(kv));
+    k_cache_.assign(d_.n_slots(), Vec(kv));
+    v_cache_.assign(d_.n_slots(), Vec(kv));
     conv_.assign(d_.n_slots(), Vec((size_t)d_.conv_channels() * (d_.n_conv - 1)));
     experts_.resize(d_.n_slots());
     logits_.resize(d_.n_vocab);
@@ -204,7 +246,10 @@ void InklingRef::matvec(const TensorInfo *w, const float *x, float *y, uint64_t 
         thread_local std::vector<float> buf;
         const uint64_t r0 = c * chunk, n = std::min(chunk, rows - r0);
         buf.resize(n * n_in);
-        if (!dequantize(w->type, w->data + (row0 + r0) * row_bytes, buf.data(), n * n_in)) { failed = true; return; }
+        if (!dequantize(w->type, w->data + (row0 + r0) * row_bytes, buf.data(), n * n_in)) {
+            failed = true;
+            return;
+        }
         for (uint64_t r = 0; r < n; r++) y[r0 + r] = scale * dot(buf.data() + r * n_in, x, n_in);
     });
     if (failed) throw std::runtime_error("no decoder for tensor " + w->name);
@@ -221,9 +266,18 @@ InklingRef::Vec InklingRef::mix(const std::vector<Vec> &blocks, const Vec &cur, 
     std::vector<float> p(S);
     for (int k = 0; k < n_query; k++) {
         float mx = -INFINITY, sum = 0;
-        for (int s = 0; s < S; s++) { p[s] = dot(states[s].data(), q + (size_t)k * n, n) / std::sqrt((float)n); mx = std::max(mx, p[s]); }
-        for (int s = 0; s < S; s++) { p[s] = std::exp(p[s] - mx); sum += p[s]; }
-        for (int s = 0; s < S; s++) { const float w = p[s] / sum; for (int i = 0; i < n; i++) out[(size_t)k * n + i] += w * states[s][i]; }
+        for (int s = 0; s < S; s++) {
+            p[s] = dot(states[s].data(), q + (size_t)k * n, n) / std::sqrt((float)n);
+            mx = std::max(mx, p[s]);
+        }
+        for (int s = 0; s < S; s++) {
+            p[s] = std::exp(p[s] - mx);
+            sum += p[s];
+        }
+        for (int s = 0; s < S; s++) {
+            const float w = p[s] / sum;
+            for (int i = 0; i < n; i++) out[(size_t)k * n + i] += w * states[s][i];
+        }
     }
     return out;
 }
@@ -256,7 +310,8 @@ void InklingRef::convolve(float *cur, int n, const TensorInfo *weight, const flo
         x[nc - 1] = cur[c];
         float out = 0;
         for (int i = 0; i < nc; i++) out += x[i] * w[(size_t)c * nc + i];
-        if (taps) for (int lag = 0; lag < nc; lag++) out += x[nc - 1 - lag] * taps[(c / per_head) * nc + lag];
+        if (taps)
+            for (int lag = 0; lag < nc; lag++) out += x[nc - 1 - lag] * taps[(c / per_head) * nc + lag];
         for (int i = 0; i + 1 < nc; i++) h[i] = x[i + 1];
         cur[c] = (cur[c] + out) * norm;
     }
@@ -273,12 +328,15 @@ InklingRef::Vec InklingRef::layer(int slot, int ip, const Vec &in, std::vector<V
         Vec mixed = mix(blocks, in, l.attn_query, l.window ? 1 : 3);
         for (int j = 0; j < 3; j++) inp[j].assign(mixed.begin() + (l.window ? 0 : j) * n, mixed.begin() + (l.window ? 0 : j) * n + n);
     }
-    if (messages) for (int j = 0; j < 3; j++) inp[j] = control(inp[j], messages->data() + (size_t)j * n, l, j);
+    if (messages)
+        for (int j = 0; j < 3; j++) inp[j] = control(inp[j], messages->data() + (size_t)j * n, l, j);
     if (l.window) {
         const float *w = full(l.attn_norm);
         rms_norm(inp[0].data(), w, inp[0].data(), n, d_.norm_eps);
-        if (messages) { rms_norm(inp[1].data(), w, inp[1].data(), n, d_.norm_eps); rms_norm(inp[2].data(), w, inp[2].data(), n, d_.norm_eps); }
-        else inp[1] = inp[2] = inp[0];
+        if (messages) {
+            rms_norm(inp[1].data(), w, inp[1].data(), n, d_.norm_eps);
+            rms_norm(inp[2].data(), w, inp[2].data(), n, d_.norm_eps);
+        } else inp[1] = inp[2] = inp[0];
     } else {
         rms_norm(inp[0].data(), full(l.q_norm), inp[0].data(), n, d_.norm_eps);
         rms_norm(inp[1].data(), full(l.k_norm), inp[1].data(), n, d_.norm_eps);
@@ -294,7 +352,8 @@ InklingRef::Vec InklingRef::layer(int slot, int ip, const Vec &in, std::vector<V
     matvec(l.wgate, inp[0].data(), gate.data());
     Vec ktaps, vtaps;
     if (!l.window) {
-        ktaps.resize((size_t)d_.n_conv * nkv); vtaps.resize((size_t)d_.n_conv * nkv);
+        ktaps.resize((size_t)d_.n_conv * nkv);
+        vtaps.resize((size_t)d_.n_conv * nkv);
         matvec(l.k_taps, inp[1].data(), ktaps.data());
         matvec(l.v_taps, inp[2].data(), vtaps.data());
     }
@@ -306,7 +365,10 @@ InklingRef::Vec InklingRef::layer(int slot, int ip, const Vec &in, std::vector<V
     for (int h = 0; h < nkv; h++) clip(k.data() + (size_t)h * hd, nullptr, hd, d_.qk_clip);
     for (int h = 0; h < nkv; h++) rms_norm(v.data() + (size_t)h * hd, nullptr, v.data() + (size_t)h * hd, hd, d_.norm_eps);
     for (int h = 0; h < nh; h++) clip(r.data() + (size_t)h * nr, rel_clip + (size_t)h * nr, nr, d_.rel_clip);
-    if (!l.window) { for (float &x : q) x *= tau_; for (float &x : r) x *= tau_; }
+    if (!l.window) {
+        for (float &x : q) x *= tau_;
+        for (float &x : r) x *= tau_;
+    }
 
     // Position bias by distance, for each head; distances past the table get none.
     const int extent = (int)l.rel_bias->dim(1);
@@ -338,9 +400,14 @@ InklingRef::Vec InklingRef::layer(int slot, int ip, const Vec &in, std::vector<V
             mx = std::max(mx, s[j - first]);
         }
         float sum = std::exp(0.0f - mx);
-        for (float &x : s) { x = std::exp(x - mx); sum += x; }
+        for (float &x : s) {
+            x = std::exp(x - mx);
+            sum += x;
+        }
         float *o = att.data() + h * hd;
-        dbg_sink[h] = std::exp(0.0f - mx) / sum; dbg_self[h] = s[count - 1] / sum; dbg_prev[h] = count > 1 ? s[count - 2] / sum : 0.0f;
+        dbg_sink[h] = std::exp(0.0f - mx) / sum;
+        dbg_self[h] = s[count - 1] / sum;
+        dbg_prev[h] = count > 1 ? s[count - 2] / sum : 0.0f;
         for (int j = first; j <= pos; j++) {
             const float p = s[j - first] / sum;
             const float *vj = vc + (size_t)j * row + (size_t)kvh * hd;
@@ -354,8 +421,11 @@ InklingRef::Vec InklingRef::layer(int slot, int ip, const Vec &in, std::vector<V
 
     // The first layer of a block starts a new residual stream; its input joins the mixed streams.
     Vec cur(n);
-    if (ip % d_.block == 0) { blocks.push_back(in); cur = a; }
-    else for (int i = 0; i < n; i++) cur[i] = in[i] + a[i];
+    if (ip % d_.block == 0) {
+        blocks.push_back(in);
+        cur = a;
+    } else
+        for (int i = 0; i < n; i++) cur[i] = in[i] + a[i];
 
     // Mixture of experts.
     Vec f = mix(blocks, cur, l.ffn_query, 1);
@@ -368,13 +438,19 @@ InklingRef::Vec InklingRef::layer(int slot, int ip, const Vec &in, std::vector<V
     std::vector<int> order(ne);
     std::iota(order.begin(), order.end(), 0);
     Vec pick(ne);
-    for (int e = 0; e < ne; e++) { probs[e] = sigmoid(probs[e]); pick[e] = probs[e] + (rb ? rb[e] : 0.0f); }
+    for (int e = 0; e < ne; e++) {
+        probs[e] = sigmoid(probs[e]);
+        pick[e] = probs[e] + (rb ? rb[e] : 0.0f);
+    }
     std::partial_sort(order.begin(), order.begin() + used, order.end(), [&](int x, int y) { return pick[x] > pick[y] || (pick[x] == pick[y] && x < y); });
     // How close the choice was: the gap between the last expert taken and the first one left out.
     if (used < ne) {
         std::nth_element(order.begin() + used, order.begin() + used, order.end(), [&](int x, int y) { return pick[x] > pick[y]; });
         const float gap = pick[order[used - 1]] - pick[order[used]];
-        if (gap < closest_gap_) { closest_gap_ = gap; closest_slot_ = slot; }
+        if (gap < closest_gap_) {
+            closest_gap_ = gap;
+            closest_slot_ = slot;
+        }
     }
     order.resize(used);
     if (!forced_.empty()) order = forced_[slot];
@@ -396,10 +472,17 @@ InklingRef::Vec InklingRef::layer(int slot, int ip, const Vec &in, std::vector<V
     }
     convolve(ffn.data(), n, l.ffn_conv, nullptr, 1, slot, 2 * nkv * hd + n);
     if (debug) {
-        auto mean = [&](const std::vector<float> &x) { float t = 0; for (float y : x) t += y; return t / x.size(); };
+        auto mean = [&](const std::vector<float> &x) {
+            float t = 0;
+            for (float y : x) t += y;
+            return t / x.size();
+        };
         auto len = [&](const Vec &x) { return std::sqrt(dot(x.data(), x.data(), x.size())); };
-        fprintf(stderr, "  pos %d slot %2d layer %2d %s: |in| %8.2f |q| %7.2f |k| %7.2f sinklogit %7.2f  attn: sink %.3f self %.3f prev %.3f  |attn| %8.2f |ffn_in| %8.2f |ffn| %8.2f  wsum %.3f experts %d %d %d\n", pos, slot, ip,
-                l.window ? "win " : "full", len(in), len(q) / std::sqrt((float)nh), len(k) / std::sqrt((float)nkv), mean(sinks), mean(dbg_sink), mean(dbg_self), mean(dbg_prev), len(a), len(cur), len(ffn), wsum, order[0], order[1], order[2]);
+        fprintf(stderr,
+                "  pos %d slot %2d layer %2d %s: |in| %8.2f |q| %7.2f |k| %7.2f sinklogit %7.2f  attn: sink %.3f self %.3f prev %.3f  |attn| %8.2f |ffn_in| "
+                "%8.2f |ffn| %8.2f  wsum %.3f experts %d %d %d\n",
+                pos, slot, ip, l.window ? "win " : "full", len(in), len(q) / std::sqrt((float)nh), len(k) / std::sqrt((float)nkv), mean(sinks), mean(dbg_sink),
+                mean(dbg_self), mean(dbg_prev), len(a), len(cur), len(ffn), wsum, order[0], order[1], order[2]);
     }
     for (int i = 0; i < n; i++) cur[i] += ffn[i];
     return cur;
@@ -416,7 +499,8 @@ void InklingRef::eval_one(int32_t token) {
     {
         const TypeInfo *ti = type_info(d_.tok_embd->type);
         const uint64_t row_bytes = (uint64_t)n / ti->block_elems * ti->block_bytes;
-        if (!dequantize(d_.tok_embd->type, d_.tok_embd->data + (uint64_t)token * row_bytes, cur.data(), n)) throw std::runtime_error("no decoder for the embedding table");
+        if (!dequantize(d_.tok_embd->type, d_.tok_embd->data + (uint64_t)token * row_bytes, cur.data(), n))
+            throw std::runtime_error("no decoder for the embedding table");
     }
     rms_norm(cur.data(), full(d_.tok_norm), cur.data(), n, d_.norm_eps);
 
@@ -430,13 +514,19 @@ void InklingRef::eval_one(int32_t token) {
         const std::vector<Vec> prelude_blocks = blocks;
         for (int pass = 0; pass < d_.loop_count; pass++) {
             // What the previous pass hands on: its block inputs after the first, and its output.
-            std::vector<Vec> bank; Vec bank_out;
+            std::vector<Vec> bank;
+            Vec bank_out;
             if (pass > 0) {
                 bank.assign(blocks.begin() + prelude_blocks.size() + 1, blocks.end());
-                bank_out = cur; cur = prelude; blocks = prelude_blocks;
+                bank_out = cur;
+                cur = prelude;
+                blocks = prelude_blocks;
             }
             for (int ip = start; ip < end; ip++) {
-                if (pass == 0) { cur = layer(ip, ip, cur, blocks, nullptr); continue; }
+                if (pass == 0) {
+                    cur = layer(ip, ip, cur, blocks, nullptr);
+                    continue;
+                }
                 const int slot = d_.n_layer + (pass - 1) * (end - start) + (ip - start);
                 Vec messages = mix(bank, bank_out, d_.layers[ip].msg_query, 4);
                 cur = layer(slot, ip, cur, blocks, &messages);
@@ -455,7 +545,10 @@ void InklingRef::eval_one(int32_t token) {
 
 const std::vector<float> &InklingRef::eval(const int32_t *tokens, int n) {
     if (n <= 0) throw std::runtime_error("eval needs at least one token");
-    for (int i = 0; i < n; i++) { eval_one(tokens[i]); forced_.clear(); }
+    for (int i = 0; i < n; i++) {
+        eval_one(tokens[i]);
+        forced_.clear();
+    }
     return logits_;
 }
 

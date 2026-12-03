@@ -35,7 +35,11 @@ struct Buffer {
     Buffer sub(uint64_t off, uint64_t len) const { return Buffer{handle, offset + off, len, mapped ? (char *)mapped + off : nullptr}; }
 };
 
-struct ShaderBlob { const char *name; const uint32_t *code; size_t bytes; };
+struct ShaderBlob {
+    const char *name;
+    const uint32_t *code;
+    size_t bytes;
+};
 // Looks up a kernel compiled into the binary; throws if the name is unknown.
 const ShaderBlob &find_shader(const std::string &name);
 const std::vector<ShaderBlob> &all_shaders();
@@ -45,7 +49,10 @@ struct Pipeline {
     std::string name;
 };
 
-struct Binding { Buffer buf; bool write; };
+struct Binding {
+    Buffer buf;
+    bool write;
+};
 inline Binding R(const Buffer &b) { return {b, false}; }
 inline Binding W(const Buffer &b) { return {b, true}; }
 
@@ -68,7 +75,9 @@ class Program {
     void run();              // submit and wait
     // What follows goes to the device as a submission of its own, after what was recorded so far
     // has finished: for passes that would otherwise run longer than a device lets a submission run.
-    void split() { if (!profile_) next_segment("part"); }
+    void split() {
+        if (!profile_) next_segment("part");
+    }
     // Called with the buffers of every step before it is recorded. The engine uses it to emit
     // work it has deferred as soon as a step touches that work's results.
     std::function<void(const std::vector<Binding> &)> before_step;
@@ -76,8 +85,12 @@ class Program {
     void label(const std::string &l) { label_ = l; }
     size_t n_dispatches() const { return n_dispatch_; }
     size_t n_barriers() const { return n_barrier_; }
+
   private:
-    struct Range { VkBuffer b; uint64_t lo, hi; };
+    struct Range {
+        VkBuffer b;
+        uint64_t lo, hi;
+    };
     static bool overlaps(const std::vector<Range> &set, const Range &r);
     void barrier();
     void prepare(const Pipeline *p, const std::vector<Binding> &bindings, const void *pc, size_t pc_bytes);
@@ -143,14 +156,23 @@ class Device {
     // dispatch (see `profile_overhead`), so totals are only meaningful for steps much longer than it.
     void set_profile(bool on) { profile_ = on; }
     bool profiling() const { return profile_; }
-    struct ProfileEntry { std::string name; uint64_t count = 0; double seconds = 0; };
+    struct ProfileEntry {
+        std::string name;
+        uint64_t count = 0;
+        double seconds = 0;
+    };
     std::vector<ProfileEntry> profile() const;     // largest total first
     void profile_clear() { profile_data_.clear(); }
     double profile_overhead();                     // seconds one empty submission takes
 
   private:
     friend class Program;
-    struct Arena { VkBuffer buf; VkDeviceMemory mem; uint64_t size, used; void *mapped; };
+    struct Arena {
+        VkBuffer buf;
+        VkDeviceMemory mem;
+        uint64_t size, used;
+        void *mapped;
+    };
     Buffer alloc_from(std::vector<Arena> &arenas, uint64_t size, bool host);
     Arena new_arena(uint64_t size, bool host);
     uint32_t find_memory_type(uint32_t type_bits, bool host) const;
@@ -170,7 +192,10 @@ class Device {
     std::vector<Arena> device_arenas_, host_arenas_;
     Buffer staging_, big_staging_;
     bool note_uploads_ = false;
-    struct UploadNote { Buffer buf; uint32_t words, sum; };
+    struct UploadNote {
+        Buffer buf;
+        uint32_t words, sum;
+    };
     std::vector<UploadNote> upload_notes_;
     std::map<std::string, std::unique_ptr<Pipeline>> pipelines_;
     std::map<std::string, VkShaderModule> modules_;

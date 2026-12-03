@@ -24,13 +24,15 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
                 if (!t.data) continue;
                 // every byte the reader says is the tensor's must be readable
                 volatile uint8_t sink = 0;
-                if (t.nbytes) { sink = t.data[0]; sink = t.data[t.nbytes - 1]; }
+                if (t.nbytes) {
+                    sink = t.data[0];
+                    sink = t.data[t.nbytes - 1];
+                }
                 (void)sink;
             }
             (void)g.get_str("general.architecture");
             (void)g.get_int("general.alignment", 32);
-        } catch (const std::runtime_error &) {
-        }
+        } catch (const std::runtime_error &) {}
     }
     return 0;
 }

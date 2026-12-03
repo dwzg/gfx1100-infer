@@ -22,7 +22,8 @@ class GpuModel;
 
 struct ContextFull : std::runtime_error {
     int tokens, limit;
-    ContextFull(int t, int l) : std::runtime_error("prompt is too long: " + std::to_string(t) + " tokens > " + std::to_string(l) + " maximum"), tokens(t), limit(l) {}
+    ContextFull(int t, int l)
+        : std::runtime_error("prompt is too long: " + std::to_string(t) + " tokens > " + std::to_string(l) + " maximum"), tokens(t), limit(l) {}
 };
 
 class ContextCache {
@@ -73,8 +74,18 @@ class ContextCache {
     std::string summary() const;
 
   private:
-    struct Checkpoint { int pos; bool pinned; std::shared_ptr<const std::vector<uint8_t>> state; };
-    struct Conv { int seq = 0; std::vector<int32_t> tokens; std::vector<Checkpoint> cps; uint64_t used = 0; std::chrono::steady_clock::time_point last; };
+    struct Checkpoint {
+        int pos;
+        bool pinned;
+        std::shared_ptr<const std::vector<uint8_t>> state;
+    };
+    struct Conv {
+        int seq = 0;
+        std::vector<int32_t> tokens;
+        std::vector<Checkpoint> cps;
+        uint64_t used = 0;
+        std::chrono::steady_clock::time_point last;
+    };
     void checkpoint(Conv &c, bool pinned);
     void leave_current();
     void destroy(Conv *c);

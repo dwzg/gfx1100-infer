@@ -7,7 +7,12 @@ namespace gfx {
 
 float fp16_to_fp32(uint16_t h);
 uint16_t fp32_to_fp16(float f);   // round-to-nearest-even
-inline float bf16_to_fp32(uint16_t h) { uint32_t u = (uint32_t)h << 16; float f; __builtin_memcpy(&f, &u, 4); return f; }
+inline float bf16_to_fp32(uint16_t h) {
+    uint32_t u = (uint32_t)h << 16;
+    float f;
+    __builtin_memcpy(&f, &u, 4);
+    return f;
+}
 float ue4m3_to_fp32_half(uint8_t x);  // NVFP4 sub-block scale (already halved, see quant.cpp)
 
 extern const int8_t k_iq4nl_values[16];  // IQ4_NL / IQ4_XS codebook

@@ -11,6 +11,7 @@
 
 namespace gfx {
 
+// clang-format off
 // X(name without the GFX_ prefix, kind, what it does)
 #define GFX_ENV_SWITCHES(X) \
     X(DEVICE,            "select",   "Vulkan device to use: an index or a part of its name") \
@@ -54,15 +55,18 @@ namespace gfx {
     X(TRACE,             "debug",    "name every dispatch before it runs (the last name before a GPU reset is the kernel that hung)") \
     X(SKIP,              "debug",    "comma-separated kernel names whose dispatches are left out") \
     X(LOAD_TIMES,        "debug",    "print where the load time goes")
+// clang-format on
 
 enum class Env {
 #define X(name, kind, doc) name,
     GFX_ENV_SWITCHES(X)
 #undef X
-    count_
+        count_
 };
 
-struct EnvSwitch { const char *name, *kind, *doc; };
+struct EnvSwitch {
+    const char *name, *kind, *doc;
+};
 inline const EnvSwitch &env_switch(Env e) {
     static const EnvSwitch table[] = {
 #define X(name, kind, doc) {"GFX_" #name, kind, doc},

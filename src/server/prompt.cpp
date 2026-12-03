@@ -10,12 +10,18 @@ namespace gfx {
 namespace {
 
 // String literals of a Jinja template, in order, with where they are.
-struct Literal { size_t begin, end; std::string text; };
+struct Literal {
+    size_t begin, end;
+    std::string text;
+};
 
 std::vector<Literal> jinja_literals(const std::string &s) {
     std::vector<Literal> out;
     for (size_t i = 0; i + 1 < s.size();) {
-        if (s[i] != '{' || (s[i + 1] != '{' && s[i + 1] != '%' && s[i + 1] != '#')) { i++; continue; }
+        if (s[i] != '{' || (s[i + 1] != '{' && s[i + 1] != '%' && s[i + 1] != '#')) {
+            i++;
+            continue;
+        }
         const char close = s[i + 1] == '{' ? '}' : s[i + 1];
         i += 2;
         while (i + 1 < s.size() && !(s[i] == close && s[i + 1] == '}')) {
@@ -23,7 +29,10 @@ std::vector<Literal> jinja_literals(const std::string &s) {
                 const char q = s[i];
                 Literal lit{i, 0, {}};
                 for (i++; i < s.size() && s[i] != q; i++) {
-                    if (s[i] != '\\' || i + 1 >= s.size()) { lit.text += s[i]; continue; }
+                    if (s[i] != '\\' || i + 1 >= s.size()) {
+                        lit.text += s[i];
+                        continue;
+                    }
                     char c = s[++i];
                     lit.text += c == 'n' ? '\n' : c == 't' ? '\t' : c == 'r' ? '\r' : c;
                 }
@@ -42,15 +51,20 @@ std::string_view strip(std::string_view s, std::string_view chars = " \t\n\r\v\f
     return s.substr(b, s.find_last_not_of(chars) - b + 1);
 }
 
-const char *k_hermes_head = "# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>";
-const char *k_hermes_tail = "\n</tools>\n\nFor each function call, return a json object with function name and arguments within <tool_call></tool_call> XML tags:\n<tool_call>\n"
-                            "{\"name\": <function-name>, \"arguments\": <args-json-object>}\n</tool_call>";
+const char *k_hermes_head = "# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within "
+                            "<tools></tools> XML tags:\n<tools>";
+const char *k_hermes_tail =
+    "\n</tools>\n\nFor each function call, return a json object with function name and arguments within <tool_call></tool_call> XML tags:\n<tool_call>\n"
+    "{\"name\": <function-name>, \"arguments\": <args-json-object>}\n</tool_call>";
 
 // Text of a content value: a string, or the text blocks of an array (other block types are named).
 std::string plain_text(const Json &content, const char *sep) {
     if (content.is_string()) return content.str();
     std::string out;
-    auto add = [&](std::string_view t) { if (!out.empty()) out += sep; out += t; };
+    auto add = [&](std::string_view t) {
+        if (!out.empty()) out += sep;
+        out += t;
+    };
     for (const Json &b : content.items()) {
         const std::string &type = b["type"].str();
         if (type == "text") add(b["text"].str());
@@ -74,7 +88,10 @@ std::string tool_definition(const Json &tool) {
 std::string result_text(const Json &content, const Json &tools) {
     if (content.is_string()) return content.str();
     std::string out;
-    auto add = [&](std::string_view t) { if (!out.empty()) out += "\n"; out += t; };
+    auto add = [&](std::string_view t) {
+        if (!out.empty()) out += "\n";
+        out += t;
+    };
     for (const Json &b : content.items()) {
         const std::string &type = b["type"].str();
         if (type == "text") add(b["text"].str());
@@ -83,22 +100,36 @@ std::string result_text(const Json &content, const Json &tools) {
         else if (type == "tool_reference") {
             bool found = false;
             for (const Json &tool : tools.items())
-                if (tool["name"].str() == b["tool_name"].str() && tool["input_schema"].is_object()) { add("This function can be called from now on:\n" + tool_definition(tool)); found = true; break; }
+                if (tool["name"].str() == b["tool_name"].str() && tool["input_schema"].is_object()) {
+                    add("This function can be called from now on:\n" + tool_definition(tool));
+                    found = true;
+                    break;
+                }
             if (!found) add("(no function named " + b["tool_name"].str() + " is available)");
         }
     }
     return out;
 }
 
-struct Parts { std::string reasoning, text; std::vector<const Json *> calls; };
+struct Parts {
+    std::string reasoning, text;
+    std::vector<const Json *> calls;
+};
 Parts split_assistant(const Json &content) {
     Parts p;
-    if (content.is_string()) { p.text = content.str(); return p; }
+    if (content.is_string()) {
+        p.text = content.str();
+        return p;
+    }
     for (const Json &b : content.items()) {
         const std::string &type = b["type"].str();
-        if (type == "thinking") { if (!p.reasoning.empty()) p.reasoning += "\n"; p.reasoning += b["thinking"].str(); }
-        else if (type == "text") { if (!p.text.empty() && !b["text"].str().empty()) p.text += "\n\n"; p.text += b["text"].str(); }
-        else if (type == "tool_use") p.calls.push_back(&b);
+        if (type == "thinking") {
+            if (!p.reasoning.empty()) p.reasoning += "\n";
+            p.reasoning += b["thinking"].str();
+        } else if (type == "text") {
+            if (!p.text.empty() && !b["text"].str().empty()) p.text += "\n\n";
+            p.text += b["text"].str();
+        } else if (type == "tool_use") p.calls.push_back(&b);
     }
     return p;
 }
@@ -107,11 +138,18 @@ Parts split_assistant(const Json &content) {
 
 ChatTemplate ChatTemplate::from_text(const std::string &jinja) {
     ChatTemplate t;
-    if (jinja.find("<|message_user|>") != std::string::npos && jinja.find("<|content_text|>") != std::string::npos && jinja.find("<|end_message|>") != std::string::npos) {
-        t.supported = true; t.family = Family::Inkling; t.reasoning = true; t.body_end = "<|content_model_end_sampling|>";
+    if (jinja.find("<|message_user|>") != std::string::npos && jinja.find("<|content_text|>") != std::string::npos &&
+        jinja.find("<|end_message|>") != std::string::npos) {
+        t.supported = true;
+        t.family = Family::Inkling;
+        t.reasoning = true;
+        t.body_end = "<|content_model_end_sampling|>";
         return t;
     }
-    if (jinja.find("<|im_start|>") == std::string::npos) { t.problem = "only ChatML-style chat templates (<|im_start|>role ... <|im_end|>) are supported"; return t; }
+    if (jinja.find("<|im_start|>") == std::string::npos) {
+        t.problem = "only ChatML-style chat templates (<|im_start|>role ... <|im_end|>) are supported";
+        return t;
+    }
     t.supported = true;
     t.trim = jinja.find("|trim") != std::string::npos || jinja.find("| trim") != std::string::npos;
     t.reasoning = jinja.find("<think>") != std::string::npos;
@@ -130,11 +168,13 @@ ChatTemplate ChatTemplate::from_text(const std::string &jinja) {
             size_t stop = jinja.find("{%", l.end);
             for (size_t k = i; k < lits.size() && lits[k].begin < stop; k++) t.tools_tail += lits[k].text;
             const std::string end = "<|im_end|>\n";
-            if (t.tools_tail.size() >= end.size() && t.tools_tail.compare(t.tools_tail.size() - end.size(), end.size(), end) == 0) t.tools_tail.resize(t.tools_tail.size() - end.size());
+            if (t.tools_tail.size() >= end.size() && t.tools_tail.compare(t.tools_tail.size() - end.size(), end.size(), end) == 0)
+                t.tools_tail.resize(t.tools_tail.size() - end.size());
         }
         {
             const std::string open = "<|im_start|>system\n", close = "<|im_end|>\n";
-            if (l.text.size() > open.size() + close.size() && l.text.compare(0, open.size(), open) == 0 && l.text.compare(l.text.size() - close.size(), close.size(), close) == 0)
+            if (l.text.size() > open.size() + close.size() && l.text.compare(0, open.size(), open) == 0 &&
+                l.text.compare(l.text.size() - close.size(), close.size(), close) == 0)
                 t.default_system = l.text.substr(open.size(), l.text.size() - open.size() - close.size());
         }
         if (l.text.find("Reasoning effort is set to xhigh") == 0 || l.text.find("Reasoning effort is set to high") == 0) t.effort_high = l.text;
@@ -142,13 +182,20 @@ ChatTemplate ChatTemplate::from_text(const std::string &jinja) {
     }
     if (t.tools_head.empty() || t.tools_tail.empty()) {
         // The template says nothing about tools: describe them the common (Hermes) way.
-        t.tools_head = k_hermes_head; t.tools_tail = k_hermes_tail; t.tool_style = ToolStyle::Json; t.tools_first = false;
+        t.tools_head = k_hermes_head;
+        t.tools_tail = k_hermes_tail;
+        t.tool_style = ToolStyle::Json;
+        t.tools_first = false;
     }
     return t;
 }
 
 ChatTemplate ChatTemplate::detect(const GGUF &g) {
-    if (!g.has("tokenizer.chat_template")) { ChatTemplate t; t.problem = "the model file has no chat template"; return t; }
+    if (!g.has("tokenizer.chat_template")) {
+        ChatTemplate t;
+        t.problem = "the model file has no chat template";
+        return t;
+    }
     return from_text(g.get_str("tokenizer.chat_template"));
 }
 
@@ -176,7 +223,12 @@ static std::string inkling_call(const std::string &name, const Json &input) {
     std::vector<const Json::Member *> args;
     for (const Json::Member &a : input.members()) args.push_back(&a);
     std::sort(args.begin(), args.end(), [](const Json::Member *x, const Json::Member *y) { return x->first < y->first; });
-    for (size_t i = 0; i < args.size(); i++) { if (i) out += ','; json_quote(out, args[i]->first); out += ':'; args[i]->second.dump_to(out, false); }
+    for (size_t i = 0; i < args.size(); i++) {
+        if (i) out += ',';
+        json_quote(out, args[i]->first);
+        out += ':';
+        args[i]->second.dump_to(out, false);
+    }
     return out + "}}";
 }
 
@@ -187,7 +239,11 @@ MarkedText render_assistant_body(const ChatTemplate &t, const Json &content, boo
         if (!p.reasoning.empty()) m.markup("<|message_model|><|content_thinking|>").quote(p.reasoning).markup("<|end_message|>");
         if (!p.text.empty() || (p.calls.empty() && p.reasoning.empty())) m.markup("<|message_model|><|content_text|>").quote(p.text).markup("<|end_message|>");
         for (const Json *call : p.calls)
-            m.markup("<|message_model|>").quote((*call)["name"].str()).markup("<|content_invoke_tool_json|>").quote(inkling_call((*call)["name"].str(), (*call)["input"])).markup("<|end_message|>");
+            m.markup("<|message_model|>")
+                .quote((*call)["name"].str())
+                .markup("<|content_invoke_tool_json|>")
+                .quote(inkling_call((*call)["name"].str(), (*call)["input"]))
+                .markup("<|end_message|>");
         return m.markup(t.body_end);
     }
     with_reasoning &= t.reasoning;
@@ -197,9 +253,17 @@ MarkedText render_assistant_body(const ChatTemplate &t, const Json &content, boo
         m.quote(text);
         for (size_t i = 0; i < p.calls.size(); i++) {
             const Json &call = *p.calls[i];
-            m.markup(i > 0 ? "\n<tool_call>\n<function=" : text.empty() ? "<tool_call>\n<function=" : "\n\n<tool_call>\n<function=").quote(call["name"].str()).markup(">\n");
+            m.markup(i > 0          ? "\n<tool_call>\n<function="
+                     : text.empty() ? "<tool_call>\n<function="
+                                    : "\n\n<tool_call>\n<function=")
+                .quote(call["name"].str())
+                .markup(">\n");
             for (const Json::Member &arg : call["input"].members())
-                m.markup("<parameter=").quote(arg.first).markup(">\n").quote(arg.second.is_string() ? arg.second.str() : arg.second.dump(true)).markup("\n</parameter>\n");
+                m.markup("<parameter=")
+                    .quote(arg.first)
+                    .markup(">\n")
+                    .quote(arg.second.is_string() ? arg.second.str() : arg.second.dump(true))
+                    .markup("\n</parameter>\n");
             m.markup("</function>\n</tool_call>");
         }
         return m;
@@ -215,7 +279,11 @@ MarkedText render_assistant_body(const ChatTemplate &t, const Json &content, boo
         const Json &call = *p.calls[i];
         if (i > 0 || !text.empty()) m.markup("\n");
         const Json &input = call["input"];
-        m.markup("<tool_call>\n{\"name\": \"").quote(call["name"].str()).markup("\", \"arguments\": ").quote(input.is_object() ? input.dump(true) : "{}").markup("}\n</tool_call>");
+        m.markup("<tool_call>\n{\"name\": \"")
+            .quote(call["name"].str())
+            .markup("\", \"arguments\": ")
+            .quote(input.is_object() ? input.dump(true) : "{}")
+            .markup("}\n</tool_call>");
     }
     return m;
 }
@@ -230,19 +298,26 @@ static Prompt render_inkling(const ChatTemplate &t, const Json &req, const Rende
     if (choice != "none")
         for (const Json &tool : req["tools"].items()) {
             if (!tool["input_schema"].is_object() || tool["name"].str().empty() || tool["defer_loading"].boolean(false)) continue;
-            specs.push(Json::object().set("description", tool["description"].is_string() ? tool["description"] : Json("")).set("name", tool["name"]).set("parameters", tool["input_schema"]).set("type", "function"));
+            specs.push(Json::object()
+                           .set("description", tool["description"].is_string() ? tool["description"] : Json(""))
+                           .set("name", tool["name"])
+                           .set("parameters", tool["input_schema"])
+                           .set("type", "function"));
         }
     const bool have_tools = !specs.items().empty();
-    if (have_tools) out.pieces.push_back({MarkedText().markup("<|message_system|>tool_declare<|content_xml|>").quote(specs.dump_sorted()).markup("<|end_message|>"), false});
+    if (have_tools)
+        out.pieces.push_back(
+            {MarkedText().markup("<|message_system|>tool_declare<|content_xml|>").quote(specs.dump_sorted()).markup("<|end_message|>"), false});
     std::string sys;
     const Json &system = req["system"];
     if (system.is_string()) sys = system.str();
-    else for (const Json &b : system.items()) {
-        const std::string &text = b["text"].str();
-        if (b["type"].str() != "text" || text.empty() || text.compare(0, 27, "x-anthropic-billing-header:") == 0) continue;
-        if (!sys.empty()) sys += "\n\n";
-        sys += text;
-    }
+    else
+        for (const Json &b : system.items()) {
+            const std::string &text = b["text"].str();
+            if (b["type"].str() != "text" || text.empty() || text.compare(0, 27, "x-anthropic-billing-header:") == 0) continue;
+            if (!sys.empty()) sys += "\n\n";
+            sys += text;
+        }
     if (!sys.empty()) out.pieces.push_back({MarkedText().markup("<|message_system|><|content_text|>").quote(sys).markup("<|end_message|>"), false});
     out.mark_pieces = out.pieces.size();
     const bool forced = have_tools && (choice == "any" || choice == "tool");
@@ -253,7 +328,9 @@ static Prompt render_inkling(const ChatTemplate &t, const Json &req, const Rende
     // The name of the tool each result belongs to.
     auto tool_name = [&](const std::string &id) -> std::string {
         for (const Json &m : messages.items())
-            if (m["role"].str() == "assistant") for (const Json &b : m["content"].items()) if (b["type"].str() == "tool_use" && b["id"].str() == id) return b["name"].str();
+            if (m["role"].str() == "assistant")
+                for (const Json &b : m["content"].items())
+                    if (b["type"].str() == "tool_use" && b["id"].str() == id) return b["name"].str();
         return {};
     };
     const size_t n = messages.items().size();
@@ -262,19 +339,37 @@ static Prompt render_inkling(const ChatTemplate &t, const Json &req, const Rende
         const Json &msg = messages.items()[i];
         const std::string &role = msg["role"].str();
         const Json &content = msg["content"];
-        if (role != "system" && !effort_done) { out.pieces.push_back({effort, false}); effort_done = true; }
+        if (role != "system" && !effort_done) {
+            out.pieces.push_back({effort, false});
+            effort_done = true;
+        }
         if (role == "assistant") {
             if (i == n - 1) break;
             out.pieces.push_back({render_assistant_body(t, content, true), true});
         } else if (role == "user" || role == "system") {
             const char *open = role == "user" ? "<|message_user|><|content_text|>" : "<|message_system|><|content_text|>";
-            if (content.is_string()) { out.pieces.push_back({MarkedText().markup(open).quote(content.str()).markup("<|end_message|>"), false}); continue; }
+            if (content.is_string()) {
+                out.pieces.push_back({MarkedText().markup(open).quote(content.str()).markup("<|end_message|>"), false});
+                continue;
+            }
             for (const Json &b : content.items()) {
                 const std::string &type = b["type"].str();
                 if (type == "tool_result")
-                    out.pieces.push_back({MarkedText().markup("<|message_tool|>").quote(tool_name(b["tool_use_id"].str())).markup("<|content_text|>").quote(result_text(b["content"], req["tools"])).markup("<|end_message|>"), false});
+                    out.pieces.push_back({MarkedText()
+                                              .markup("<|message_tool|>")
+                                              .quote(tool_name(b["tool_use_id"].str()))
+                                              .markup("<|content_text|>")
+                                              .quote(result_text(b["content"], req["tools"]))
+                                              .markup("<|end_message|>"),
+                                          false});
                 else if (type == "text" || type == "image" || type == "document")
-                    out.pieces.push_back({MarkedText().markup(open).quote(type == "text" ? b["text"].str() : type == "image" ? "[image]" : "[document]").markup("<|end_message|>"), false});
+                    out.pieces.push_back({MarkedText()
+                                              .markup(open)
+                                              .quote(type == "text"    ? b["text"].str()
+                                                     : type == "image" ? "[image]"
+                                                                       : "[document]")
+                                              .markup("<|end_message|>"),
+                                          false});
             }
         } else throw std::runtime_error("messages." + std::to_string(i) + ".role: expected \"user\" or \"assistant\"");
     }
@@ -289,8 +384,12 @@ static Prompt render_inkling(const ChatTemplate &t, const Json &req, const Rende
             std::string head = "<|message_model|>" + name + "<|content_invoke_tool_json|>{\"name\":";
             json_quote(head, name);
             head += ",\"args\":";
-            out.reply_prefix.markup(head); out.fed_to_parser = head;
-        } else { out.reply_prefix.markup("<|message_model|>"); out.fed_to_parser = "<|message_model|>"; }
+            out.reply_prefix.markup(head);
+            out.fed_to_parser = head;
+        } else {
+            out.reply_prefix.markup("<|message_model|>");
+            out.fed_to_parser = "<|message_model|>";
+        }
     }
     return out;
 }
@@ -308,13 +407,14 @@ Prompt render_prompt(const ChatTemplate &t, const Json &req, const RenderOptions
     std::string sys;
     const Json &system = req["system"];
     if (system.is_string()) sys = system.str();
-    else for (const Json &b : system.items()) {
-        const std::string &text = b["text"].str();
-        // Claude Code's first system block is a billing note that changes with every request.
-        if (b["type"].str() != "text" || text.empty() || text.compare(0, 27, "x-anthropic-billing-header:") == 0) continue;
-        if (!sys.empty()) sys += "\n\n";
-        sys += text;
-    }
+    else
+        for (const Json &b : system.items()) {
+            const std::string &text = b["text"].str();
+            // Claude Code's first system block is a billing note that changes with every request.
+            if (b["type"].str() != "text" || text.empty() || text.compare(0, 27, "x-anthropic-billing-header:") == 0) continue;
+            if (!sys.empty()) sys += "\n\n";
+            sys += text;
+        }
     // Leading system-role messages belong to the system text as well.
     size_t first = 0;
     for (; first < messages.items().size() && messages.items()[first]["role"].str() == "system"; first++) {
@@ -384,10 +484,12 @@ Prompt render_prompt(const ChatTemplate &t, const Json &req, const RenderOptions
             out.pieces.push_back({MarkedText().markup("<|im_end|>\n"), false});
         } else if (role == "user") {
             // Tool results form one turn; any other content of the message is a turn of its own.
-            MarkedText results; std::string text;
+            MarkedText results;
+            std::string text;
             auto flush_text = [&] {
                 if (text.empty()) return;
-                out.pieces.push_back({MarkedText().markup("<|im_start|>user\n").quote(t.trim ? strip(text) : std::string_view(text)).markup("<|im_end|>\n"), false});
+                out.pieces.push_back(
+                    {MarkedText().markup("<|im_start|>user\n").quote(t.trim ? strip(text) : std::string_view(text)).markup("<|im_end|>\n"), false});
                 text.clear();
             };
             auto flush_results = [&] {
@@ -398,25 +500,28 @@ Prompt render_prompt(const ChatTemplate &t, const Json &req, const RenderOptions
                 results = MarkedText();
             };
             if (content.is_string()) text = content.str();
-            else for (const Json &b : content.items()) {
-                const std::string &type = b["type"].str();
-                if (type == "tool_result") {
-                    flush_text();
-                    const std::string body = result_text(b["content"], req["tools"]);
-                    results.markup("\n<tool_response>\n").quote(t.trim ? strip(body) : std::string_view(body)).markup("\n</tool_response>");
-                } else {
-                    std::string piece = type == "text" ? b["text"].str() : type == "image" ? "[image]" : type == "document" ? "[document]" : "";
-                    if (piece.empty()) continue;
-                    flush_results();
-                    if (!text.empty()) text += "\n";
-                    text += piece;
+            else
+                for (const Json &b : content.items()) {
+                    const std::string &type = b["type"].str();
+                    if (type == "tool_result") {
+                        flush_text();
+                        const std::string body = result_text(b["content"], req["tools"]);
+                        results.markup("\n<tool_response>\n").quote(t.trim ? strip(body) : std::string_view(body)).markup("\n</tool_response>");
+                    } else {
+                        std::string piece = type == "text" ? b["text"].str() : type == "image" ? "[image]" : type == "document" ? "[document]" : "";
+                        if (piece.empty()) continue;
+                        flush_results();
+                        if (!text.empty()) text += "\n";
+                        text += piece;
+                    }
                 }
-            }
-            flush_results(); flush_text();
+            flush_results();
+            flush_text();
             if (content.is_string() && content.str().empty()) out.pieces.push_back({MarkedText().markup("<|im_start|>user\n<|im_end|>\n"), false});
         } else if (role == "system") {
             const std::string body = plain_text(content, "\n");
-            out.pieces.push_back({MarkedText().markup("<|im_start|>system\n").quote(t.trim ? strip(body) : std::string_view(body)).markup("<|im_end|>\n"), false});
+            out.pieces.push_back(
+                {MarkedText().markup("<|im_start|>system\n").quote(t.trim ? strip(body) : std::string_view(body)).markup("<|im_end|>\n"), false});
         } else {
             throw std::runtime_error("messages." + std::to_string(i) + ".role: expected \"user\" or \"assistant\"");
         }
@@ -435,7 +540,10 @@ Prompt render_prompt(const ChatTemplate &t, const Json &req, const RenderOptions
         out.reply_prefix.markup(no_think).markup(call);
         out.fed_to_parser = call;
     } else if (thinking) {
-        if (t.think_open) { out.reply_prefix.markup("<think>\n"); out.starts_reasoning = true; }
+        if (t.think_open) {
+            out.reply_prefix.markup("<think>\n");
+            out.starts_reasoning = true;
+        }
     } else {
         out.reply_prefix.markup(no_think);
     }

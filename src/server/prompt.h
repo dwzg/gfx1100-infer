@@ -42,10 +42,14 @@ struct ChatTemplate {
 struct MarkedText {
     std::string s;
     std::vector<std::pair<size_t, size_t>> literal;
-    MarkedText &markup(std::string_view t) { s += t; return *this; }
+    MarkedText &markup(std::string_view t) {
+        s += t;
+        return *this;
+    }
     MarkedText &quote(std::string_view t) {
         if (t.empty()) return *this;
-        if (!literal.empty() && literal.back().second == s.size()) literal.back().second += t.size(); else literal.emplace_back(s.size(), s.size() + t.size());
+        if (!literal.empty() && literal.back().second == s.size()) literal.back().second += t.size();
+        else literal.emplace_back(s.size(), s.size() + t.size());
         s += t;
         return *this;
     }
@@ -68,7 +72,10 @@ struct Prompt {
     // The prompt in order. A `body` piece is the text of an earlier assistant message between
     // "<|im_start|>assistant\n" and "<|im_end|>": the server substitutes the exact tokens the
     // model generated for it when it still has them.
-    struct Piece { MarkedText text; bool body = false; };
+    struct Piece {
+        MarkedText text;
+        bool body = false;
+    };
     std::vector<Piece> pieces;
     bool has_system = false;        // pieces[0] is the system message
     size_t tools_bytes = 0;         // bytes of pieces[0] up to the end of the tool list (0: not applicable)

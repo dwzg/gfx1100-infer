@@ -53,8 +53,12 @@ double seconds_since(std::chrono::steady_clock::time_point t0) { return std::chr
 
 std::string read_arg_text(const char *arg) {
     if (arg[0] != '@') return arg;
-    FILE *f = fopen(arg + 1, "rb"); if (!f) throw std::runtime_error(std::string("cannot open ") + (arg + 1));
-    std::string s; char buf[65536]; size_t r;
+    FILE *f = fopen(arg + 1, "rb");
+    if (!f) throw std::runtime_error(std::string("cannot open ") + (arg + 1));
+    std::string s;
+    char buf[65536];
+    size_t r;
     while ((r = fread(buf, 1, sizeof buf, f)) > 0) s.append(buf, r);
-    fclose(f); return s;
+    fclose(f);
+    return s;
 }

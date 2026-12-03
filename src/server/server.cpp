@@ -40,10 +40,16 @@ void on_signal(int) { g_stop = true; }
 void logf(const char *fmt, ...) {
     static std::mutex mu;
     std::lock_guard<std::mutex> lock(mu);
-    time_t now = time(nullptr); struct tm tm; localtime_r(&now, &tm);
-    char stamp[16]; strftime(stamp, sizeof stamp, "%H:%M:%S", &tm);
+    time_t now = time(nullptr);
+    struct tm tm;
+    localtime_r(&now, &tm);
+    char stamp[16];
+    strftime(stamp, sizeof stamp, "%H:%M:%S", &tm);
     fprintf(stderr, "[%s] ", stamp);
-    va_list ap; va_start(ap, fmt); vfprintf(stderr, fmt, ap); va_end(ap);
+    va_list ap;
+    va_start(ap, fmt);
+    vfprintf(stderr, fmt, ap);
+    va_end(ap);
     fputc('\n', stderr);
 }
 
@@ -54,27 +60,46 @@ struct HttpRequest {
     std::map<std::string, std::string> headers;   // names in lower case
     std::string body;
     bool keep_alive = true;
-    const std::string &header(const std::string &name) const { static const std::string none; auto it = headers.find(name); return it == headers.end() ? none : it->second; }
+    const std::string &header(const std::string &name) const {
+        static const std::string none;
+        auto it = headers.find(name);
+        return it == headers.end() ? none : it->second;
+    }
 };
 
-struct HttpError { int status; std::string type, message; };
+struct HttpError {
+    int status;
+    std::string type, message;
+};
 
 const char *status_text(int s) {
     switch (s) {
-        case 200: return "OK"; case 400: return "Bad Request"; case 401: return "Unauthorized"; case 404: return "Not Found"; case 405: return "Method Not Allowed";
-        case 413: return "Payload Too Large"; case 500: return "Internal Server Error"; case 503: return "Service Unavailable"; default: return "Error";
+        case 200: return "OK";
+        case 400: return "Bad Request";
+        case 401: return "Unauthorized";
+        case 404: return "Not Found";
+        case 405: return "Method Not Allowed";
+        case 413: return "Payload Too Large";
+        case 500: return "Internal Server Error";
+        case 503: return "Service Unavailable";
+        default: return "Error";
     }
 }
 
 class Conn {
   public:
     explicit Conn(int fd) : fd_(fd) {}
-    ~Conn() { if (fd_ >= 0) close(fd_); }
+    ~Conn() {
+        if (fd_ >= 0) close(fd_);
+    }
 
     bool send_all(std::string_view data) {
         while (!data.empty()) {
             ssize_t n = ::send(fd_, data.data(), data.size(), MSG_NOSIGNAL);
-            if (n < 0) { if (errno == EINTR) continue; return false; }
+            if (n < 0) {
+                if (errno == EINTR) continue;
+                return false;
+            }
             data.remove_prefix((size_t)n);
         }
         return true;
@@ -127,11 +152,13 @@ class Conn {
         if (req.header("transfer-encoding").find("chunked") != std::string::npos) {
             for (;;) {
                 size_t eol;
-                while ((eol = in_.find("\r\n")) == std::string::npos) if (!fill()) return false;
+                while ((eol = in_.find("\r\n")) == std::string::npos)
+                    if (!fill()) return false;
                 size_t len = strtoull(in_.c_str(), nullptr, 16);
                 in_.erase(0, eol + 2);
                 if (req.body.size() + len > limit) throw HttpError{413, "request_too_large", "request body too large"};
-                while (in_.size() < len + 2) if (!fill()) return false;
+                while (in_.size() < len + 2)
+                    if (!fill()) return false;
                 req.body.append(in_, 0, len);
                 in_.erase(0, len + 2);
                 if (len == 0) break;
@@ -139,15 +166,17 @@ class Conn {
         } else if (!req.header("content-length").empty()) {
             size_t len = strtoull(req.header("content-length").c_str(), nullptr, 10);
             if (len > limit) throw HttpError{413, "request_too_large", "request body too large"};
-            while (in_.size() < len) if (!fill()) return false;
+            while (in_.size() < len)
+                if (!fill()) return false;
             req.body = in_.substr(0, len);
             in_.erase(0, len);
         }
         return true;
     }
     void respond(int status, const std::string &content_type, const std::string &body, bool keep_alive, bool head_only = false) {
-        std::string out = "HTTP/1.1 " + std::to_string(status) + " " + status_text(status) + "\r\nContent-Type: " + content_type + "\r\nContent-Length: " + std::to_string(body.size()) +
-                          "\r\nConnection: " + (keep_alive ? "keep-alive" : "close") + "\r\nrequest-id: " + random_id("req_") + "\r\n\r\n";
+        std::string out = "HTTP/1.1 " + std::to_string(status) + " " + status_text(status) + "\r\nContent-Type: " + content_type +
+                          "\r\nContent-Length: " + std::to_string(body.size()) + "\r\nConnection: " + (keep_alive ? "keep-alive" : "close") +
+                          "\r\nrequest-id: " + random_id("req_") + "\r\n\r\n";
         if (!head_only) out += body;
         send_all(out);
     }
@@ -173,7 +202,11 @@ class Conn {
 };
 
 std::string error_body(const std::string &type, const std::string &message) {
-    return Json::object().set("type", "error").set("error", Json::object().set("type", type).set("message", message)).set("request_id", random_id("req_")).dump();
+    return Json::object()
+        .set("type", "error")
+        .set("error", Json::object().set("type", type).set("message", message))
+        .set("request_id", random_id("req_"))
+        .dump();
 }
 
 // A server-sent-event response, sent with chunked transfer encoding.
@@ -184,13 +217,15 @@ class EventStream {
     bool alive() const { return alive_; }
     void start() {
         started_ = true;
-        alive_ = c_.send_all("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: keep-alive\r\nTransfer-Encoding: chunked\r\nrequest-id: " +
+        alive_ = c_.send_all("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: keep-alive\r\nTransfer-Encoding: "
+                             "chunked\r\nrequest-id: " +
                              random_id("req_") + "\r\n\r\n");
         last_ = Clock::now();
     }
     void event(const char *name, const Json &data) {
         std::string payload = std::string("event: ") + name + "\ndata: " + data.dump() + "\n\n";
-        char len[20]; snprintf(len, sizeof len, "%zx\r\n", payload.size());
+        char len[20];
+        snprintf(len, sizeof len, "%zx\r\n", payload.size());
         if (alive_) alive_ = c_.send_all(std::string(len) + payload + "\r\n");
         last_ = Clock::now();
     }
@@ -198,7 +233,9 @@ class EventStream {
     void ping_if_quiet(double after_seconds = 5.0) {
         if (seconds_since(last_) >= after_seconds) event("ping", Json::object().set("type", "ping"));
     }
-    void finish() { if (alive_) alive_ = c_.send_all("0\r\n\r\n"); }
+    void finish() {
+        if (alive_) alive_ = c_.send_all("0\r\n\r\n");
+    }
 
   private:
     Conn &c_;
@@ -216,7 +253,8 @@ size_t common_prefix(const std::vector<int32_t> &a, const std::vector<int32_t> &
 
 class Service {
   public:
-    Service(GpuModel &model, const Tokenizer &tok, const ChatTemplate &tmpl, const ServerOptions &opt) : tok_(tok), tmpl_(tmpl), opt_(opt), cache_(model, opt.cache) {
+    Service(GpuModel &model, const Tokenizer &tok, const ChatTemplate &tmpl, const ServerOptions &opt)
+        : tok_(tok), tmpl_(tmpl), opt_(opt), cache_(model, opt.cache) {
         if (!tmpl.body_end.empty()) body_end_ids_ = tok.encode(tmpl.body_end, false, true);
     }
 
@@ -224,7 +262,8 @@ class Service {
         const bool head = req.method == "HEAD";
         if (!opt_.api_key.empty() && req.path.compare(0, 4, "/v1/") == 0) {
             const std::string &bearer = req.header("authorization");
-            if (req.header("x-api-key") != opt_.api_key && bearer != "Bearer " + opt_.api_key) throw HttpError{401, "authentication_error", "invalid x-api-key"};
+            if (req.header("x-api-key") != opt_.api_key && bearer != "Bearer " + opt_.api_key)
+                throw HttpError{401, "authentication_error", "invalid x-api-key"};
         }
         if (req.path == "/v1/messages" && req.method == "POST") return messages(c, req);
         if (req.path == "/v1/messages/count_tokens" && req.method == "POST") {
@@ -233,8 +272,13 @@ class Service {
             return c.respond(200, "application/json", Json::object().set("input_tokens", (int64_t)b.ids.size()).dump(), req.keep_alive);
         }
         if (req.path == "/v1/models" && (req.method == "GET" || head)) {
-            Json m = Json::object().set("type", "model").set("id", opt_.model_id).set("display_name", opt_.model_id).set("created_at", "2025-01-01T00:00:00Z")
-                         .set("max_input_tokens", (int64_t)cache_.limit()).set("max_tokens", (int64_t)cache_.limit());
+            Json m = Json::object()
+                         .set("type", "model")
+                         .set("id", opt_.model_id)
+                         .set("display_name", opt_.model_id)
+                         .set("created_at", "2025-01-01T00:00:00Z")
+                         .set("max_input_tokens", (int64_t)cache_.limit())
+                         .set("max_tokens", (int64_t)cache_.limit());
             Json list = Json::object().set("data", Json::array().push(m)).set("has_more", false).set("first_id", opt_.model_id).set("last_id", opt_.model_id);
             return c.respond(200, "application/json", list.dump(), req.keep_alive, head);
         }
@@ -264,10 +308,18 @@ class Service {
     std::vector<int32_t> encode(const MarkedText &t) {
         std::string key = t.s;
         key += '\x01';
-        for (auto [b, e] : t.literal) { key += std::to_string(b); key += '-'; key += std::to_string(e); key += ','; }
+        for (auto [b, e] : t.literal) {
+            key += std::to_string(b);
+            key += '-';
+            key += std::to_string(e);
+            key += ',';
+        }
         auto it = token_cache_.find(key);
         if (it != token_cache_.end()) return it->second;
-        if (token_cache_bytes_ > (256u << 20)) { token_cache_.clear(); token_cache_bytes_ = 0; }
+        if (token_cache_bytes_ > (256u << 20)) {
+            token_cache_.clear();
+            token_cache_bytes_ = 0;
+        }
         std::vector<int32_t> ids = tok_.encode(t.s, false, true, &t.literal);
         token_cache_bytes_ += key.size() + ids.size() * 4;
         return token_cache_.emplace(std::move(key), std::move(ids)).first->second;
@@ -281,7 +333,9 @@ class Service {
         const std::string &effort = body["output_config"]["effort"].str();
         ro.effort = !opt_.effort.empty() ? opt_.effort : effort == "low" || effort == "medium" ? effort : "high";
         ro.keep_thinking = opt_.keep_thinking;
-        try { b.prompt = render_prompt(tmpl_, body, ro); } catch (const std::exception &e) { throw HttpError{400, "invalid_request_error", e.what()}; }
+        try {
+            b.prompt = render_prompt(tmpl_, body, ro);
+        } catch (const std::exception &e) { throw HttpError{400, "invalid_request_error", e.what()}; }
 
         std::lock_guard<std::mutex> lock(tok_mu_);
         for (size_t i = 0; i < b.prompt.pieces.size(); i++) {
@@ -289,7 +343,10 @@ class Service {
             if (piece.body) {
                 // An earlier reply: the tokens it was generated as, if this server generated it.
                 auto it = generated_.find(piece.text.s);
-                if (it != generated_.end()) { b.ids.insert(b.ids.end(), it->second.begin(), it->second.end()); continue; }
+                if (it != generated_.end()) {
+                    b.ids.insert(b.ids.end(), it->second.begin(), it->second.end());
+                    continue;
+                }
             }
             const std::vector<int32_t> ids = encode(piece.text);
             if (i == 0 && b.prompt.has_system) {
@@ -298,7 +355,8 @@ class Service {
                 if (b.prompt.tools_bytes > 0) {
                     MarkedText head;
                     head.s = piece.text.s.substr(0, b.prompt.tools_bytes);
-                    for (auto [lb, le] : piece.text.literal) if (lb < head.s.size()) head.literal.emplace_back(lb, std::min(le, head.s.size()));
+                    for (auto [lb, le] : piece.text.literal)
+                        if (lb < head.s.size()) head.literal.emplace_back(lb, std::min(le, head.s.size()));
                     size_t same = common_prefix(encode(head), ids);
                     if (same > 64) b.marks.push_back((int)same - 2);   // the last tokens may spell differently when other text follows
                 }
@@ -316,15 +374,22 @@ class Service {
         std::string key = render_assistant_body(tmpl_, blocks, true).s;
         std::lock_guard<std::mutex> lock(tok_mu_);
         if (generated_.emplace(key, std::move(tokens)).second) generated_order_.push_back(std::move(key));
-        while (generated_order_.size() > 4096) { generated_.erase(generated_order_.front()); generated_order_.pop_front(); }
+        while (generated_order_.size() > 4096) {
+            generated_.erase(generated_order_.front());
+            generated_order_.pop_front();
+        }
     }
 
     void messages(Conn &c, const HttpRequest &req) {
         const Clock::time_point t_start = Clock::now();
         if (!opt_.dump_dir.empty()) {
             static std::atomic<int> serial{0};
-            char name[64]; snprintf(name, sizeof name, "/request-%04d.json", ++serial);
-            if (FILE *f = fopen((opt_.dump_dir + name).c_str(), "wb")) { fwrite(req.body.data(), 1, req.body.size(), f); fclose(f); }
+            char name[64];
+            snprintf(name, sizeof name, "/request-%04d.json", ++serial);
+            if (FILE *f = fopen((opt_.dump_dir + name).c_str(), "wb")) {
+                fwrite(req.body.data(), 1, req.body.size(), f);
+                fclose(f);
+            }
         }
         const Json body = parse_body(req);
         const bool stream = body["stream"].boolean(false);
@@ -335,7 +400,8 @@ class Service {
         int max_tokens = (int)body["max_tokens"].integer(opt_.default_max_tokens);
         if (max_tokens < 1) throw HttpError{400, "invalid_request_error", "max_tokens: must be at least 1"};
         std::vector<std::string> stops;
-        for (const Json &s : body["stop_sequences"].items()) if (s.is_string()) stops.push_back(s.str());
+        for (const Json &s : body["stop_sequences"].items())
+            if (s.is_string()) stops.push_back(s.str());
         SamplerParams sp = opt_.sampling;
         if (opt_.client_sampling) {
             if (body["temperature"].is_number()) sp.temperature = (float)body["temperature"].number();
@@ -354,7 +420,10 @@ class Service {
         std::unique_lock<std::mutex> gpu(gpu_mu_, std::try_to_lock);
         while (!gpu.owns_lock() && !gpu.try_lock()) {
             std::this_thread::sleep_for(std::chrono::milliseconds(20));
-            if (gone()) { logf("request cancelled while waiting for the GPU"); return; }
+            if (gone()) {
+                logf("request cancelled while waiting for the GPU");
+                return;
+            }
             if (stream) es.ping_if_quiet();
         }
         const double waited = seconds_since(t_start);
@@ -374,48 +443,72 @@ class Service {
             });
             t_prompt = seconds_since(t0);
             cancelled = prep.cancelled;
-            usage.set("input_tokens", (int64_t)(n_prompt - prep.reused)).set("cache_creation_input_tokens", 0).set("cache_read_input_tokens", (int64_t)prep.reused).set("output_tokens", 0);
+            usage.set("input_tokens", (int64_t)(n_prompt - prep.reused))
+                .set("cache_creation_input_tokens", 0)
+                .set("cache_read_input_tokens", (int64_t)prep.reused)
+                .set("output_tokens", 0);
             if (stream && !cancelled)
-                es.event("message_start", Json::object().set("type", "message_start").set("message",
-                         Json::object().set("id", id).set("type", "message").set("role", "assistant").set("model", model).set("content", Json::array())
-                             .set("stop_reason", nullptr).set("stop_sequence", nullptr).set("usage", usage)));
+                es.event("message_start", Json::object()
+                                              .set("type", "message_start")
+                                              .set("message", Json::object()
+                                                                  .set("id", id)
+                                                                  .set("type", "message")
+                                                                  .set("role", "assistant")
+                                                                  .set("model", model)
+                                                                  .set("content", Json::array())
+                                                                  .set("stop_reason", nullptr)
+                                                                  .set("stop_sequence", nullptr)
+                                                                  .set("usage", usage)));
 
             ReplyParser parser(tmpl_, body["tools"], b.prompt.starts_reasoning, stops);
             Sampler sampler(sp);
             std::vector<int32_t> raw = b.prefix;     // the reply's body as tokens, for remember()
             std::vector<ReplyEvent> events;
-            int index = -1; bool open_thinking = false;
+            int index = -1;
+            bool open_thinking = false;
             auto deliver = [&] {
-                if (stream) for (const ReplyEvent &e : events) {
-                    switch (e.kind) {
-                        case ReplyEvent::ThinkingStart: case ReplyEvent::TextStart: case ReplyEvent::ToolStart: {
-                            Json block = Json::object();
-                            if (e.kind == ReplyEvent::ThinkingStart) block.set("type", "thinking").set("thinking", "").set("signature", "");
-                            else if (e.kind == ReplyEvent::TextStart) block.set("type", "text").set("text", "");
-                            else block.set("type", "tool_use").set("id", e.id).set("name", e.text).set("input", Json::object());
-                            open_thinking = e.kind == ReplyEvent::ThinkingStart;
-                            es.event("content_block_start", Json::object().set("type", "content_block_start").set("index", ++index).set("content_block", block));
-                            break;
+                if (stream)
+                    for (const ReplyEvent &e : events) {
+                        switch (e.kind) {
+                            case ReplyEvent::ThinkingStart:
+                            case ReplyEvent::TextStart:
+                            case ReplyEvent::ToolStart: {
+                                Json block = Json::object();
+                                if (e.kind == ReplyEvent::ThinkingStart) block.set("type", "thinking").set("thinking", "").set("signature", "");
+                                else if (e.kind == ReplyEvent::TextStart) block.set("type", "text").set("text", "");
+                                else block.set("type", "tool_use").set("id", e.id).set("name", e.text).set("input", Json::object());
+                                open_thinking = e.kind == ReplyEvent::ThinkingStart;
+                                es.event("content_block_start",
+                                         Json::object().set("type", "content_block_start").set("index", ++index).set("content_block", block));
+                                break;
+                            }
+                            case ReplyEvent::ThinkingDelta:
+                            case ReplyEvent::TextDelta:
+                            case ReplyEvent::ToolDelta: {
+                                Json delta = Json::object();
+                                if (e.kind == ReplyEvent::ThinkingDelta) delta.set("type", "thinking_delta").set("thinking", e.text);
+                                else if (e.kind == ReplyEvent::TextDelta) delta.set("type", "text_delta").set("text", e.text);
+                                else delta.set("type", "input_json_delta").set("partial_json", e.text);
+                                es.event("content_block_delta", Json::object().set("type", "content_block_delta").set("index", index).set("delta", delta));
+                                break;
+                            }
+                            case ReplyEvent::BlockStop:
+                                if (open_thinking)
+                                    es.event("content_block_delta", Json::object()
+                                                                        .set("type", "content_block_delta")
+                                                                        .set("index", index)
+                                                                        .set("delta", Json::object().set("type", "signature_delta").set("signature", "local")));
+                                open_thinking = false;
+                                es.event("content_block_stop", Json::object().set("type", "content_block_stop").set("index", index));
+                                break;
                         }
-                        case ReplyEvent::ThinkingDelta: case ReplyEvent::TextDelta: case ReplyEvent::ToolDelta: {
-                            Json delta = Json::object();
-                            if (e.kind == ReplyEvent::ThinkingDelta) delta.set("type", "thinking_delta").set("thinking", e.text);
-                            else if (e.kind == ReplyEvent::TextDelta) delta.set("type", "text_delta").set("text", e.text);
-                            else delta.set("type", "input_json_delta").set("partial_json", e.text);
-                            es.event("content_block_delta", Json::object().set("type", "content_block_delta").set("index", index).set("delta", delta));
-                            break;
-                        }
-                        case ReplyEvent::BlockStop:
-                            if (open_thinking) es.event("content_block_delta", Json::object().set("type", "content_block_delta").set("index", index).set("delta",
-                                                        Json::object().set("type", "signature_delta").set("signature", "local")));
-                            open_thinking = false;
-                            es.event("content_block_stop", Json::object().set("type", "content_block_stop").set("index", index));
-                            break;
                     }
-                }
                 events.clear();
             };
-            if (!b.prompt.fed_to_parser.empty()) { parser.feed(b.prompt.fed_to_parser, events); deliver(); }
+            if (!b.prompt.fed_to_parser.empty()) {
+                parser.feed(b.prompt.fed_to_parser, events);
+                deliver();
+            }
 
             const Clock::time_point t1 = Clock::now();
             bool complete = false;
@@ -424,15 +517,28 @@ class Service {
             // the engine. Negative: the reply ends here, the token (if any) is not to be evaluated.
             auto step = [&](const float *logits) -> int32_t {
                 if (cancelled) return -1;
-                if (n_out >= max_tokens) { stop_reason = "max_tokens"; return -1; }
+                if (n_out >= max_tokens) {
+                    stop_reason = "max_tokens";
+                    return -1;
+                }
                 const int32_t token = sampler.sample(logits, nv);
-                if (tok_.is_eog(token)) { complete = true; return -1; }
+                if (tok_.is_eog(token)) {
+                    complete = true;
+                    return -1;
+                }
                 n_out++;
                 raw.push_back(token);
                 parser.feed(tok_.piece(token), events);
                 deliver();
-                if (parser.stopped()) { stop_reason = "stop_sequence"; stop_sequence = parser.stop_sequence(); return -1; }
-                if (gone()) { cancelled = true; return -1; }
+                if (parser.stopped()) {
+                    stop_reason = "stop_sequence";
+                    stop_sequence = parser.stop_sequence();
+                    return -1;
+                }
+                if (gone()) {
+                    cancelled = true;
+                    return -1;
+                }
                 if (stream) es.ping_if_quiet();
                 return token;
             };
@@ -441,7 +547,8 @@ class Service {
             // one. step() sees every token in the same order either way.
             Lookup lookup(opt_.lookup);
             const bool guessing = opt_.lookup > 0;
-            if (guessing) for (int32_t t : b.ids) lookup.push(t);
+            if (guessing)
+                for (int32_t t : b.ids) lookup.push(t);
             int run_len = 4, n_guesses = 0, n_guessed = 0, n_right = 0;
             std::vector<int32_t> followed;
             for (int32_t token = step(cache_.logits().data()); token >= 0;) {
@@ -449,13 +556,25 @@ class Service {
                 int n = 1;
                 if (guessing) {
                     n += lookup.guess(token, group + 1, run_len - 1);
-                    for (int i = 1; i < n; i++) if (tok_.is_eog(group[i])) { n = i; break; }
+                    for (int i = 1; i < n; i++)
+                        if (tok_.is_eog(group[i])) {
+                            n = i;
+                            break;
+                        }
                     lookup.push(token);
                 }
                 followed.clear();
-                if (!cache_.push_guess(group, n, step, followed)) { stop_reason = "max_tokens"; break; }   // the context is full
+                if (!cache_.push_guess(group, n, step, followed)) {
+                    stop_reason = "max_tokens";
+                    break;
+                }   // the context is full
                 const int kept = (int)followed.size();
-                if (n > 1) { n_guesses++; n_guessed += n - 1; n_right += kept - 1; lookup.result(kept - 1, n - 1); }
+                if (n > 1) {
+                    n_guesses++;
+                    n_guessed += n - 1;
+                    n_right += kept - 1;
+                    lookup.result(kept - 1, n - 1);
+                }
                 for (int i = 1; i < kept; i++) lookup.push(group[i]);
                 run_len = n > 1 && kept == n ? std::min(2 * run_len, 16) : 4;   // 4, 8, 16 while the guesses hold (the engine takes up to GpuModel::guess_max)
                 token = followed.back();
@@ -475,7 +594,9 @@ class Service {
             return;
         } catch (const std::exception &e) {
             // The engine may be anywhere now; start from a clean slate next time.
-            try { cache_.clear(); } catch (const std::exception &) {}
+            try {
+                cache_.clear();
+            } catch (const std::exception &) {}
             logf("error: %s", e.what());
             if (!stream) throw HttpError{500, "api_error", e.what()};
             es.event("error", Json::object().set("type", "error").set("error", Json::object().set("type", "api_error").set("message", e.what())));
@@ -486,20 +607,31 @@ class Service {
         gpu.unlock();
 
         if (prep.from_disk) logf("started from %d stored tokens of processed prompt", prep.from_disk);
-        logf("%s%d prompt tokens (%d reused, %d processed in %.1f s%s), %d generated in %.1f s (%.1f tok/s), %s; %s", cancelled ? "cancelled: " : "", n_prompt, prep.reused, prep.evaluated,
-             t_prompt, waited > 0.5 ? (", waited " + std::to_string((int)waited) + " s").c_str() : "", n_out, t_gen, n_out > 1 && t_gen > 0 ? n_out / t_gen : 0.0, stop_reason.c_str(), state.c_str());
+        logf("%s%d prompt tokens (%d reused, %d processed in %.1f s%s), %d generated in %.1f s (%.1f tok/s), %s; %s", cancelled ? "cancelled: " : "", n_prompt,
+             prep.reused, prep.evaluated, t_prompt, waited > 0.5 ? (", waited " + std::to_string((int)waited) + " s").c_str() : "", n_out, t_gen,
+             n_out > 1 && t_gen > 0 ? n_out / t_gen : 0.0, stop_reason.c_str(), state.c_str());
         if (opt_.log_prompts) logf("reply:\n%s", blocks.dump().c_str());
         if (cancelled) return;
 
         usage.set("output_tokens", (int64_t)n_out);
         const Json stop_seq = stop_sequence.empty() ? Json() : Json(stop_sequence);
         if (stream) {
-            es.event("message_delta", Json::object().set("type", "message_delta").set("delta", Json::object().set("stop_reason", stop_reason).set("stop_sequence", stop_seq)).set("usage", usage));
+            es.event("message_delta", Json::object()
+                                          .set("type", "message_delta")
+                                          .set("delta", Json::object().set("stop_reason", stop_reason).set("stop_sequence", stop_seq))
+                                          .set("usage", usage));
             es.event("message_stop", Json::object().set("type", "message_stop"));
             es.finish();
         } else {
-            Json msg = Json::object().set("id", id).set("type", "message").set("role", "assistant").set("model", model).set("content", blocks)
-                           .set("stop_reason", stop_reason).set("stop_sequence", stop_seq).set("usage", usage);
+            Json msg = Json::object()
+                           .set("id", id)
+                           .set("type", "message")
+                           .set("role", "assistant")
+                           .set("model", model)
+                           .set("content", blocks)
+                           .set("stop_reason", stop_reason)
+                           .set("stop_sequence", stop_seq)
+                           .set("usage", usage);
             c.respond(200, "application/json", msg.dump(), req.keep_alive);
         }
     }
@@ -539,11 +671,13 @@ void serve_connection(Service &svc, int fd) {
     }
 }
 
-}  // namespace
+}   // namespace
 
 int serve(GpuModel &model, const Tokenizer &tok, const ChatTemplate &tmpl, const ServerOptions &opt) {
     struct addrinfo hints{}, *res = nullptr;
-    hints.ai_family = AF_UNSPEC; hints.ai_socktype = SOCK_STREAM; hints.ai_flags = AI_PASSIVE;
+    hints.ai_family = AF_UNSPEC;
+    hints.ai_socktype = SOCK_STREAM;
+    hints.ai_flags = AI_PASSIVE;
     if (getaddrinfo(opt.host.c_str(), std::to_string(opt.port).c_str(), &hints, &res) != 0 || !res) throw std::runtime_error("cannot resolve " + opt.host);
     int ls = socket(res->ai_family, res->ai_socktype, res->ai_protocol);
     int one = 1;
@@ -556,8 +690,10 @@ int serve(GpuModel &model, const Tokenizer &tok, const ChatTemplate &tmpl, const
     }
     freeaddrinfo(res);
     signal(SIGPIPE, SIG_IGN);
-    struct sigaction sa{}; sa.sa_handler = on_signal;
-    sigaction(SIGINT, &sa, nullptr); sigaction(SIGTERM, &sa, nullptr);
+    struct sigaction sa{};
+    sa.sa_handler = on_signal;
+    sigaction(SIGINT, &sa, nullptr);
+    sigaction(SIGTERM, &sa, nullptr);
 
     Service svc(model, tok, tmpl, opt);
     std::atomic<int> active{0};
@@ -569,7 +705,10 @@ int serve(GpuModel &model, const Tokenizer &tok, const ChatTemplate &tmpl, const
         if (fd < 0) continue;
         setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
         active++;
-        std::thread([&svc, &active, fd] { serve_connection(svc, fd); active--; }).detach();
+        std::thread([&svc, &active, fd] {
+            serve_connection(svc, fd);
+            active--;
+        }).detach();
     }
     close(ls);
     logf("shutting down");
@@ -577,4 +716,4 @@ int serve(GpuModel &model, const Tokenizer &tok, const ChatTemplate &tmpl, const
     return 0;
 }
 
-}  // namespace gfx
+}   // namespace gfx

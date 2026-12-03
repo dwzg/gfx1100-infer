@@ -47,7 +47,11 @@ struct ModelDesc {
     const TensorInfo *tok_embd = nullptr, *output_norm = nullptr, *output = nullptr;
     std::vector<LayerDesc> layers;
 
-    int n_attn_layers() const { int n = 0; for (const auto &l : layers) n += !l.recurrent; return n; }
+    int n_attn_layers() const {
+        int n = 0;
+        for (const auto &l : layers) n += !l.recurrent;
+        return n;
+    }
     // Bytes of key/value cache one token occupies, for a given bytes-per-element.
     uint64_t kv_bytes_per_token(int elem_bytes) const { return (uint64_t)n_attn_layers() * 2 * n_head_kv * head_dim * elem_bytes; }
     // Bytes of context-independent recurrent state (fp32).

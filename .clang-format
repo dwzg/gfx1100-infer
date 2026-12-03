@@ -1,0 +1,29 @@
+# The code's own style, made checkable: four spaces, long lines (dispatches carry many bindings),
+# short ifs, loops and functions on one line. Checked in CI with the clang-format version pinned
+# in .github/workflows/build.yml; `scripts/format.sh` applies it.
+BasedOnStyle: LLVM
+IndentWidth: 4
+ColumnLimit: 160
+AccessModifierOffset: -2
+PointerAlignment: Right
+SortIncludes: Never
+ReflowComments: false
+AllowShortFunctionsOnASingleLine: All
+AllowShortIfStatementsOnASingleLine: AllIfsAndElse
+AllowShortLoopsOnASingleLine: true
+AllowShortBlocksOnASingleLine: Always
+AllowShortCaseLabelsOnASingleLine: true
+AllowShortLambdasOnASingleLine: All
+AllowShortEnumsOnASingleLine: true
+BinPackArguments: true
+BinPackParameters: true
+AlignAfterOpenBracket: Align
+AlignTrailingComments:
+  Kind: Leave
+SpacesBeforeTrailingComments: 3
+Cpp11BracedListStyle: true
+IndentCaseLabels: true
+NamespaceIndentation: None
+FixNamespaceComments: true
+KeepEmptyLinesAtTheStartOfBlocks: false
+MaxEmptyLinesToKeep: 1

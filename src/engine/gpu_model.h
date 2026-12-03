@@ -24,12 +24,13 @@ class GpuModel {
     // n_ctx <= 0: use as much context as fits in the GPU memory that is free after loading the
     //      weights (capped at the model's trained context), keeping `reserve_bytes` unallocated.
     // batch: how many prompt tokens are processed together (1 disables batching).
-    GpuModel(Device &dev, const GGUF &g, const ModelDesc &desc, int n_ctx, bool force_fp16 = false, bool kv8 = false, uint64_t reserve_bytes = 256ull << 20, int batch = k_default_batch, bool allow_wmma = true);
+    GpuModel(Device &dev, const GGUF &g, const ModelDesc &desc, int n_ctx, bool force_fp16 = false, bool kv8 = false, uint64_t reserve_bytes = 256ull << 20,
+             int batch = k_default_batch, bool allow_wmma = true);
     // Inkling 2 models. `want_expert`, a testing aid, limits which experts are uploaded (the rest
     // of each layer's expert buffer is left unwritten), for machines that cannot hold them all.
     using ExpertFilter = std::function<bool(int layer, int expert)>;
-    GpuModel(Device &dev, const GGUF &g, const InklingDesc &desc, int n_ctx, bool kv8 = false, uint64_t reserve_bytes = 256ull << 20, int batch = k_default_batch, bool allow_wmma = true,
-             const ExpertFilter &want_expert = {});
+    GpuModel(Device &dev, const GGUF &g, const InklingDesc &desc, int n_ctx, bool kv8 = false, uint64_t reserve_bytes = 256ull << 20,
+             int batch = k_default_batch, bool allow_wmma = true, const ExpertFilter &want_expert = {});
     static uint64_t bytes_per_token(const InklingDesc &d, bool kv8);
     // The experts the last token used, per cache slot (Inkling; for tests).
     std::vector<std::vector<int>> last_experts();
@@ -121,38 +122,45 @@ class GpuModel {
     // Forget the recorded forward passes; they are recorded again on use (after switching profiling on or off).
     void clear_programs() { programs_.clear(); }
 
-    static constexpr int k_default_batch = 256;                 // tokens per prompt batch: two passes of the matrix kernels; 1,219 tok/s against 1,157 at 128 (27B model, stock 7900 XTX)
-    static constexpr int k_default_batch_ink = 2048;            // for an Inkling model: its experts are shared among a batch's tokens, the more tokens the more (text, stock 7900 XTX: 1,631 tok/s at 256, 2,417 at 1,024, 2,659 at 2,048)
-    static constexpr uint32_t k_hpad = 64;                      // unused elements after each token's row of half-precision activations (H_PAD in common.glsl)
-    static constexpr uint32_t k_wmma_group = 128;               // tokens per workgroup of the matrix-instruction kernels (16 * NTT in matvec_q.comp)
+    static constexpr int k_default_batch =
+        256;                 // tokens per prompt batch: two passes of the matrix kernels; 1,219 tok/s against 1,157 at 128 (27B model, stock 7900 XTX)
+    static constexpr int k_default_batch_ink =
+        2048;   // for an Inkling model: its experts are shared among a batch's tokens, the more tokens the more (text, stock 7900 XTX: 1,631 tok/s at 256, 2,417 at 1,024, 2,659 at 2,048)
+    static constexpr uint32_t k_hpad = 64;   // unused elements after each token's row of half-precision activations (H_PAD in common.glsl)
+    static constexpr uint32_t k_wmma_group = 128;   // tokens per workgroup of the matrix-instruction kernels (16 * NTT in matvec_q.comp)
 
   private:
     bool tile_forced_ = false, logits_every_batch_ = false;
     size_t ink_logit_rows_ = 0;   // rows of an Inkling model's output projection
-    uint32_t tile_ = 4;                                         // tokens per workgroup in the batched matrix kernels (T in the shaders): 4, or 2 with GFX_TILE=2
-    static constexpr uint32_t k_wmma_tile = 16;                 // tokens per tile of the matrix-instruction kernels (inputs are converted in whole tiles)
-    static constexpr uint32_t k_wmma_min_tokens = 17;           // below this the portable batched kernels are used (16 tokens of a 27B model: 50 ms in one pass of theirs, 69 on the matrix instructions; 24 tokens: 86 and 73)
-    static constexpr uint32_t k_rows2_min = 4096;               // rows from which the portable batched kernels take two rows per lane
-    static constexpr uint32_t k_wmma_min_ink = 8;               // an Inkling model: 8 tokens 298 tok/s against 291 on the portable kernels, 9: 324 and 241, 16: 423 and 350; below it the portable ones (7: 269 against 267, 6: 247 and 234, 5: 222 and 203)
-    uint32_t wmma_min_ = k_wmma_min_tokens;                     // the one in use (GFX_WMMA_MIN)
-    static constexpr uint64_t k_scores_budget = 64ull << 20;    // bytes of score scratch (bounds how many queries are scored together)
+    uint32_t tile_ = 4;   // tokens per workgroup in the batched matrix kernels (T in the shaders): 4, or 2 with GFX_TILE=2
+    static constexpr uint32_t k_wmma_tile = 16;   // tokens per tile of the matrix-instruction kernels (inputs are converted in whole tiles)
+    static constexpr uint32_t k_wmma_min_tokens =
+        17;   // below this the portable batched kernels are used (16 tokens of a 27B model: 50 ms in one pass of theirs, 69 on the matrix instructions; 24 tokens: 86 and 73)
+    static constexpr uint32_t k_rows2_min = 4096;   // rows from which the portable batched kernels take two rows per lane
+    static constexpr uint32_t k_wmma_min_ink =
+        8;   // an Inkling model: 8 tokens 298 tok/s against 291 on the portable kernels, 9: 324 and 241, 16: 423 and 350; below it the portable ones (7: 269 against 267, 6: 247 and 234, 5: 222 and 203)
+    uint32_t wmma_min_ = k_wmma_min_tokens;   // the one in use (GFX_WMMA_MIN)
+    static constexpr uint64_t k_scores_budget = 64ull << 20;   // bytes of score scratch (bounds how many queries are scored together)
     struct Matrix {
         uint32_t n_in = 0, n_out = 0;
-        const struct PackFormat *fmt = nullptr;  // native quantised layout, or nullptr for fp16 rows
-        std::vector<Buffer> chunks;       // consecutive row ranges
-        std::vector<uint32_t> chunk_rows; // rows in each chunk (its plane stride is rows rounded up to 64)
-        std::vector<uint32_t> chunk_stride;  // optional explicit plane stride (when only some rows are computed)
+        const struct PackFormat *fmt = nullptr;   // native quantised layout, or nullptr for fp16 rows
+        std::vector<Buffer> chunks;   // consecutive row ranges
+        std::vector<uint32_t> chunk_rows;   // rows in each chunk (its plane stride is rows rounded up to 64)
+        std::vector<uint32_t> chunk_stride;   // optional explicit plane stride (when only some rows are computed)
         uint32_t stride(size_t c) const { return c < chunk_stride.size() ? chunk_stride[c] : (chunk_rows[c] + 63) / 64 * 64; }
-        Buffer bias;                      // fp32, optional
+        Buffer bias;   // fp32, optional
     };
     // An activation vector that feeds matrix products, with its 16-column block sums.
-    struct Vec { Buffer v, s, h; uint32_t n = 0; };   // h: half-precision copy (matrix-instruction path only)
+    struct Vec {
+        Buffer v, s, h;
+        uint32_t n = 0;
+    };   // h: half-precision copy (matrix-instruction path only)
     struct Layer {
         bool recurrent = false;
         Buffer attn_norm, ffn_norm, qk_norm;
         Matrix wq, wk, wv, wo, wqkv, wz, wbeta, walpha, ssm_out, ffn_gate, ffn_up, ffn_down;
-        Matrix ffn_gu;                    // gate and up with their rows interleaved (then ffn_gate and ffn_up are empty)
-        Buffer kc, vc;                    // key cache (plane-major) / value cache (row-major)
+        Matrix ffn_gu;   // gate and up with their rows interleaved (then ffn_gate and ffn_up are empty)
+        Buffer kc, vc;   // key cache (plane-major) / value cache (row-major)
         Buffer conv_w, dt, a, ssm_norm, state, hist;
         Buffer g_mixed, g_qkv, g_alpha, g_beta;   // a guess's inputs to this layer's state update, per token (see eval_guess)
         bool has_qk_norm = false;
@@ -169,25 +177,32 @@ class GpuModel {
     // Single-token products of matrices with few rows are computed in column segments (see
     // matvec_q.comp) into a partial buffer; the sums are emitted together by flush_sums(), which
     // must run before anything reads the results.
-    struct PendingSum { Buffer part, y; uint32_t n, segs, stride; };
+    struct PendingSum {
+        Buffer part, y;
+        uint32_t n, segs, stride;
+    };
     std::vector<PendingSum> sums_;
     std::vector<Buffer> part_pool_, bpart_pool_;   // partial results: single-token products; batched ones
     size_t part_next_ = 0, bpart_next_ = 0;
-    static constexpr uint32_t k_wmma_waves = 960;               // waves a matrix-instruction product is spread over (measured: 160 waves run at half the speed; 1,280 is 1% slower in the model, 640 3%)
-    bool seg_ = false, flushing_ = false;          // segmenting allowed (while recording a program that watches its steps)
+    static constexpr uint32_t k_wmma_waves =
+        960;   // waves a matrix-instruction product is spread over (measured: 160 waves run at half the speed; 1,280 is 1% slower in the model, 640 3%)
+    bool seg_ = false, flushing_ = false;   // segmenting allowed (while recording a program that watches its steps)
     void flush_sums(Program &p);
-    void watch_sums(Program &p);                   // from here on, a step that touches a pending sum's result gets it summed first
+    void watch_sums(Program &p);   // from here on, a step that touches a pending sum's result gets it summed first
     uint64_t batch_part_bytes() const;
     Buffer batch_part(uint64_t bytes);
-    struct Parts { Buffer buf; uint32_t segs, stride; };
-    Parts take_parts(const Buffer &y);             // for a kernel that adds up the partial results itself: y's pending sum (then removed), or y as a single part
+    struct Parts {
+        Buffer buf;
+        uint32_t segs, stride;
+    };
+    Parts take_parts(const Buffer &y);   // for a kernel that adds up the partial results itself: y's pending sum (then removed), or y as a single part
     bool use_wmma(const Matrix &m, uint32_t n_tokens) const;
     void dispatch_wmma(Program &p, const Matrix &m, size_t chunk, uint32_t row0, const Buffer &xh, const Buffer &y, uint32_t n_tokens, bool may_split = false);
     void to_half(Program &p, const Vec &x, uint64_t row, uint64_t tokens);
     std::vector<const Matrix *> ink_matrices() const;
     std::vector<Buffer> ink_guess_state() const;   // what eval_guess keeps a copy of for an Inkling model
-    void verify_xw();                               // the on-device check of the experts' matrix-instruction kernels
-    bool ink_guess_keep();                          // sets up what a guess's pass keeps for ink_guess_fix; false: wrong guesses are run again
+    void verify_xw();   // the on-device check of the experts' matrix-instruction kernels
+    bool ink_guess_keep();   // sets up what a guess's pass keeps for ink_guess_fix; false: wrong guesses are run again
     void ink_guess_fix(int kept, const Buffer &shadow);   // an Inkling model's matrices for verify_wmma
     void verify_wmma();
     void alloc_activations();
@@ -197,13 +212,21 @@ class GpuModel {
     // all_logits: the logits of every token, not only the last. attn_subs: how many sub-batches the
     // matrix-instruction attention kernels are recorded with (0: as many as 16 queries each need).
     Program &program(int n_tokens, bool all_logits = false, uint32_t attn_subs = 0, bool no_logits = false);
-    struct Ink;                                    // everything specific to Inkling 2 models (gpu_inkling.cpp)
+    struct Ink;   // everything specific to Inkling 2 models (gpu_inkling.cpp)
     std::shared_ptr<Ink> ink_;
     // What the steps of a pass share while it is recorded: the program, its tokens, whether every
     // token's logits are wanted (a guess), the attention sub-batches, and whether the
     // matrix-instruction kernels get half-precision inputs (for n16 tokens: whole tiles).
-    struct Pass { Program &p; uint32_t N; bool all_logits; uint32_t attn_subs; bool halves; uint64_t n16; };
-    bool record_norm(Pass &pass, const Buffer &xin, const Buffer &add, const Buffer &w, const Buffer &gt, const Vec &y, uint32_t len, uint32_t groups, bool half = false);
+    struct Pass {
+        Program &p;
+        uint32_t N;
+        bool all_logits;
+        uint32_t attn_subs;
+        bool halves;
+        uint64_t n16;
+    };
+    bool record_norm(Pass &pass, const Buffer &xin, const Buffer &add, const Buffer &w, const Buffer &gt, const Vec &y, uint32_t len, uint32_t groups,
+                     bool half = false);
     void record_delta_net(Pass &pass, Layer &l);
     void record_attention(Pass &pass, Layer &l);
     void record_ffn(Pass &pass, Layer &l);
@@ -215,17 +238,22 @@ class GpuModel {
     void ink_mv32(InkPass &ctx, const Buffer &w, uint32_t n_in, uint32_t rows, const Buffer &x, uint32_t xs, const Buffer &y, uint32_t ys);
     void ink_mix(InkPass &ctx, const std::vector<Buffer> &states, const Buffer &query, uint32_t nq, const Buffer &out, const Buffer *norm, const Buffer *sums);
     void ink_control(InkPass &ctx, const Buffer &cur, const Buffer &message, int ctl, const Buffer &norm, const Vec &out);
-    void ink_conv(InkPass &ctx, const Buffer &x, const Buffer &out, uint32_t channels, const Buffer &w, uint32_t offset, const Buffer *taps, uint32_t heads, const Buffer *base, bool experts);
+    void ink_conv(InkPass &ctx, const Buffer &x, const Buffer &out, uint32_t channels, const Buffer &w, uint32_t offset, const Buffer *taps, uint32_t heads,
+                  const Buffer *base, bool experts);
     void ink_attention(InkPass &ctx);
     void ink_experts(InkPass &ctx);
     void ink_layer(InkPass &ctx, int slot, int ip, std::vector<Buffer> &blocks, const Buffer &block_store, const Buffer *messages);
     void eval_batch(const int32_t *tokens, int n, bool all_logits = false, bool no_logits = false);   // no_logits: more of the prompt follows
-    Buffer logits_all_, logits_all_host_;          // [token][vocabulary], for eval_guess
-    Buffer shadow_;                                // GPU copy of the linear-attention state, to take a guess back
+    Buffer logits_all_, logits_all_host_;   // [token][vocabulary], for eval_guess
+    Buffer shadow_;   // GPU copy of the linear-attention state, to take a guess back
     std::unique_ptr<Program> shadow_save_, shadow_load_;
     std::map<int, std::unique_ptr<Program>> replays_;   // by number of tokens: the state update again, for the kept tokens of a guess
     Program &guess_replay(int kept);
-    struct Seq { bool live = false; int len = 0; std::vector<uint32_t> pages; };
+    struct Seq {
+        bool live = false;
+        int len = 0;
+        std::vector<uint32_t> pages;
+    };
     void take_pages(uint32_t pos0, uint32_t n);
     void release_pages(Seq &s, size_t keep);
     void copy_page(uint32_t from, uint32_t to);
@@ -247,40 +275,44 @@ class GpuModel {
     Buffer ctl_, ind_, ind2_, sub_, embd_, logits_host_, dummy_;   // ind_, ind2_: workgroup counts of the attention kernels, which depend on the position
     std::vector<Seq> seqs_;
     int active_ = 0;
-    uint32_t page_ = 1024, page_shift_ = 10;       // cache positions per page
-    std::vector<uint32_t> page_ref_, free_pages_;  // sequences using each page; unused pages
-    Buffer pt_;                                    // page table of the selected sequence, read by the attention kernels
-    Buffer snap_, xfer_;                           // host copies: linear-attention state; transfers
+    uint32_t page_ = 1024, page_shift_ = 10;   // cache positions per page
+    std::vector<uint32_t> page_ref_, free_pages_;   // sequences using each page; unused pages
+    Buffer pt_;   // page table of the selected sequence, read by the attention kernels
+    Buffer snap_, xfer_;   // host copies: linear-attention state; transfers
     std::unique_ptr<Program> snap_save_, snap_load_;
     uint64_t recurrent_bytes_ = 0;
     float ink_tau_alpha_ = 0, ink_tau_floor_ = 1, ink_softcap_ = 0;
     std::vector<std::pair<uint32_t, Buffer>> tables_;   // codebooks, by tensor type
     uint32_t stride_ = 0, kv_words_ = 0;   // cache plane stride (positions, padded) and words per head per position
     std::vector<std::pair<Buffer, Buffer>> caches_;   // paged key / value caches, one pair per layer that attends to everything
-    std::vector<Buffer> state_bufs_;                  // everything else that depends on the tokens processed (cleared by reset)
+    std::vector<Buffer> state_bufs_;   // everything else that depends on the tokens processed (cleared by reset)
     // Activations for up to batch_cap_ tokens (one vector per token, consecutive).
-    struct Act { Buffer x, a, g, u, gu, qfull, kraw, vraw, q, qh, gate, scores, sh, zsum, part, mixed, z, alpha, beta, qkv, dn_o, logits; Vec h, act, mix, dn_on, h_last; } act_;
+    struct Act {
+        Buffer x, a, g, u, gu, qfull, kraw, vraw, q, qh, gate, scores, sh, zsum, part, mixed, z, alpha, beta, qkv, dn_o, logits;
+        Vec h, act, mix, dn_on, h_last;
+    } act_;
     int batch_ = 1, batch_cap_ = 8, q_batch_ = 1;   // tokens per batch; allocated capacity; queries scored together
     uint32_t part_stride_ = 0;
-    uint32_t attn_cap_tiles_ = 1;          // tiles of 16 queries whose scores and partial sums fit at the full context (matrix-instruction attention)
+    uint32_t attn_cap_tiles_ = 1;   // tiles of 16 queries whose scores and partial sums fit at the full context (matrix-instruction attention)
     // Wave size of the single-token kernels for quantised matrices. Everything else runs in waves
     // of 32 (see Device::pipeline for why); these read memory 3 to 5% faster in waves of 64, and
     // on the undervolted card that broke the denser kernels they stayed bit-identical over twenty
     // runs of a 1,513-token prompt (they wait for memory most of the time). 0 leaves the choice
     // to GFX_WAVE.
     static uint32_t wave_single() { return env(Env::WAVE) ? 0u : 64u; }
-    bool wmma_ = false;                    // device has the matrix instructions and they are allowed
-    bool attn_wmma_ = false;               // attention of a batch on them as well (half-precision cache; attn_score_w / attn_vsum_w)
+    bool wmma_ = false;   // device has the matrix instructions and they are allowed
+    bool attn_wmma_ = false;   // attention of a batch on them as well (half-precision cache; attn_score_w / attn_vsum_w)
     static constexpr uint32_t k_attn_tile = 16;   // queries scored together there
-    static constexpr uint32_t k_attn_hpw = 2;     // query heads per workgroup of attn_vsum_w
-    bool wmma_emu_ = false;                // testing: run that path with the matrix calls emulated
-    std::vector<uint32_t> wmma_ok_;        // tensor types whose kernel passed the on-device check
+    static constexpr uint32_t k_attn_hpw = 2;   // query heads per workgroup of attn_vsum_w
+    bool wmma_emu_ = false;   // testing: run that path with the matrix calls emulated
+    std::vector<uint32_t> wmma_ok_;   // tensor types whose kernel passed the on-device check
     std::string wmma_report_;
     std::map<int, std::unique_ptr<Program>> programs_;   // by number of tokens (plus k_all_logits for the variant with every token's logits)
-    static constexpr int k_no_logits = 1 << 19, k_all_logits = 1 << 20, k_attn_subs = 1 << 21, k_guess_max = 16;   // k_attn_subs: times the number of attention sub-batches
+    static constexpr int k_no_logits = 1 << 19, k_all_logits = 1 << 20, k_attn_subs = 1 << 21,
+                         k_guess_max = 16;   // k_attn_subs: times the number of attention sub-batches
     std::vector<float> logits_;
     uint64_t weight_bytes_ = 0, state_bytes_ = 0;
-    uint64_t cache_bytes_ = 0;             // the paged caches, all layers
+    uint64_t cache_bytes_ = 0;   // the paged caches, all layers
 };
 
-}  // namespace gfx
+}   // namespace gfx

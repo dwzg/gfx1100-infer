@@ -42,10 +42,17 @@ using namespace gfx;
 // Device benchmark: achievable memory bandwidth, the throughput of each quantised matvec kernel
 // relative to it, and the fixed cost of a dispatch. With a model: tokens per second.
 int cmd_bench(int argc, char **argv) {
-    std::string device, model; uint64_t mib = 2048; uint32_t wave = 0; int n_tokens = 512, batch = GpuModel::k_default_batch, n_ctx_opt = 0, skip = 0; bool kv8 = false, no_wmma = false, profile = false, wmma_sweep = false, shapes = false, each_logits = false;
+    std::string device, model;
+    uint64_t mib = 2048;
+    uint32_t wave = 0;
+    int n_tokens = 512, batch = GpuModel::k_default_batch, n_ctx_opt = 0, skip = 0;
+    bool kv8 = false, no_wmma = false, profile = false, wmma_sweep = false, shapes = false, each_logits = false;
     for (int i = 0; i < argc; i++) {
         std::string a = argv[i];
-        auto next = [&]() -> const char * { if (i + 1 >= argc) throw std::runtime_error("missing value for " + a); return argv[++i]; };
+        auto next = [&]() -> const char * {
+            if (i + 1 >= argc) throw std::runtime_error("missing value for " + a);
+            return argv[++i];
+        };
         if (a == "--device") device = next();
         else if (a == "--mib") mib = strtoull(next(), nullptr, 10);
         else if (a == "--wave") wave = (uint32_t)atoi(next());
@@ -66,26 +73,30 @@ int cmd_bench(int argc, char **argv) {
     const DeviceCaps &c = dev.caps();
     printf("device %s (driver %s), kernels built for wave size %s\n", c.name.c_str(), c.driver.c_str(), wave ? std::to_string(wave).c_str() : "default");
     if (!model.empty()) {
-        GGUF g; g.open(model);
+        GGUF g;
+        g.open(model);
         int n_ctx = n_ctx_opt > 0 ? n_ctx_opt : skip + 4 * n_tokens + 2 * batch + 64;
         auto t0 = std::chrono::steady_clock::now();
         std::unique_ptr<GpuModel> engine = make_engine(dev, g, n_ctx, kv8, 0.25, batch, !no_wmma);
         GpuModel &gpu = *engine;
         printf("%s: loaded in %.1f s, weights %.2f GiB, %zu dispatches and %zu sync points per token\n", g.get_str("general.name").c_str(), seconds_since(t0),
                gpu.weight_bytes() / 1073741824.0, gpu.dispatches_per_token(), gpu.barriers_per_token());
-        if (dev.caps().coop_matrix) printf("matrix-instruction kernels verified for: %s\n", gpu.wmma_report().empty() ? "(disabled)" : gpu.wmma_report().c_str());
+        if (dev.caps().coop_matrix)
+            printf("matrix-instruction kernels verified for: %s\n", gpu.wmma_report().empty() ? "(disabled)" : gpu.wmma_report().c_str());
         std::vector<int32_t> toks(n_tokens);
         for (int i = 0; i < n_tokens; i++) toks[i] = (int32_t)((1000003ull * (i + 1)) % (uint64_t)gpu.logits().size());
         // Prompt speed: whole batches.
         int np = std::max(1, n_tokens / gpu.batch()) * gpu.batch();
         if (np <= n_tokens && gpu.batch() > 1) {
             gpu.set_logits_every_batch(each_logits);
-            gpu.eval(toks.data(), gpu.batch()); gpu.reset();   // warm-up: builds the batch program
+            gpu.eval(toks.data(), gpu.batch());
+            gpu.reset();   // warm-up: builds the batch program
             if (skip > 0) gpu.skip_to(skip);
             t0 = std::chrono::steady_clock::now();
             gpu.eval(toks.data(), np);
             double dt = seconds_since(t0);
-            printf("prompt speed:     %.1f tok/s  (%d tokens in batches of %d%s)\n", np / dt, np, gpu.batch(), skip > 0 ? (", " + std::to_string(skip) + " tokens deep, where batches may be cut shorter").c_str() : "");
+            printf("prompt speed:     %.1f tok/s  (%d tokens in batches of %d%s)\n", np / dt, np, gpu.batch(),
+                   skip > 0 ? (", " + std::to_string(skip) + " tokens deep, where batches may be cut shorter").c_str() : "");
             gpu.reset();
         }
         // Generation speed: one token per submission.
@@ -100,23 +111,35 @@ int cmd_bench(int argc, char **argv) {
         if (profile) {
             // Every dispatch as its own submission, timed until it has finished.
             auto run_profile = [&](const char *what, int n_eval, int n_each) {
-                dev.set_profile(true); gpu.clear_programs(); dev.profile_clear();
-                gpu.eval(toks.data(), n_each); dev.profile_clear();
+                dev.set_profile(true);
+                gpu.clear_programs();
+                dev.profile_clear();
+                gpu.eval(toks.data(), n_each);
+                dev.profile_clear();
                 for (int i = 0; i < n_eval; i++) gpu.eval(toks.data() + i * n_each % std::max(1, n_tokens - n_each), n_each);
-                dev.set_profile(false); gpu.clear_programs();
+                dev.set_profile(false);
+                gpu.clear_programs();
                 const double ovh = dev.profile_overhead();
                 double total = 0, total_net = 0;
-                for (auto &e : dev.profile()) { total += e.seconds; total_net += e.seconds - e.count * ovh; }
-                printf("\nprofile, %s: %.2f ms per pass in %s separate submissions (%.1f us each when empty); net of that %.2f ms\n", what, total / n_eval * 1e3,
-                       "its dispatches as", ovh * 1e6, total_net / n_eval * 1e3);
+                for (auto &e : dev.profile()) {
+                    total += e.seconds;
+                    total_net += e.seconds - e.count * ovh;
+                }
+                printf("\nprofile, %s: %.2f ms per pass in %s separate submissions (%.1f us each when empty); net of that %.2f ms\n", what,
+                       total / n_eval * 1e3, "its dispatches as", ovh * 1e6, total_net / n_eval * 1e3);
                 printf("  %-34s %7s %10s %10s %7s\n", "step", "calls", "ms/pass", "net ms", "share");
                 for (auto &e : dev.profile()) {
                     const double net = (e.seconds - e.count * ovh) / n_eval * 1e3;
-                    printf("  %-34s %7.0f %10.3f %10.3f %6.1f%%\n", e.name.c_str(), (double)e.count / n_eval, e.seconds / n_eval * 1e3, net, 100.0 * net * n_eval / 1e3 / total_net);
+                    printf("  %-34s %7.0f %10.3f %10.3f %6.1f%%\n", e.name.c_str(), (double)e.count / n_eval, e.seconds / n_eval * 1e3, net,
+                           100.0 * net * n_eval / 1e3 / total_net);
                 }
             };
             run_profile("generation (one token)", 8, 1);
-            if (gpu.batch() > 1 && gpu.batch() <= n_tokens) { gpu.reset(); if (skip > 0) gpu.skip_to(skip); run_profile(("prompt (batch of " + std::to_string(gpu.batch()) + ")").c_str(), 2, gpu.batch()); }
+            if (gpu.batch() > 1 && gpu.batch() <= n_tokens) {
+                gpu.reset();
+                if (skip > 0) gpu.skip_to(skip);
+                run_profile(("prompt (batch of " + std::to_string(gpu.batch()) + ")").c_str(), 2, gpu.batch());
+            }
         }
         return 0;
     }
@@ -129,16 +152,24 @@ int cmd_bench(int argc, char **argv) {
         while (seconds_since(t0) < 0.3) p.run();
         t0 = std::chrono::steady_clock::now();
         int n = 0;
-        do { p.run(); n++; } while (seconds_since(t0) < 0.5);
+        do {
+            p.run();
+            n++;
+        } while (seconds_since(t0) < 0.5);
         return seconds_since(t0) / n;
     };
     const uint64_t limit = std::min<uint64_t>(c.max_storage_range, mib << 20);
     const uint32_t stride = 16384;
-    Buffer y = dev.alloc(128ull << 20), dummy = dev.alloc(256); dev.fill_zero(dummy); dev.fill_zero(y);
+    Buffer y = dev.alloc(128ull << 20), dummy = dev.alloc(256);
+    dev.fill_zero(dummy);
+    dev.fill_zero(y);
     // 1. dispatch + sync overhead
     {
-        Buffer xs = dev.alloc(256), x = dev.alloc(4096); dev.fill_zero(x);
-        Program p(dev); uint32_t nb = 16; const int reps = 2000;
+        Buffer xs = dev.alloc(256), x = dev.alloc(4096);
+        dev.fill_zero(x);
+        Program p(dev);
+        uint32_t nb = 16;
+        const int reps = 2000;
         for (int i = 0; i < reps; i++) p.dispatch(dev.pipeline("blocksum"), {R(x), W(xs)}, &nb, sizeof nb, 1);   // each rewrites xs -> one sync point each
         printf("dispatch + sync point: %.2f us each;  an empty submission: %.1f us\n", time_program(p) / reps * 1e6, dev.profile_overhead() * 1e6);
     }
@@ -147,15 +178,21 @@ int cmd_bench(int argc, char **argv) {
     uint64_t bytes = (uint64_t)planes * stride * 4;
     Buffer big = dev.alloc(bytes);
     {
-        std::vector<uint32_t> rnd(1 << 22); uint32_t s = 99;
+        std::vector<uint32_t> rnd(1 << 22);
+        uint32_t s = 99;
         for (uint64_t off = 0; off < bytes; off += rnd.size() * 4) {
-            for (auto &v : rnd) { s = s * 1664525u + 1013904223u; v = s; }
+            for (auto &v : rnd) {
+                s = s * 1664525u + 1013904223u;
+                v = s;
+            }
             dev.upload(big.sub(off, std::min<uint64_t>(rnd.size() * 4, bytes - off)), rnd.data(), std::min<uint64_t>(rnd.size() * 4, bytes - off));
         }
     }
     double roof = 0;
     {
-        struct { uint32_t n_planes, stride; } pc{planes, stride};
+        struct {
+            uint32_t n_planes, stride;
+        } pc{planes, stride};
         Program p(dev);
         for (int i = 0; i < 4; i++) p.dispatch(dev.pipeline("memread", {}, wave), {R(big), W(y)}, &pc, sizeof pc, stride / 64);
         roof = bytes * 4.0 / time_program(p) / 1e9;
@@ -163,34 +200,60 @@ int cmd_bench(int argc, char **argv) {
     }
     // 2b. the matrix instruction on its own: registers only, every unit busy
     if (c.coop_matrix && !no_wmma) {
-        std::vector<uint16_t> hv(1024); { uint32_t s = 5; for (auto &v : hv) { s = s * 1664525u + 1013904223u; v = fp32_to_fp16(((s >> 8) & 0xFFFF) / 32768.0f - 1.0f); } }
+        std::vector<uint16_t> hv(1024);
+        {
+            uint32_t s = 5;
+            for (auto &v : hv) {
+                s = s * 1664525u + 1013904223u;
+                v = fp32_to_fp16(((s >> 8) & 0xFFFF) / 32768.0f - 1.0f);
+            }
+        }
         Buffer bh = dev.alloc(hv.size() * 2);
         dev.upload(bh, hv.data(), hv.size() * 2);
         printf("matrix instruction alone (16x16x16 tiles in registers), 10^12 multiply-adds per second:");
-        for (uint32_t waves : {192u, 384u, 1536u, 6144u}) for (uint32_t n_acc : {2u, 16u}) {
-            if (waves != 1536u && n_acc != 16u) continue;
-            const uint32_t iters = 262144 / n_acc * 192 / waves * 4;
-            struct { uint32_t iters, n_acc; } pk{iters, n_acc};
-            Program p(dev);
-            p.dispatch(dev.pipeline("wmma_peak", {}, 32), {R(bh), W(y)}, &pk, sizeof pk, waves);
-            printf("  %u waves x %u accumulators: %.1f", waves, n_acc, (double)waves * iters * n_acc * 4096.0 / time_program(p) / 1e12);
-        }
+        for (uint32_t waves : {192u, 384u, 1536u, 6144u})
+            for (uint32_t n_acc : {2u, 16u}) {
+                if (waves != 1536u && n_acc != 16u) continue;
+                const uint32_t iters = 262144 / n_acc * 192 / waves * 4;
+                struct {
+                    uint32_t iters, n_acc;
+                } pk{iters, n_acc};
+                Program p(dev);
+                p.dispatch(dev.pipeline("wmma_peak", {}, 32), {R(bh), W(y)}, &pk, sizeof pk, waves);
+                printf("  %u waves x %u accumulators: %.1f", waves, n_acc, (double)waves * iters * n_acc * 4096.0 / time_program(p) / 1e12);
+            }
         printf("\n");
     }
     // 3. the matrix kernels, on matrices of the shapes a large model has
     const uint32_t NT = 32, max_cols = 17408, NT_MAX = 256;
-    std::vector<float> xv((size_t)NT_MAX * max_cols), xsv(xv.size() / 16); std::vector<uint16_t> xhv(xv.size());
-    { uint32_t s = 7; for (auto &v : xv) { s = s * 1664525u + 1013904223u; v = ((s >> 8) & 0xFFFF) / 32768.0f - 1.0f; } }
-    for (size_t i = 0; i < xsv.size(); i++) { float t = 0; for (int k = 0; k < 16; k++) t += xv[16 * i + k]; xsv[i] = t; }
+    std::vector<float> xv((size_t)NT_MAX * max_cols), xsv(xv.size() / 16);
+    std::vector<uint16_t> xhv(xv.size());
+    {
+        uint32_t s = 7;
+        for (auto &v : xv) {
+            s = s * 1664525u + 1013904223u;
+            v = ((s >> 8) & 0xFFFF) / 32768.0f - 1.0f;
+        }
+    }
+    for (size_t i = 0; i < xsv.size(); i++) {
+        float t = 0;
+        for (int k = 0; k < 16; k++) t += xv[16 * i + k];
+        xsv[i] = t;
+    }
     for (size_t i = 0; i < xv.size(); i++) xhv[i] = fp32_to_fp16(xv[i]);
     Buffer x = dev.alloc(xv.size() * 4), xs = dev.alloc(xsv.size() * 4), xh = dev.alloc(xhv.size() * 2 + 2ull * GpuModel::k_hpad * NT_MAX + 4);
-    dev.upload(x, xv.data(), xv.size() * 4); dev.upload(xs, xsv.data(), xsv.size() * 4); dev.upload(xh, xhv.data(), xhv.size() * 2);
-    struct Shape { uint32_t rows, cols; };
+    dev.upload(x, xv.data(), xv.size() * 4);
+    dev.upload(xs, xsv.data(), xsv.size() * 4);
+    dev.upload(xh, xhv.data(), xhv.size() * 2);
+    struct Shape {
+        uint32_t rows, cols;
+    };
     const Shape wide{34816, 5120}, tall{5120, 17408};
     printf("\nmatrix kernels; one token: GB/s of weights read. %u tokens: 10^12 multiply-adds per second (27B model: tok/s = that * 36.6)\n", NT);
     printf("  %-7s | %11s %11s | %11s %11s %11s\n", "format", "1 tok 34816", "1 tok 5120", "32 tok, t=4", "32 tok, t=2", "128 tok, mat");
     printf("  %-7s | %11s %11s | %11s %11s %11s\n", "", "x5120", "x17408", "5120x17408", "5120x17408", "5120x17408");
-    for (uint32_t type : {(uint32_t)T_Q4_K, (uint32_t)T_Q5_K, (uint32_t)T_Q6_K, (uint32_t)T_IQ4_XS, (uint32_t)T_Q8_0, (uint32_t)T_Q3_K, (uint32_t)T_IQ4_NL, (uint32_t)T_NVFP4}) {
+    for (uint32_t type : {(uint32_t)T_Q4_K, (uint32_t)T_Q5_K, (uint32_t)T_Q6_K, (uint32_t)T_IQ4_XS, (uint32_t)T_Q8_0, (uint32_t)T_Q3_K, (uint32_t)T_IQ4_NL,
+                          (uint32_t)T_NVFP4}) {
         const PackFormat *pf = pack_format(type);
         std::string base = pf->kernel + 6;
         auto one = [&](Shape sh, uint32_t segs = 1) {
@@ -199,27 +262,38 @@ int cmd_bench(int argc, char **argv) {
             if (used > bytes) return 0.0;
             const uint32_t seg_sb = segs > 1 ? (n_sb + segs - 1) / segs : 0;
             if (seg_sb) segs = (n_sb + seg_sb - 1) / seg_sb;
-            struct { uint32_t n_sb, stride, n_rows, row0, flags; float p0, p1; uint32_t seg_sb, y_stride; } pc{n_sb, st, sh.rows, 0, 0, 0, 0, seg_sb, st};
+            struct {
+                uint32_t n_sb, stride, n_rows, row0, flags;
+                float p0, p1;
+                uint32_t seg_sb, y_stride;
+            } pc{n_sb, st, sh.rows, 0, 0, 0, 0, seg_sb, st};
             // A different part of the buffer each time, more than the card's 96 MB cache apart:
             // in a model no weight is read twice within a token.
-            const uint64_t step = (used + 255) / 256 * 256; const int reps = (int)std::min<uint64_t>(bytes / step, 16);
+            const uint64_t step = (used + 255) / 256 * 256;
+            const int reps = (int)std::min<uint64_t>(bytes / step, 16);
             Program p(dev);
-            for (int i = 0; i < reps; i++) p.dispatch(dev.pipeline(pf->kernel, {}, wave), {R(big.sub(i * step, used)), R(x), R(xs), W(y), R(dummy)}, &pc, sizeof pc, st / 64, segs);
+            for (int i = 0; i < reps; i++)
+                p.dispatch(dev.pipeline(pf->kernel, {}, wave), {R(big.sub(i * step, used)), R(x), R(xs), W(y), R(dummy)}, &pc, sizeof pc, st / 64, segs);
             return used * (double)reps / time_program(p) / 1e9;
         };
         // `wg`: rows per workgroup; `tile`: tokens per workgroup; `segs`: column segments (matrix-instruction kernels)
-        auto many = [&](const std::string &kernel, Shape sh, uint32_t nt, uint32_t tile, bool half, uint32_t wg = 64, uint32_t sub = 0, uint32_t segs = 1, uint32_t flags = 0) {
+        auto many = [&](const std::string &kernel, Shape sh, uint32_t nt, uint32_t tile, bool half, uint32_t wg = 64, uint32_t sub = 0, uint32_t segs = 1,
+                        uint32_t flags = 0) {
             uint32_t n_sb = sh.cols / pf->sb_cols, st = (sh.rows + 63) / 64 * 64;
             const uint32_t xst = sh.cols + (half && !env(Env::NO_HPAD) ? GpuModel::k_hpad : 0u);   // token rows of the input as the engine lays them out
             uint64_t used = (uint64_t)n_sb * pf->sb_words * st * 4;
             if (used > bytes) return 0.0;
             const uint32_t n_ch = sh.cols / 64, seg_ch = segs > 1 ? (n_ch + segs - 1) / segs : 0;
             if (seg_ch) segs = (n_ch + seg_ch - 1) / seg_ch;
-            struct { uint32_t n_sb, stride, n_rows, row0, flags, n_tokens, x_stride, xs_stride, y_stride, seg_ch, seg_stride; } pc{n_sb, st, sh.rows, 0, flags, nt, xst, sh.cols / 16, sh.rows, seg_ch, nt * sh.rows};
-            const uint64_t step = (used + 255) / 256 * 256; const int reps = (int)std::min<uint64_t>(bytes / step, 8);
+            struct {
+                uint32_t n_sb, stride, n_rows, row0, flags, n_tokens, x_stride, xs_stride, y_stride, seg_ch, seg_stride;
+            } pc{n_sb, st, sh.rows, 0, flags, nt, xst, sh.cols / 16, sh.rows, seg_ch, nt * sh.rows};
+            const uint64_t step = (used + 255) / 256 * 256;
+            const int reps = (int)std::min<uint64_t>(bytes / step, 8);
             Program p(dev);
             for (int i = 0; i < reps; i++)
-                p.dispatch(dev.pipeline(kernel, {}, sub ? sub : wave), {R(big.sub(i * step, used)), R(half ? xh : x), R(xs), W(y), R(dummy)}, &pc, sizeof pc, (sh.rows + wg - 1) / wg, (nt + tile - 1) / tile, segs);
+                p.dispatch(dev.pipeline(kernel, {}, sub ? sub : wave), {R(big.sub(i * step, used)), R(half ? xh : x), R(xs), W(y), R(dummy)}, &pc, sizeof pc,
+                           (sh.rows + wg - 1) / wg, (nt + tile - 1) / tile, segs);
             return (double)sh.rows * sh.cols * nt * reps / time_program(p) / 1e12;
         };
         if (shapes) {
@@ -229,8 +303,10 @@ int cmd_bench(int argc, char **argv) {
             for (Shape sh : {Shape{5120, 6144}, Shape{5120, 17408}, Shape{10240, 5120}, Shape{6144, 5120}, Shape{34816, 5120}})
                 for (uint32_t nt : {128u, 256u}) {
                     printf("  %5u rows x %5u cols, %3u tok, segments:", sh.rows, sh.cols, nt);
-                    for (uint32_t sg : {1u, 2u, 4u, 8u, 16u}) if ((uint64_t)sg * nt * sh.rows * 4 <= (128ull << 20)) printf("  %2u: %5.1f", sg, many("wmma" + base, sh, nt, G, true, 32, 32, sg));
-                    printf("\n"); fflush(stdout);
+                    for (uint32_t sg : {1u, 2u, 4u, 8u, 16u})
+                        if ((uint64_t)sg * nt * sh.rows * 4 <= (128ull << 20)) printf("  %2u: %5.1f", sg, many("wmma" + base, sh, nt, G, true, 32, 32, sg));
+                    printf("\n");
+                    fflush(stdout);
                 }
             continue;
         }
@@ -243,9 +319,10 @@ int cmd_bench(int argc, char **argv) {
             printf("  | 34816x5120, %u tok: %.1f", G, many("wmma" + base, wide, G, G, true, 32, 32));
             // ms for one pass over the wide matrix: whole kernel, without the multiplying, without the decode
             const double macs = (double)wide.rows * wide.cols * G / 1e9;
-            printf("  | ms per pass: all %.2f, decode only %.2f, multiply only %.2f; 16 tok: all %.2f, decode only %.2f\n", macs / many("wmma" + base, wide, G, G, true, 32, 32),
-                   macs / many("wmma" + base, wide, G, G, true, 32, 32, 1, 32), macs / many("wmma" + base, wide, G, G, true, 32, 32, 1, 16),
-                   macs / 8 / many("wmma" + base, wide, 16, G, true, 32, 32), macs / 8 / many("wmma" + base, wide, 16, G, true, 32, 32, 1, 32));
+            printf("  | ms per pass: all %.2f, decode only %.2f, multiply only %.2f; 16 tok: all %.2f, decode only %.2f\n",
+                   macs / many("wmma" + base, wide, G, G, true, 32, 32), macs / many("wmma" + base, wide, G, G, true, 32, 32, 1, 32),
+                   macs / many("wmma" + base, wide, G, G, true, 32, 32, 1, 16), macs / 8 / many("wmma" + base, wide, 16, G, true, 32, 32),
+                   macs / 8 / many("wmma" + base, wide, 16, G, true, 32, 32, 1, 32));
             fflush(stdout);
             continue;
         }

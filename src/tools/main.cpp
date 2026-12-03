@@ -11,12 +11,30 @@ extern char **environ;
 
 namespace {
 
-struct Command { const char *name; int (*run)(int argc, char **argv); };
+struct Command {
+    const char *name;
+    int (*run)(int argc, char **argv);
+};
 const Command k_commands[] = {
-    {"info", cmd_info}, {"plan", cmd_plan}, {"dequant", cmd_dequant}, {"dequant-raw", cmd_dequant_raw}, {"tokenize", cmd_tokenize},
-    {"run", cmd_run}, {"chat", cmd_chat}, {"serve", cmd_serve}, {"render", cmd_render}, {"parse-reply", cmd_parse_reply},
-    {"devices", cmd_devices}, {"kernels", cmd_kernels}, {"switches", cmd_switches}, {"bench", cmd_bench},
-    {"compare", cmd_compare}, {"test-context", cmd_test_context}, {"test-matvec", cmd_test_matvec}, {"test-guess", cmd_test_guess}, {"test-repeat", cmd_test_repeat},
+    {"info", cmd_info},
+    {"plan", cmd_plan},
+    {"dequant", cmd_dequant},
+    {"dequant-raw", cmd_dequant_raw},
+    {"tokenize", cmd_tokenize},
+    {"run", cmd_run},
+    {"chat", cmd_chat},
+    {"serve", cmd_serve},
+    {"render", cmd_render},
+    {"parse-reply", cmd_parse_reply},
+    {"devices", cmd_devices},
+    {"kernels", cmd_kernels},
+    {"switches", cmd_switches},
+    {"bench", cmd_bench},
+    {"compare", cmd_compare},
+    {"test-context", cmd_test_context},
+    {"test-matvec", cmd_test_matvec},
+    {"test-guess", cmd_test_guess},
+    {"test-repeat", cmd_test_repeat},
 };
 
 // A GFX_* variable that no switch has is most likely a typo, and would otherwise be ignored silently.
@@ -47,11 +65,14 @@ int main(int argc, char **argv) {
                         "  serve <model.gguf>              Messages API server, for Claude Code and other clients of that API\n"
                         "  devices                         list Vulkan devices and the features this engine uses\n"
                         "  compare <model.gguf>            check the GPU engine against the CPU reference\n"
-                        "  bench                           kernel throughput on random data (--wmma: the matrix-instruction kernels by tokens and column segments; --shapes: by matrix shape; GFX_NO_HPAD=1: input rows a whole number of pages apart)\n"
-                        "  bench <model.gguf>              prompt and generation tok/s (--batch N, --kv8, --skip N: at a depth of N tokens, --profile: time per kernel, --no-wmma, --each-logits: logits after every batch, as llama-bench computes them)\n"
+                        "  bench                           kernel throughput on random data (--wmma: the matrix-instruction kernels by tokens and column "
+                        "segments; --shapes: by matrix shape; GFX_NO_HPAD=1: input rows a whole number of pages apart)\n"
+                        "  bench <model.gguf>              prompt and generation tok/s (--batch N, --kv8, --skip N: at a depth of N tokens, --profile: time "
+                        "per kernel, --no-wmma, --each-logits: logits after every batch, as llama-bench computes them)\n"
                         "  test-matvec <type> <model.gguf> check the matrix kernels of a weight format against the scalar decoder, on the model's own weights\n"
                         "  test-guess <model.gguf>         check guessed tokens (speculative decoding) against one token at a time\n"
-                        "  test-repeat <model.gguf>        the same batch several times: the state and logits must come out bit-identical (--batch N, --tokens N, --runs K)\n"
+                        "  test-repeat <model.gguf>        the same batch several times: the state and logits must come out bit-identical (--batch N, --tokens "
+                        "N, --runs K)\n"
                         "  kernels [name] [--code]         compile every kernel on the device; --code prints the machine code\n"
                         "  tokenize <model.gguf> <text|@file>  print token ids\n"
                         "  switches                        the GFX_* environment switches (fallbacks, tuning and debugging aids)\n");

@@ -17,6 +17,7 @@ class Sampler {
   public:
     explicit Sampler(const SamplerParams &p) : p_(p), rng_(p.seed) {}
     int32_t sample(const float *logits, int n_vocab);
+
   private:
     SamplerParams p_;
     std::mt19937_64 rng_;

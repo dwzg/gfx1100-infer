@@ -20,7 +20,9 @@ namespace gfx {
 void GpuModel::flush_sums(Program &p) {
     if (flushing_ || sums_.empty()) return;
     flushing_ = true;
-    struct { uint32_t n, segs, stride; } pc;
+    struct {
+        uint32_t n, segs, stride;
+    } pc;
     std::vector<PendingSum> todo;
     todo.swap(sums_);
     for (const PendingSum &ps : todo) {
@@ -52,7 +54,10 @@ void GpuModel::watch_sums(Program &p) {
         auto overlap = [](const Buffer &a, const Buffer &b) { return a.handle == b.handle && a.offset < b.offset + b.size && b.offset < a.offset + a.size; };
         for (const Binding &b : bindings)
             for (const PendingSum &ps : sums_)
-                if (overlap(b.buf, ps.y) || (b.write && overlap(b.buf, ps.part))) { flush_sums(p); return; }
+                if (overlap(b.buf, ps.y) || (b.write && overlap(b.buf, ps.part))) {
+                    flush_sums(p);
+                    return;
+                }
     };
 }
 
@@ -87,7 +92,10 @@ void GpuModel::dispatch_batched(Program &p, const Matrix &m, size_t c, uint32_t 
     // 89.4 from 480 and 2,000, 87.8 from 240 and 1,024; of 8: 246.7 and 249.4 with 2,560).
     const uint32_t n_sb = pc.n_sb, waves = groups * tiles;
     uint32_t target = T >= 8 ? (lut ? 2560 : 1280) : lut ? 2000 : T >= 5 ? 960 : T >= 3 ? 640 : 480;
-    if (const char *e = env(Env::BSEG_TARGET)) { const char *c = strchr(e, ','); target = (uint32_t)atoi(lut && c ? c + 1 : e); }   // tuning aid: "plain,table"
+    if (const char *e = env(Env::BSEG_TARGET)) {
+        const char *c = strchr(e, ',');
+        target = (uint32_t)atoi(lut && c ? c + 1 : e);
+    }   // tuning aid: "plain,table"
     uint32_t bsegs = seg_ && m.chunks.size() == 1 ? std::min(n_sb, (target + waves - 1) / waves) : 1;
     // No more parts than the buffer for them holds.
     bsegs = (uint32_t)std::min<uint64_t>(bsegs, std::max<uint64_t>(1, batch_part_bytes() / (4ull * n_tokens * m.n_out)));
@@ -97,7 +105,8 @@ void GpuModel::dispatch_batched(Program &p, const Matrix &m, size_t c, uint32_t 
         const uint64_t need = 4ull * bsegs * n_tokens * m.n_out;
         if (bsegs > 1 && need <= batch_part_bytes()) {
             b[3] = W(batch_part(need));
-            pc.seg_sb = bseg_sb; pc.seg_stride = n_tokens * m.n_out;
+            pc.seg_sb = bseg_sb;
+            pc.seg_stride = n_tokens * m.n_out;
         } else bsegs = 1;
     }
     // Two rows per lane for the formats that have the code for it (matvec_q.comp, ROWS;
@@ -128,9 +137,11 @@ void GpuModel::matmul(Program &p, const Matrix &m, const Vec &x, const Buffer &y
         const uint32_t n_sb = m.n_in / m.fmt->sb_cols, groups = (m.n_out + 63) / 64;
         segs = std::min(n_sb, (target + groups - 1) / groups);
         if (segs > 1) {
-            seg_sb = (n_sb + segs - 1) / segs; segs = (n_sb + seg_sb - 1) / seg_sb;
+            seg_sb = (n_sb + segs - 1) / segs;
+            segs = (n_sb + seg_sb - 1) / seg_sb;
             const uint64_t part_floats = 1024ull * 64 + 65536;   // bounds segs * n_out for either target
-            if (part_pool_.empty()) for (int i = 0; i < 8; i++) part_pool_.push_back(dev_.alloc(4 * part_floats));
+            if (part_pool_.empty())
+                for (int i = 0; i < 8; i++) part_pool_.push_back(dev_.alloc(4 * part_floats));
             if ((uint64_t)segs * m.n_out > part_floats) throw std::runtime_error("internal: partial-sum buffer too small");
             part = part_pool_[part_next_++ % part_pool_.size()].sub(0, 4ull * segs * m.n_out);
         }
@@ -144,7 +155,9 @@ void GpuModel::matmul(Program &p, const Matrix &m, const Vec &x, const Buffer &y
         if (m.fmt) {
             uint32_t stride = m.stride(c), groups = (rows + 63) / 64;
             std::vector<Binding> b{R(m.chunks[c]), R(x.v), R(x.s), W(y), R(bias)};
-            if (m.fmt->needs_table) for (auto &t : tables_) if (t.first == m.fmt->type) b.push_back(R(t.second));
+            if (m.fmt->needs_table)
+                for (auto &t : tables_)
+                    if (t.first == m.fmt->type) b.push_back(R(t.second));
             if (use_wmma(m, n_tokens)) {
                 dispatch_wmma(p, m, c, row0, x.h, y, n_tokens, seg_ && m.chunks.size() == 1);
             } else if (batched) {
@@ -179,10 +192,13 @@ bool GpuModel::use_wmma(const Matrix &m, uint32_t n_tokens) const {
 // a result must be summed (or read by the kernel that sums it) before five more are split.
 // Matrix-instruction kernels: segments * rows is at most about k_wmma_waves * 32 + rows, per token.
 // Portable kernels: segments * rows * tokens is at most about 1024 * 64 * 4 + rows * tokens.
-uint64_t GpuModel::batch_part_bytes() const { return 4ull * (std::max(batch_cap_, 64) * (k_wmma_waves * 32ull + 16384) + (1ull << 20)); }   // room for a small batch's parts whatever the capacity
+uint64_t GpuModel::batch_part_bytes() const {
+    return 4ull * (std::max(batch_cap_, 64) * (k_wmma_waves * 32ull + 16384) + (1ull << 20));
+}   // room for a small batch's parts whatever the capacity
 
 Buffer GpuModel::batch_part(uint64_t bytes) {
-    if (bpart_pool_.empty()) for (int i = 0; i < 5; i++) bpart_pool_.push_back(dev_.alloc(batch_part_bytes()));
+    if (bpart_pool_.empty())
+        for (int i = 0; i < 5; i++) bpart_pool_.push_back(dev_.alloc(batch_part_bytes()));
     return bpart_pool_[bpart_next_++ % bpart_pool_.size()].sub(0, bytes);
 }
 
@@ -206,11 +222,14 @@ void GpuModel::dispatch_wmma(Program &p, const Matrix &m, size_t c, uint32_t row
         if (need > batch_part_bytes()) segs = 1;
         else {
             out = batch_part(need);
-            pc.seg_ch = seg_ch; pc.seg_stride = seg_stride;
+            pc.seg_ch = seg_ch;
+            pc.seg_stride = seg_stride;
         }
     }
     std::vector<Binding> b{R(m.chunks[c]), R(xh), R(dummy_), W(out), R(dummy_)};
-    if (m.fmt->needs_table) for (auto &t : tables_) if (t.first == m.fmt->type) b.push_back(R(t.second));
+    if (m.fmt->needs_table)
+        for (auto &t : tables_)
+            if (t.first == m.fmt->type) b.push_back(R(t.second));
     p.dispatch(dev_.pipeline(kernel, {}, wmma_emu_ ? 0 : 32), b, &pc, sizeof pc, groups, tgroups, segs);
     if (segs > 1) sums_.push_back({out, y.sub(0, 4ull * n_tokens * m.n_out), n_tokens * m.n_out, segs, pc.seg_stride});
 }
@@ -218,7 +237,9 @@ void GpuModel::dispatch_wmma(Program &p, const Matrix &m, size_t c, uint32_t row
 // Half-precision copy of x: tokens rows of row elements (whole token tiles, rounded up by the
 // caller), each followed by k_hpad unused elements in the copy.
 void GpuModel::to_half(Program &p, const Vec &x, uint64_t row, uint64_t tokens) {
-    struct { uint32_t n, row; } pc{(uint32_t)(row * tokens), (uint32_t)row};
+    struct {
+        uint32_t n, row;
+    } pc{(uint32_t)(row * tokens), (uint32_t)row};
     uint32_t nn = pc.n;
     p.dispatch(dev_.pipeline("to_f16"), {R(x.v), W(x.h)}, &pc, sizeof pc, (nn / 2 + 63) / 64);
 }
@@ -229,9 +250,12 @@ void GpuModel::to_half(Program &p, const Vec &x, uint64_t row, uint64_t tokens) 
 // kernel, and the format is only enabled if the two agree.
 void GpuModel::verify_wmma() {
     std::vector<const Matrix *> all;
-    for (const Layer &l : layers_) for (const Matrix *m : {&l.wq, &l.wk, &l.wv, &l.wo, &l.wqkv, &l.wz, &l.wbeta, &l.walpha, &l.ssm_out, &l.ffn_gate, &l.ffn_up, &l.ffn_gu, &l.ffn_down}) all.push_back(m);
+    for (const Layer &l : layers_)
+        for (const Matrix *m : {&l.wq, &l.wk, &l.wv, &l.wo, &l.wqkv, &l.wz, &l.wbeta, &l.walpha, &l.ssm_out, &l.ffn_gate, &l.ffn_up, &l.ffn_gu, &l.ffn_down})
+            all.push_back(m);
     all.push_back(&output_);
-    if (ink_) for (const Matrix *m : ink_matrices()) all.push_back(m);
+    if (ink_)
+        for (const Matrix *m : ink_matrices()) all.push_back(m);
     std::vector<uint32_t> seen;
     std::string ok_names, bad_names;
     const uint32_t N = k_wmma_tile;
@@ -240,30 +264,53 @@ void GpuModel::verify_wmma() {
         if (std::find(seen.begin(), seen.end(), m->fmt->type) != seen.end()) continue;
         seen.push_back(m->fmt->type);
         const uint32_t rows = std::min<uint32_t>(m->chunk_rows[0], 256), n_in = m->n_in;   // the first rows are enough
-        Matrix probe = *m; probe.chunks.resize(1); probe.chunk_stride = {m->stride(0)}; probe.chunk_rows = {rows}; probe.n_out = rows;
+        Matrix probe = *m;
+        probe.chunks.resize(1);
+        probe.chunk_stride = {m->stride(0)};
+        probe.chunk_rows = {rows};
+        probe.n_out = rows;
         std::vector<float> x((size_t)N * n_in), xs((size_t)N * n_in / 16), y1((size_t)N * rows), y2((size_t)N * rows);
         uint32_t seed = 4242;
-        for (auto &v : x) { seed = seed * 1664525u + 1013904223u; v = ((seed >> 8) & 0xFFFF) / 32768.0f - 1.0f; }
-        for (size_t b = 0; b < xs.size(); b++) { float t = 0; for (int i = 0; i < 16; i++) t += x[16 * b + i]; xs[b] = t; }
+        for (auto &v : x) {
+            seed = seed * 1664525u + 1013904223u;
+            v = ((seed >> 8) & 0xFFFF) / 32768.0f - 1.0f;
+        }
+        for (size_t b = 0; b < xs.size(); b++) {
+            float t = 0;
+            for (int i = 0; i < 16; i++) t += x[16 * b + i];
+            xs[b] = t;
+        }
         Vec tx{dev_.alloc(x.size() * 4), dev_.alloc(xs.size() * 4), dev_.alloc(x.size() * 2 + 2ull * k_hpad * N + 4), 0};
         Buffer ta = dev_.alloc(y1.size() * 4), tb = dev_.alloc(y2.size() * 4);
-        dev_.upload(tx.v, x.data(), x.size() * 4); dev_.upload(tx.s, xs.data(), xs.size() * 4);
-        dev_.fill_zero(ta); dev_.fill_zero(tb);
+        dev_.upload(tx.v, x.data(), x.size() * 4);
+        dev_.upload(tx.s, xs.data(), xs.size() * 4);
+        dev_.fill_zero(ta);
+        dev_.fill_zero(tb);
         bool ok = false;
         try {
             Program p(dev_);
             to_half(p, tx, probe.n_in, N);
-            wmma_ = false; matmul(p, probe, tx, ta, N); wmma_ = true;   // portable batched kernel
+            wmma_ = false;
+            matmul(p, probe, tx, ta, N);
+            wmma_ = true;   // portable batched kernel
             dispatch_wmma(p, probe, 0, 0, tx.h, tb, N);
-            p.finish(); p.run();
-            dev_.download(ta, y1.data(), y1.size() * 4); dev_.download(tb, y2.data(), y2.size() * 4);
+            p.finish();
+            p.run();
+            dev_.download(ta, y1.data(), y1.size() * 4);
+            dev_.download(tb, y2.data(), y2.size() * 4);
             double num = 0, den = 0;
-            for (size_t i = 0; i < y1.size(); i++) { double d = (double)y2[i] - y1[i]; num += d * d; den += (double)y1[i] * y1[i]; }
+            for (size_t i = 0; i < y1.size(); i++) {
+                double d = (double)y2[i] - y1[i];
+                num += d * d;
+                den += (double)y1[i] * y1[i];
+            }
             ok = den > 0 && std::isfinite(num) && std::sqrt(num / den) < 5e-3;
         } catch (const std::exception &) { wmma_ = true; }
         const char *name = type_info(m->fmt->type)->name;
-        if (ok) { wmma_ok_.push_back(m->fmt->type); ok_names += std::string(ok_names.empty() ? "" : ", ") + name; }
-        else bad_names += std::string(bad_names.empty() ? "" : ", ") + name;
+        if (ok) {
+            wmma_ok_.push_back(m->fmt->type);
+            ok_names += std::string(ok_names.empty() ? "" : ", ") + name;
+        } else bad_names += std::string(bad_names.empty() ? "" : ", ") + name;
     }
     wmma_report_ = ok_names.empty() ? "none" : ok_names;
     if (!bad_names.empty()) wmma_report_ += " (failed the check, using the portable kernels: " + bad_names + ")";

@@ -33,14 +33,17 @@ RefModel::RefModel(const GGUF &g, const ModelDesc &desc, int n_ctx, int n_thread
     int n_attn = 0, n_rec = 0;
     for (const auto &l : d_.layers) slot_.push_back(l.recurrent ? n_rec++ : n_attn++);
     size_t kv = (size_t)n_ctx_ * d_.n_head_kv * d_.head_dim;
-    k_cache_.assign(n_attn, std::vector<float>(kv)); v_cache_.assign(n_attn, std::vector<float>(kv));
+    k_cache_.assign(n_attn, std::vector<float>(kv));
+    v_cache_.assign(n_attn, std::vector<float>(kv));
     dn_state_.assign(n_rec, std::vector<float>((size_t)d_.dn_v_heads * d_.dn_head_dim * d_.dn_head_dim));
     dn_conv_.assign(n_rec, std::vector<float>((size_t)(d_.dn_conv > 0 ? d_.dn_conv - 1 : 0) * d_.dn_conv_dim()));
-    x_.resize(d_.n_embd); logits_.resize(d_.n_vocab);
+    x_.resize(d_.n_embd);
+    logits_.resize(d_.n_vocab);
     // Decoded to single precision the weights take 4 bytes each: 108 GB for a 27B model. Keep them
     // decoded only if that is a small part of this machine's memory; otherwise decode row by row.
     uint64_t decoded_bytes = 0;
-    for (const TensorInfo &t : g.tensors) if (t.type != T_F32) decoded_bytes += 4ull * t.nelems;
+    for (const TensorInfo &t : g.tensors)
+        if (t.type != T_F32) decoded_bytes += 4ull * t.nelems;
     const uint64_t ram = (uint64_t)sysconf(_SC_PHYS_PAGES) * (uint64_t)sysconf(_SC_PAGE_SIZE);
     stream_ = decoded_bytes > ram / 4;
 }
@@ -76,7 +79,10 @@ void RefModel::matvec(const TensorInfo *w, const float *x, float *y, const Tenso
             std::vector<float> row(n_in);
             size_t end = std::min(n_out, (c + 1) * chunk);
             for (size_t r = c * chunk; r < end; r++) {
-                if (!dequantize(w->type, w->data + r * row_bytes, row.data(), n_in)) { failed = true; return; }
+                if (!dequantize(w->type, w->data + r * row_bytes, row.data(), n_in)) {
+                    failed = true;
+                    return;
+                }
                 y[r] = dot(row.data(), x, n_in) + (b ? b[r] : 0.0f);
             }
         });
@@ -109,7 +115,8 @@ void RefModel::rope(float *x, int n_heads, int pos) const {
             float c = std::cos(theta), s = std::sin(theta);
             int a = d_.rope_half_split ? i : 2 * i, b = d_.rope_half_split ? i + half : 2 * i + 1;
             float x0 = x[a], x1 = x[b];
-            x[a] = x0 * c - x1 * s; x[b] = x0 * s + x1 * c;
+            x[a] = x0 * c - x1 * s;
+            x[b] = x0 * s + x1 * c;
         }
 }
 
@@ -117,19 +124,30 @@ void RefModel::attention(int il, int slot, const float *h, float *out) {
     const LayerDesc &l = d_.layers[il];
     int hd = d_.head_dim, nh = d_.n_head, nkv = d_.n_head_kv, qw = d_.q_has_gate ? 2 * hd : hd, pos = n_past_;
     std::vector<float> qfull((size_t)nh * qw), q((size_t)nh * hd), gate, k((size_t)nkv * hd), v((size_t)nkv * hd);
-    matvec(l.wq, h, qfull.data(), l.bq); matvec(l.wk, h, k.data(), l.bk); matvec(l.wv, h, v.data(), l.bv);
+    matvec(l.wq, h, qfull.data(), l.bq);
+    matvec(l.wk, h, k.data(), l.bk);
+    matvec(l.wv, h, v.data(), l.bv);
     if (d_.q_has_gate) {
         gate.resize((size_t)nh * hd);
-        for (int i = 0; i < nh; i++) { memcpy(&q[(size_t)i * hd], &qfull[(size_t)i * qw], hd * 4); memcpy(&gate[(size_t)i * hd], &qfull[(size_t)i * qw + hd], hd * 4); }
+        for (int i = 0; i < nh; i++) {
+            memcpy(&q[(size_t)i * hd], &qfull[(size_t)i * qw], hd * 4);
+            memcpy(&gate[(size_t)i * hd], &qfull[(size_t)i * qw + hd], hd * 4);
+        }
     } else q = qfull;
     if (l.q_norm) rms_norm(q.data(), l.q_norm, q.data(), hd, nh);
     if (l.k_norm) rms_norm(k.data(), l.k_norm, k.data(), hd, nkv);
-    rope(q.data(), nh, pos); rope(k.data(), nkv, pos);
-    if (probe) { probe(il, "q", q.data(), q.size()); probe(il, "k", k.data(), k.size()); probe(il, "v", v.data(), v.size()); }
+    rope(q.data(), nh, pos);
+    rope(k.data(), nkv, pos);
+    if (probe) {
+        probe(il, "q", q.data(), q.size());
+        probe(il, "k", k.data(), k.size());
+        probe(il, "v", v.data(), v.size());
+    }
 
     size_t row = (size_t)nkv * hd;
     float *K = k_cache_[slot].data(), *V = v_cache_[slot].data();
-    memcpy(K + pos * row, k.data(), row * 4); memcpy(V + pos * row, v.data(), row * 4);
+    memcpy(K + pos * row, k.data(), row * 4);
+    memcpy(V + pos * row, v.data(), row * 4);
 
     std::vector<float> mix((size_t)nh * hd);
     float scale = 1.0f / std::sqrt((float)hd);
@@ -137,13 +155,24 @@ void RefModel::attention(int il, int slot, const float *h, float *out) {
         int kvh = (int)i / (nh / nkv);
         std::vector<float> p(pos + 1);
         float mx = -INFINITY;
-        for (int t = 0; t <= pos; t++) { p[t] = dot(&q[i * hd], K + t * row + (size_t)kvh * hd, hd) * scale; mx = std::max(mx, p[t]); }
+        for (int t = 0; t <= pos; t++) {
+            p[t] = dot(&q[i * hd], K + t * row + (size_t)kvh * hd, hd) * scale;
+            mx = std::max(mx, p[t]);
+        }
         float sum = 0;
-        for (int t = 0; t <= pos; t++) { p[t] = std::exp(p[t] - mx); sum += p[t]; }
+        for (int t = 0; t <= pos; t++) {
+            p[t] = std::exp(p[t] - mx);
+            sum += p[t];
+        }
         float *o = &mix[i * hd];
         std::fill(o, o + hd, 0.0f);
-        for (int t = 0; t <= pos; t++) { float w = p[t] / sum; const float *vt = V + t * row + (size_t)kvh * hd; for (int d = 0; d < hd; d++) o[d] += w * vt[d]; }
-        if (d_.q_has_gate) for (int d = 0; d < hd; d++) o[d] *= sigmoid(gate[i * hd + d]);
+        for (int t = 0; t <= pos; t++) {
+            float w = p[t] / sum;
+            const float *vt = V + t * row + (size_t)kvh * hd;
+            for (int d = 0; d < hd; d++) o[d] += w * vt[d];
+        }
+        if (d_.q_has_gate)
+            for (int d = 0; d < hd; d++) o[d] *= sigmoid(gate[i * hd + d]);
     });
     if (probe) probe(il, "attn_mix", mix.data(), mix.size());
     matvec(l.wo, mix.data(), out, l.bo);
@@ -155,7 +184,10 @@ void RefModel::linear_attention(int il, int slot, const float *h, float *out) {
     const LayerDesc &l = d_.layers[il];
     int S = d_.dn_head_dim, HK = d_.dn_k_heads, HV = d_.dn_v_heads, C = d_.dn_conv_dim(), KW = d_.dn_conv, kdim = d_.dn_key_dim();
     std::vector<float> mixed(C), z((size_t)HV * S), beta(HV), alpha(HV);
-    matvec(l.wqkv, h, mixed.data()); matvec(l.wz, h, z.data()); matvec(l.wbeta, h, beta.data()); matvec(l.walpha, h, alpha.data());
+    matvec(l.wqkv, h, mixed.data());
+    matvec(l.wz, h, z.data());
+    matvec(l.wbeta, h, beta.data());
+    matvec(l.walpha, h, alpha.data());
     const float *dt = weights(l.dt_bias), *a = weights(l.ssm_a), *cw = weights(l.conv);
 
     // Causal depthwise convolution over the last KW projections, then SiLU.
@@ -176,7 +208,11 @@ void RefModel::linear_attention(int il, int slot, const float *h, float *out) {
             float sc = 1.0f / std::sqrt((float)ss + d_.norm_eps);
             for (int i = 0; i < S; i++) p[g * S + i] *= sc;
         }
-    if (probe) { probe(il, "dn_q", q, kdim); probe(il, "dn_k", k, kdim); probe(il, "dn_v", v, (size_t)HV * S); }
+    if (probe) {
+        probe(il, "dn_q", q, kdim);
+        probe(il, "dn_k", k, kdim);
+        probe(il, "dn_v", v, (size_t)HV * S);
+    }
 
     std::vector<float> o((size_t)HV * S);
     float *state = dn_state_[slot].data();
@@ -218,7 +254,8 @@ void RefModel::eval_one(int32_t token) {
         if (probe) probe(il, "attn_out", a.data(), n);
         for (int i = 0; i < n; i++) x_[i] += a[i];
         rms_norm(x_.data(), l.ffn_norm, h.data(), n);
-        matvec(l.ffn_gate, h.data(), g.data()); matvec(l.ffn_up, h.data(), u.data());
+        matvec(l.ffn_gate, h.data(), g.data());
+        matvec(l.ffn_up, h.data(), u.data());
         for (int i = 0; i < d_.n_ff; i++) g[i] = silu(g[i]) * u[i];
         matvec(l.ffn_down, g.data(), a.data());
         for (int i = 0; i < n; i++) x_[i] += a[i];

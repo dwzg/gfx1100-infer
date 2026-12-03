@@ -24,8 +24,16 @@ class Json {
     Json(const char *s) : type_(String), s_(s) {}
     Json(std::string s) : type_(String), s_(std::move(s)) {}
     Json(std::string_view s) : type_(String), s_(s) {}
-    static Json array() { Json j; j.type_ = Array; return j; }
-    static Json object() { Json j; j.type_ = Object; return j; }
+    static Json array() {
+        Json j;
+        j.type_ = Array;
+        return j;
+    }
+    static Json object() {
+        Json j;
+        j.type_ = Object;
+        return j;
+    }
     // Throws std::runtime_error with the position of the problem.
     static Json parse(std::string_view text);
     static Json parse_number_(std::string_view lexeme);   // internal

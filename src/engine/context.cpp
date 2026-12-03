@@ -17,7 +17,9 @@ ContextCache::~ContextCache() = default;
 
 ContextCache::Conv *ContextCache::add_conv(int seq) {
     convs_.push_back(std::make_unique<Conv>());
-    convs_.back()->seq = seq; convs_.back()->used = ++clock_; convs_.back()->last = std::chrono::steady_clock::now();
+    convs_.back()->seq = seq;
+    convs_.back()->used = ++clock_;
+    convs_.back()->last = std::chrono::steady_clock::now();
     return convs_.back().get();
 }
 
@@ -32,21 +34,28 @@ int ContextCache::checkpoints() const {
 }
 
 std::string ContextCache::summary() const {
-    return std::to_string(convs_.size()) + " conversation(s), " + std::to_string(m_.pages_total() - m_.pages_free()) + "/" + std::to_string(m_.pages_total()) + " pages";
+    return std::to_string(convs_.size()) + " conversation(s), " + std::to_string(m_.pages_total() - m_.pages_free()) + "/" + std::to_string(m_.pages_total()) +
+           " pages";
 }
 
 void ContextCache::clear() {
     m_.reset();
-    for (auto &c : convs_) if (c.get() != cur_) m_.seq_destroy(c->seq);
+    for (auto &c : convs_)
+        if (c.get() != cur_) m_.seq_destroy(c->seq);
     Conv *keep = cur_;
     convs_.erase(std::remove_if(convs_.begin(), convs_.end(), [&](auto &c) { return c.get() != keep; }), convs_.end());
-    cur_->tokens.clear(); cur_->cps.clear();
+    cur_->tokens.clear();
+    cur_->cps.clear();
 }
 
 // Keep the state at the current conversation's last token.
 void ContextCache::checkpoint(Conv &c, bool pinned) {
     const int pos = (int)c.tokens.size();
-    for (Checkpoint &cp : c.cps) if (cp.pos == pos) { cp.pinned |= pinned; return; }
+    for (Checkpoint &cp : c.cps)
+        if (cp.pos == pos) {
+            cp.pinned |= pinned;
+            return;
+        }
     auto blob = std::make_shared<std::vector<uint8_t>>();
     m_.state_save(*blob);
     c.cps.push_back({pos, pinned, std::move(blob)});
@@ -55,7 +64,10 @@ void ContextCache::checkpoint(Conv &c, bool pinned) {
     int unpinned = 0;
     for (const Checkpoint &cp : c.cps) unpinned += !cp.pinned;
     for (size_t i = 0; i < c.cps.size() && unpinned > o_.max_checkpoints;)
-        if (!c.cps[i].pinned) { c.cps.erase(c.cps.begin() + i); unpinned--; } else i++;
+        if (!c.cps[i].pinned) {
+            c.cps.erase(c.cps.begin() + i);
+            unpinned--;
+        } else i++;
 }
 
 void ContextCache::destroy(Conv *c) {
@@ -71,21 +83,33 @@ void ContextCache::leave_current() {
     const int tip = (int)c.tokens.size(), last = c.cps.empty() ? 0 : c.cps.back().pos;
     if (tip - last >= o_.leave_gap) checkpoint(c, false);
     const int end = c.cps.empty() ? 0 : c.cps.back().pos;
-    if (end < tip) { m_.seq_truncate(end); c.tokens.resize(end); }
+    if (end < tip) {
+        m_.seq_truncate(end);
+        c.tokens.resize(end);
+    }
 }
 
 // Give up one conversation: one that has not been used for a long time if there is one, otherwise
 // the one that is cheapest to bring back (the fewest pages of its own), the older of equals. A
 // long conversation therefore outlives the short side requests made while it waits.
 bool ContextCache::evict_one(const Conv *keep) {
-    Conv *victim = nullptr; bool victim_stale = false; int victim_pages = 0;
+    Conv *victim = nullptr;
+    bool victim_stale = false;
+    int victim_pages = 0;
     const auto now = std::chrono::steady_clock::now();
     for (auto &c : convs_) {
         if (c.get() == keep || c.get() == cur_) continue;
         const bool stale = now - c->last > std::chrono::seconds(o_.stale_seconds);
         const int pages = m_.pages_owned(c->seq);
-        const bool better = !victim || (stale != victim_stale ? stale : stale ? c->used < victim->used : pages != victim_pages ? pages < victim_pages : c->used < victim->used);
-        if (better) { victim = c.get(); victim_stale = stale; victim_pages = pages; }
+        const bool better = !victim || (stale != victim_stale   ? stale
+                                        : stale                 ? c->used < victim->used
+                                        : pages != victim_pages ? pages < victim_pages
+                                                                : c->used < victim->used);
+        if (better) {
+            victim = c.get();
+            victim_stale = stale;
+            victim_pages = pages;
+        }
     }
     if (!victim) return false;
     destroy(victim);
@@ -101,7 +125,11 @@ void ContextCache::make_room(int upto) {
 // The file that holds the processed first n tokens of a prompt.
 std::string ContextCache::store_path(const std::vector<int32_t> &prompt, int n) const {
     uint64_t h = 1469598103934665603ull;
-    for (int i = 0; i < n; i++) for (int b = 0; b < 4; b++) { h ^= (uint8_t)(prompt[i] >> (8 * b)); h *= 1099511628211ull; }
+    for (int i = 0; i < n; i++)
+        for (int b = 0; b < 4; b++) {
+            h ^= (uint8_t)(prompt[i] >> (8 * b));
+            h *= 1099511628211ull;
+        }
     char name[64];
     snprintf(name, sizeof name, "/prefix-%d-%016llx.ctx", n, (unsigned long long)h);
     return o_.store_dir + name;
@@ -123,10 +151,19 @@ ContextCache::Result ContextCache::prepare(const std::vector<int32_t> &prompt, c
     if (n + 1 > m_.n_ctx()) throw ContextFull(n, m_.n_ctx() - 1);
 
     // Where can each conversation be resumed without leaving the prompt?
-    Conv *src = nullptr; int p = 0; const Checkpoint *from = nullptr; bool live = false;
+    Conv *src = nullptr;
+    int p = 0;
+    const Checkpoint *from = nullptr;
+    bool live = false;
     auto consider = [&](Conv *c, int pos, const Checkpoint *cp, bool is_live) {
-        const bool better = pos > p || (pos == p && pos > 0 && ((is_live && !live) || (!live && !is_live && src && (int)c->tokens.size() == pos && (int)src->tokens.size() != pos)));
-        if (better) { src = c; p = pos; from = cp; live = is_live; }
+        const bool better = pos > p || (pos == p && pos > 0 &&
+                                        ((is_live && !live) || (!live && !is_live && src && (int)c->tokens.size() == pos && (int)src->tokens.size() != pos)));
+        if (better) {
+            src = c;
+            p = pos;
+            from = cp;
+            live = is_live;
+        }
     };
     for (auto &up : convs_) {
         Conv *c = up.get();
@@ -139,7 +176,8 @@ ContextCache::Result ContextCache::prepare(const std::vector<int32_t> &prompt, c
             continue;
         }
         if (c == cur_ && common == (int)c->tokens.size()) consider(c, common, nullptr, true);
-        for (const Checkpoint &cp : c->cps) if (cp.pos <= common) consider(c, cp.pos, &cp, false);
+        for (const Checkpoint &cp : c->cps)
+            if (cp.pos <= common) consider(c, cp.pos, &cp, false);
     }
 
     Result res;
@@ -147,19 +185,24 @@ ContextCache::Result ContextCache::prepare(const std::vector<int32_t> &prompt, c
     std::vector<int> stops(marks);
     std::sort(stops.begin(), stops.end());
     // A stored file may reach further than anything in memory.
-    std::string file; int file_n = 0;
+    std::string file;
+    int file_n = 0;
     if (!o_.store_dir.empty())
         for (auto it = stops.rbegin(); it != stops.rend() && file.empty(); ++it) {
             const int mk = *it;
             if (mk <= p || mk >= n || mk - p < o_.store_min_tokens) continue;
             const std::string path = store_path(prompt, mk);
             std::vector<int32_t> have = m_.saved_tokens(path);
-            if ((int)have.size() == mk && std::equal(have.begin(), have.end(), prompt.begin())) { file = path; file_n = mk; }
+            if ((int)have.size() == mk && std::equal(have.begin(), have.end(), prompt.begin())) {
+                file = path;
+                file_n = mk;
+            }
         }
     if (!file.empty()) {
         leave_current();
         Conv *target = nullptr;
-        for (auto &c : convs_) if (c->tokens.empty()) target = c.get();
+        for (auto &c : convs_)
+            if (c->tokens.empty()) target = c.get();
         if (!target) target = add_conv(m_.seq_create());
         m_.seq_select(target->seq);
         Conv *old = cur_;
@@ -173,14 +216,16 @@ ContextCache::Result ContextCache::prepare(const std::vector<int32_t> &prompt, c
         checkpoint(*cur_, true);
         std::error_code ec;
         std::filesystem::last_write_time(file, std::filesystem::file_time_type::clock::now(), ec);   // recently used
-        p = file_n; res.from_disk = file_n;
+        p = file_n;
+        res.from_disk = file_n;
     } else if (!live || p == 0) {
         leave_current();
         Conv *target;
         if (p == 0) {
             // Nothing to reuse: an empty conversation.
             target = nullptr;
-            for (auto &c : convs_) if (c->tokens.empty()) target = c.get();
+            for (auto &c : convs_)
+                if (c->tokens.empty()) target = c.get();
             if (!target) target = add_conv(m_.seq_create());
         } else if ((int)src->tokens.size() == p) {
             target = src;
@@ -188,10 +233,14 @@ ContextCache::Result ContextCache::prepare(const std::vector<int32_t> &prompt, c
             // Branch off, sharing the cache pages of the common part.
             target = add_conv(m_.seq_fork(src->seq, p));
             target->tokens.assign(src->tokens.begin(), src->tokens.begin() + p);
-            for (const Checkpoint &cp : src->cps) if (cp.pos <= p) target->cps.push_back(cp);
+            for (const Checkpoint &cp : src->cps)
+                if (cp.pos <= p) target->cps.push_back(cp);
         }
         m_.seq_select(target->seq);
-        if (recurrent_) { if (p == 0) m_.state_clear(); else m_.state_load(*state); }
+        if (recurrent_) {
+            if (p == 0) m_.state_clear();
+            else m_.state_load(*state);
+        }
         Conv *old = cur_;
         cur_ = target;
         if (old && old != target && old->tokens.empty()) destroy(old);
@@ -201,7 +250,8 @@ ContextCache::Result ContextCache::prepare(const std::vector<int32_t> &prompt, c
         const int last = cur_->cps.empty() ? 0 : cur_->cps.back().pos;
         if (p - last >= o_.min_gap) checkpoint(*cur_, false);
     }
-    cur_->used = ++clock_; cur_->last = std::chrono::steady_clock::now();
+    cur_->used = ++clock_;
+    cur_->last = std::chrono::steady_clock::now();
     while ((int)convs_.size() > o_.max_conversations && evict_one(cur_)) {}
     make_room(n + 1);
     res.reused = p;
@@ -224,13 +274,19 @@ ContextCache::Result ContextCache::prepare(const std::vector<int32_t> &prompt, c
                 std::error_code ec;
                 std::filesystem::create_directories(o_.store_dir, ec);
                 if (!std::filesystem::exists(path, ec)) {
-                    try { m_.save_state(path + ".part", cur_->tokens); std::filesystem::rename(path + ".part", path, ec); store_prune(); }
-                    catch (const std::exception &) { std::filesystem::remove(path + ".part", ec); }
+                    try {
+                        m_.save_state(path + ".part", cur_->tokens);
+                        std::filesystem::rename(path + ".part", path, ec);
+                        store_prune();
+                    } catch (const std::exception &) { std::filesystem::remove(path + ".part", ec); }
                 }
                 last_stored = done;
             }
         }
-        if (progress && done < n && !progress(done, n)) { res.cancelled = true; break; }
+        if (progress && done < n && !progress(done, n)) {
+            res.cancelled = true;
+            break;
+        }
     }
     res.evaluated = done - p;
     if (recurrent_ && !res.cancelled) {
@@ -255,7 +311,10 @@ bool ContextCache::push_guess(const int32_t *tokens, int n, const std::function<
     if (len + 1 > m_.n_ctx()) return false;
     n = std::max(1, std::min({n, m_.guess_max(), m_.n_ctx() - len}));
     while (m_.pages_needed(cur_->seq, len + n) > m_.pages_free())
-        if (!evict_one(cur_)) { if (n == 1) return false; n = 1; }   // no room for guesses: the certain token alone
+        if (!evict_one(cur_)) {
+            if (n == 1) return false;
+            n = 1;
+        }   // no room for guesses: the certain token alone
     const int kept = m_.eval_guess(tokens, n, next, out);
     cur_->tokens.insert(cur_->tokens.end(), tokens, tokens + kept);
     return true;
