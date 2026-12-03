@@ -88,7 +88,9 @@ One source file gives many kernels: `matvec_q.comp` is the product of a quantise
 one vector, with a tile of 2 to 16 tokens, with two rows per lane, on the matrix instructions,
 for one expert of many, each for fourteen weight formats. The variants are preprocessor
 symbols set in `CMakeLists.txt` (`gfx_shader(<name> <file> <symbols...>)`), and the head of the
-file says what each one means and what was measured to decide it.
+file says what each one means and what was measured to decide it. The file itself holds the
+variants' declarations and the main functions; `matvec_acc.glsl` has the accumulator operations
+the decoders are written against, and `matvec_formats.glsl` the decoders of the fourteen formats.
 
 `gfxi kernels <name> --code` prints the machine code the driver generated for a kernel on this
 device. Much of the tuning in the lab notes came from reading it: registers that spilled, loops
