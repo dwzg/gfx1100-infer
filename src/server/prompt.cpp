@@ -180,6 +180,12 @@ ChatTemplate ChatTemplate::from_text(const std::string &jinja) {
         if (l.text.find("Reasoning effort is set to xhigh") == 0 || l.text.find("Reasoning effort is set to high") == 0) t.effort_high = l.text;
         if (l.text.find("Reasoning effort is set to low") == 0) t.effort_low = l.text;
     }
+    if (jinja.find("<|im_start|>tool") != std::string::npos && jinja.find("Reasoning effort is set to ' + ") != std::string::npos) {
+        t.family = Family::Qwen4;
+        t.reasoning = true;
+        t.think_open = false;
+        t.tool_style = ToolStyle::Xml;
+    }
     if (t.tools_head.empty() || t.tools_tail.empty()) {
         // The template says nothing about tools: describe them the common (Hermes) way.
         t.tools_head = k_hermes_head;
@@ -202,6 +208,7 @@ ChatTemplate ChatTemplate::detect(const GGUF &g) {
 std::string ChatTemplate::describe() const {
     if (!supported) return "unsupported (" + problem + ")";
     if (family == Family::Inkling) return "Inkling messages, tool calls as JSON, reasoning with effort levels";
+    if (family == Family::Qwen4) return "Qwen 4 (ChatML with tool turns), tool calls as <function=...> blocks, reasoning with effort levels";
     std::string d = "ChatML, tool calls as ";
     d += tool_style == ToolStyle::Xml ? "<function=...> blocks" : "JSON";
     d += reasoning ? ", reasoning" : ", no reasoning";
@@ -245,6 +252,24 @@ MarkedText render_assistant_body(const ChatTemplate &t, const Json &content, boo
                 .quote(inkling_call((*call)["name"].str(), (*call)["input"]))
                 .markup("<|end_message|>");
         return m.markup(t.body_end);
+    }
+    if (t.family == ChatTemplate::Family::Qwen4) {
+        // <think>reasoning</think>text<tool_call>... with no line breaks between them; the
+        // reasoning block stays, empty, when the reasoning is left out.
+        m.markup("<think>");
+        if (with_reasoning) m.quote(strip(p.reasoning));
+        m.markup("</think>").quote(strip(p.text));
+        for (const Json *call : p.calls) {
+            m.markup("<tool_call>\n<function=").quote((*call)["name"].str()).markup(">\n");
+            for (const Json::Member &arg : (*call)["input"].members())
+                m.markup("<parameter=")
+                    .quote(arg.first)
+                    .markup(">\n")
+                    .quote(arg.second.is_string() ? arg.second.str() : arg.second.dump(true))
+                    .markup("\n</parameter>\n");
+            m.markup("</function>\n</tool_call>");
+        }
+        return m;
     }
     with_reasoning &= t.reasoning;
     if (t.tool_style == ChatTemplate::ToolStyle::Xml) {
@@ -394,27 +419,144 @@ static Prompt render_inkling(const ChatTemplate &t, const Json &req, const Rende
     return out;
 }
 
+// The system text of a request: its system field, without Claude Code's billing note.
+static std::string request_system(const Json &req) {
+    const Json &system = req["system"];
+    if (system.is_string()) return system.str();
+    std::string sys;
+    for (const Json &b : system.items()) {
+        const std::string &text = b["text"].str();
+        // Claude Code's first system block is a billing note that changes with every request.
+        if (b["type"].str() != "text" || text.empty() || text.compare(0, 27, "x-anthropic-billing-header:") == 0) continue;
+        if (!sys.empty()) sys += "\n\n";
+        sys += text;
+    }
+    return sys;
+}
+
+// Qwen 4: a system turn with the reasoning effort and the tool list, the request's system text as
+// a system turn of its own, then the messages, with a tool turn for each tool result. Replies are
+// written <think>reasoning</think>answer; with reasoning off the prompt closes the block itself.
+static Prompt render_qwen4(const ChatTemplate &t, const Json &req, const RenderOptions &o) {
+    const Json &messages = req["messages"];
+    Prompt out;
+    const std::string &choice = req["tool_choice"]["type"].str();
+    std::vector<std::string> tool_defs;
+    if (choice != "none")
+        for (const Json &tool : req["tools"].items()) {
+            if (!tool["input_schema"].is_object() || tool["name"].str().empty() || tool["defer_loading"].boolean(false)) continue;
+            tool_defs.push_back(tool_definition(tool));
+        }
+    const bool forced = !tool_defs.empty() && (choice == "any" || choice == "tool");
+    // The effort follows the request, not a forced tool call, so that the system turn (and the
+    // processed context behind it) stays the same from one request to the next.
+    const char *level = !o.thinking ? "off" : o.effort == "low" ? "low" : o.effort == "xhigh" ? "xhigh" : "high";
+    MarkedText sys;
+    sys.markup("<|im_start|>system\nReasoning effort is set to ").markup(level).markup(".");
+    if (!tool_defs.empty()) {
+        sys.markup("\n\n").markup(t.tools_head);
+        for (const std::string &def : tool_defs) sys.quote(def).markup("\n");
+        sys.markup(t.tools_tail);
+        out.tools_bytes = sys.s.size();
+    }
+    sys.markup("<|im_end|>\n");
+    const std::string text = request_system(req);
+    if (!text.empty()) sys.markup("<|im_start|>system\n").quote(text).markup("<|im_end|>\n");
+    out.pieces.push_back({std::move(sys), false});
+    out.has_system = true;
+
+    const size_t n = messages.items().size();
+    size_t last_query = 0;   // without keep_thinking, reasoning is shown only after the last user turn
+    for (size_t i = 0; i < n; i++) {
+        const Json &msg = messages.items()[i];
+        if (msg["role"].str() != "user") continue;
+        bool only_results = msg["content"].is_array() && !msg["content"].items().empty();
+        for (const Json &b : msg["content"].items()) only_results &= b["type"].str() == "tool_result";
+        if (!only_results) last_query = i;
+    }
+    const bool prefill = messages.items()[n - 1]["role"].str() == "assistant";
+    const Json *calls = nullptr;   // the content of the last assistant message, whose calls the results answer
+    for (size_t i = 0; i < n; i++) {
+        const Json &msg = messages.items()[i];
+        const std::string &role = msg["role"].str();
+        const Json &content = msg["content"];
+        if (role == "assistant") {
+            if (i == n - 1) break;   // continued below
+            out.pieces.push_back({MarkedText().markup("<|im_start|>assistant\n"), false});
+            out.pieces.push_back({render_assistant_body(t, content, o.keep_thinking || i > last_query), true});
+            out.pieces.push_back({MarkedText().markup("<|im_end|>\n"), false});
+            calls = &content;
+        } else if (role == "user" || role == "system") {
+            if (content.is_string()) {
+                out.pieces.push_back({MarkedText().markup("<|im_start|>" + role + "\n").quote(content.str()).markup("<|im_end|>\n"), false});
+                continue;
+            }
+            // The tool results first, each a turn of its own in the order of the calls they
+            // answer (as the template orders them when every id is known), then the rest as one turn.
+            std::vector<std::pair<size_t, const Json *>> results;
+            bool known = true;
+            std::string rest;
+            for (const Json &b : content.items()) {
+                const std::string &type = b["type"].str();
+                if (type == "tool_result") {
+                    size_t at = 0, k = 0;
+                    bool found = false;
+                    if (calls)
+                        for (const Json &c : calls->items()) {
+                            if (c["type"].str() != "tool_use") continue;
+                            if (!found && c["id"].str() == b["tool_use_id"].str()) at = k, found = true;
+                            k++;
+                        }
+                    known &= found;
+                    results.emplace_back(at, &b);
+                } else {
+                    std::string piece = type == "text" ? b["text"].str() : type == "image" ? "[image]" : type == "document" ? "[document]" : "";
+                    if (piece.empty()) continue;
+                    if (!rest.empty()) rest += "\n";
+                    rest += piece;
+                }
+            }
+            if (known) std::stable_sort(results.begin(), results.end(), [](const auto &a, const auto &b) { return a.first < b.first; });
+            for (const auto &r : results)
+                out.pieces.push_back(
+                    {MarkedText().markup("<|im_start|>tool\n").quote(result_text((*r.second)["content"], req["tools"])).markup("\n<|im_end|>\n"), false});
+            if (!rest.empty() || results.empty())
+                out.pieces.push_back({MarkedText().markup("<|im_start|>" + role + "\n").quote(rest).markup("<|im_end|>\n"), false});
+        } else throw std::runtime_error("messages." + std::to_string(i) + ".role: expected \"user\" or \"assistant\"");
+    }
+
+    out.pieces.push_back({MarkedText().markup("<|im_start|>assistant\n"), false});
+    if (prefill) {
+        Parts p = split_assistant(messages.items()[n - 1]["content"]);
+        out.reply_prefix.markup("<think></think>").quote(p.text);
+    } else if (forced) {
+        const std::string &name = req["tool_choice"]["name"].str();
+        std::string call = "<tool_call>\n<function=";
+        if (choice == "tool" && !name.empty()) call += name + ">\n";
+        out.reply_prefix.markup("<think></think>").markup(call);
+        out.fed_to_parser = call;
+    } else if (o.thinking) {
+        out.reply_prefix.markup("<think>");
+        out.starts_reasoning = true;
+    } else {
+        out.reply_prefix.markup("<think></think>");
+    }
+    return out;
+}
+
 Prompt render_prompt(const ChatTemplate &t, const Json &req, const RenderOptions &o) {
     if (!t.supported) throw std::runtime_error("chat template not supported: " + t.problem);
     if (!req["messages"].is_array() || req["messages"].items().empty()) throw std::runtime_error("messages: at least one message is required");
     if (t.family == ChatTemplate::Family::Inkling) return render_inkling(t, req, o);
+    if (t.family == ChatTemplate::Family::Qwen4) return render_qwen4(t, req, o);
     const Json &messages = req["messages"];
     if (!messages.is_array() || messages.items().empty()) throw std::runtime_error("messages: at least one message is required");
     const bool xml = t.tool_style == ChatTemplate::ToolStyle::Xml;
     Prompt out;
 
     // ---- System message: instructions and tool definitions ----
-    std::string sys;
+    std::string sys = request_system(req);
     const Json &system = req["system"];
-    if (system.is_string()) sys = system.str();
-    else
-        for (const Json &b : system.items()) {
-            const std::string &text = b["text"].str();
-            // Claude Code's first system block is a billing note that changes with every request.
-            if (b["type"].str() != "text" || text.empty() || text.compare(0, 27, "x-anthropic-billing-header:") == 0) continue;
-            if (!sys.empty()) sys += "\n\n";
-            sys += text;
-        }
     // Leading system-role messages belong to the system text as well.
     size_t first = 0;
     for (; first < messages.items().size() && messages.items()[first]["role"].str() == "system"; first++) {

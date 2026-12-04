@@ -19,7 +19,7 @@ struct ServerOptions {
     std::string api_key;              // if set, requests must present it (x-api-key or Authorization: Bearer)
     std::string model_id = "local";   // the name /v1/models reports
     std::string think = "auto";       // "auto": reason when the request enables thinking; "on"; "off"
-    std::string effort;               // "low" / "medium" / "high"; empty: as the request asks
+    std::string effort;               // "low" / "medium" / "high" / "xhigh"; empty: as the request asks
     bool keep_thinking = true;        // see RenderOptions
     SamplerParams sampling;           // used unless client_sampling and the request sets its own
     bool client_sampling = false;

@@ -5,7 +5,7 @@ Each reply is fed to the parser in pieces of several sizes (down to single bytes
 multi-byte characters get split everywhere) and must always produce the same blocks, a stream of
 events that adds up to those blocks, and - parsed and written back - the text it started as.
 
-    tests/test_reply.py <gfxi> <model with <function=...> tool calls> [<model with JSON tool calls> [<Inkling model>]]
+    tests/test_reply.py <gfxi> <model with <function=...> tool calls> [<model with JSON tool calls> [<Inkling model>]] [--qwen4 <Qwen 4 model>]
 """
 import json, os, subprocess, sys, tempfile
 
@@ -53,6 +53,20 @@ INKLING = [
     ('cut off inside the text', '<|message_model|><|content_thinking|>Hm.<|end_message|><|message_model|><|content_text|>The answer is', ['--cut'], [('thinking', 'Hm.'), ('text', 'The answer is')], False),
     ('cut off inside a call', '<|message_model|><|content_text|>Go.<|end_message|><|message_model|>Read<|content_invoke_tool_json|>{"name":"Read","args":{"file_pa', ['--cut'],
      [('text', 'Go.'), ('text', '{"name":"Read","args":{"file_pa')], False),
+]
+
+# Qwen 4 writes <think>reasoning</think>text<tool_call>... without line breaks between them.
+CALL2 = '<tool_call>\n<function=Edit>\n<parameter=file_path>\n/a\n</parameter>\n<parameter=replace_all>\nfalse\n</parameter>\n</function>\n</tool_call>'
+QWEN4 = [
+    ('reasoning, text, call', 'Let me think.</think>I will read it.' + CALL, ['--reasoning'],
+     [('thinking', 'Let me think.'), ('text', 'I will read it.'), ('tool_use', ('Read', {'file_path': '/src/main.cpp', 'limit': 40}))], '<think>{}'),
+    ('answer only, reasoning off', 'Plain answer — with “quotes” and 你好.', [], [('text', 'Plain answer — with “quotes” and 你好.')], '<think></think>{}'),
+    ('reasoning with line breaks around it', '\nHmm.\n</think>\n\nAnswer.', ['--reasoning'], [('thinking', 'Hmm.'), ('text', 'Answer.')], '<think>Hmm.</think>Answer.'),
+    ('a call right after the reasoning', 'I need the file.</think>' + CALL, ['--reasoning'],
+     [('thinking', 'I need the file.'), ('tool_use', ('Read', {'file_path': '/src/main.cpp', 'limit': 40}))], '<think>{}'),
+    ('two calls back to back', 'Fixing.' + CALL + CALL2, [],
+     [('text', 'Fixing.'), ('tool_use', ('Read', {'file_path': '/src/main.cpp', 'limit': 40})), ('tool_use', ('Edit', {'file_path': '/a', 'replace_all': False}))],
+     '<think></think>{}'),
 ]
 
 
@@ -104,12 +118,22 @@ def check(gfxi, model, cases, opening=''):
 
 
 def main():
-    gfxi = sys.argv[1]
-    failed, total = check(gfxi, sys.argv[2], XML)
-    if len(sys.argv) > 3:
-        f, t = check(gfxi, sys.argv[3], JSON_STYLE); failed += f; total += t
-    if len(sys.argv) > 4:
-        f, t = check(gfxi, sys.argv[4], INKLING, '<|message_model|><|content_text|>'); failed += f; total += t
+    args = sys.argv[1:]
+    qwen4 = None
+    if '--qwen4' in args:
+        k = args.index('--qwen4')
+        qwen4 = args[k + 1]
+        del args[k:k + 2]
+    gfxi = args[0]
+    failed = total = 0
+    if len(args) > 1:
+        f, t = check(gfxi, args[1], XML); failed += f; total += t
+    if len(args) > 2:
+        f, t = check(gfxi, args[2], JSON_STYLE); failed += f; total += t
+    if len(args) > 3:
+        f, t = check(gfxi, args[3], INKLING, '<|message_model|><|content_text|>'); failed += f; total += t
+    if qwen4:
+        f, t = check(gfxi, qwen4, QWEN4); failed += f; total += t
     print(f'{total - failed}/{total} reply cases passed')
     sys.exit(1 if failed else 0)
 

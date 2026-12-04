@@ -20,8 +20,10 @@ struct ChatTemplate {
     bool supported = false;
     std::string problem;                    // why not, if not supported
     // ChatML: <|im_start|>role ... <|im_end|> (Qwen and many others). Inkling: its own typed messages,
-    // <|message_ROLE|><|content_KIND|> ... <|end_message|>.
-    enum class Family { ChatML, Inkling } family = Family::ChatML;
+    // <|message_ROLE|><|content_KIND|> ... <|end_message|>. Qwen 4: ChatML with a first system turn
+    // that sets the reasoning effort, replies written <think>...</think> without line breaks, and
+    // a tool turn per tool result.
+    enum class Family { ChatML, Inkling, Qwen4 } family = Family::ChatML;
     std::string body_end;                   // text that ends a reply and is part of the message itself (Inkling's end-of-sampling token)
     enum class ToolStyle { Json, Xml } tool_style = ToolStyle::Json;
     bool tools_first = false;               // the tool list comes before the system text
@@ -62,7 +64,7 @@ struct MarkedText {
 
 struct RenderOptions {
     bool thinking = false;          // let the model reason before answering
-    std::string effort;             // "low", "medium" or "high" (empty: the template's default)
+    std::string effort;             // "low", "medium", "high" or "xhigh" (empty: the template's default)
     // Keep the reasoning of every earlier assistant message in the prompt. This keeps the prompt
     // of a growing conversation append-only, which is what lets processed context be reused.
     bool keep_thinking = true;

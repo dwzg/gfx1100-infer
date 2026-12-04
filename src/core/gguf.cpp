@@ -201,12 +201,20 @@ void GGUF::open(const std::string &path, bool allow_truncated) {
     char suffix[32];
     snprintf(suffix, sizeof suffix, "-00001-of-%05d.gguf", (int)n_split);
     const size_t ls = strlen(suffix);
-    if (path.size() < ls || path.compare(path.size() - ls, ls, suffix) != 0)
+    const bool named = path.size() >= ls && path.compare(path.size() - ls, ls, suffix) == 0;
+    // A header alone (allow_truncated) is read without the other parts: the metadata is all here.
+    if (!named && allow_truncated) return;
+    if (!named)
         throw std::runtime_error(path + " is one of " + std::to_string(n_split) + " parts, but its name does not end in " + suffix +
                                  ", so the others cannot be found");
     const std::string prefix = path.substr(0, path.size() - ls);
     for (int64_t i = 1; i < n_split; i++) {
         snprintf(suffix, sizeof suffix, "-%05d-of-%05d.gguf", (int)i + 1, (int)n_split);
+        if (allow_truncated) {
+            FILE *f = fopen((prefix + suffix).c_str(), "rb");
+            if (!f) return;
+            fclose(f);
+        }
         open_part(prefix + suffix, allow_truncated, false);
     }
     const int64_t n_expected = get_int("split.tensors.count", -1);

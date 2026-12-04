@@ -483,6 +483,15 @@ def main():
     W, kv, mult = make_model()
     whole = save(W, kv, os.path.join(work, "tiny-qwen4.gguf"))
     split = save(W, kv, os.path.join(work, "tiny-qwen4-split.gguf"), parts=2)
+    # For tests/compare_llamacpp.py: llama.cpp (at 74e7f44) loads a fused attn_qkv but its graph
+    # reads only attn_q, attn_k and attn_v, so this copy has them separate.
+    W2 = dict(W)
+    for name in [n for n in W if n.endswith("attn_qkv.weight") and n.replace("attn_qkv", "attn_output") in W]:
+        a, t = W2.pop(name)
+        q_out, kv_out = N_HEAD * HEAD_DIM * 2, N_HEAD_KV * HEAD_DIM
+        p = name[: -len("attn_qkv.weight")]
+        W2[p + "attn_q.weight"], W2[p + "attn_k.weight"], W2[p + "attn_v.weight"] = (a[:q_out], t), (a[q_out:q_out + kv_out], t), (a[q_out + kv_out:], t)
+    save(W2, kv, os.path.join(work, "tiny-qwen4-llamacpp.gguf"))
 
     texts = {
         "short (dense attention)": "Hello, world.",

@@ -43,14 +43,15 @@ using namespace gfx;
 int cmd_run(int argc, char **argv) {
     if (argc < 1) {
         fprintf(stderr,
-                "usage: gfxi run <model.gguf> -p <prompt | @file> [-n tokens] [--chat [--system S] [--no-think]] [--temp T] [--top-k K] [--top-p P]\n"
-                "                [--seed S] [--ctx N|max] [--reserve GiB] [--threads N] [--device gpu|cpu|<name>] [--kv8] [--batch N] [--logits out.f32]\n"
+                "usage: gfxi run <model.gguf> -p <prompt | @file> [-n tokens] [--chat [--system S] [--no-think] [--effort xhigh|high|low|off]]\n"
+                "                [--temp T] [--top-k K] [--top-p P] [--seed S] [--ctx N|max] [--reserve GiB] [--threads N]\n"
+                "                [--device gpu|cpu|<name>] [--kv8] [--batch N] [--logits out.f32]\n"
                 "                [--save-state file] [--load-state file]   keep / reuse a processed prompt\n"
                 "                [--lookup N]   guess the next tokens where the last N repeat something in the context (GPU; same output, faster on copied "
                 "text)\n");
         return 2;
     }
-    std::string prompt, logits_path, save_path, load_path, system_prompt, device = "gpu";
+    std::string prompt, logits_path, save_path, load_path, system_prompt, effort, device = "gpu";
     bool think = true;
     int n_predict = 64, n_ctx = 0, threads = (int)std::thread::hardware_concurrency();
     bool chat = false, kv8 = false, ctx_max = false;
@@ -69,7 +70,11 @@ int cmd_run(int argc, char **argv) {
         else if (a == "--chat") chat = true;
         else if (a == "--system") system_prompt = read_arg_text(next());
         else if (a == "--no-think") think = false;
-        else if (a == "--temp") sp.temperature = (float)atof(next());
+        else if (a == "--effort") {
+            effort = next();
+            check_effort(effort);
+            think = effort != "off";
+        } else if (a == "--temp") sp.temperature = (float)atof(next());
         else if (a == "--top-k") sp.top_k = atoi(next());
         else if (a == "--top-p") sp.top_p = (float)atof(next());
         else if (a == "--seed") sp.seed = strtoull(next(), nullptr, 10);
@@ -112,7 +117,7 @@ int cmd_run(int argc, char **argv) {
     } else if (chat) {
         ChatFormat cf = detect_chat_format(g);
         if (!cf.supported) throw std::runtime_error("this model's chat template (" + cf.name + ") is not supported; pass the full prompt with -p instead");
-        prompt = (system_prompt.empty() ? "" : cf.message("system", system_prompt)) + cf.message("user", prompt) + cf.reply_start(think);
+        prompt = cf.start(system_prompt, think, effort) + cf.message("user", prompt) + cf.reply_start(think);
     }
     // When continuing a saved context the prompt is appended to it, so no start-of-text token.
     std::vector<int32_t> ids = tok.encode(prompt, load_path.empty(), true);
@@ -239,7 +244,8 @@ int cmd_run(int argc, char **argv) {
 // Interactive chat: one line of input per turn, the context is kept between turns.
 int cmd_chat(int argc, char **argv) {
     if (argc < 1) {
-        fprintf(stderr, "usage: gfxi chat <model.gguf> [--system S] [--no-think] [-n max reply tokens] [--ctx N|max] [--reserve GiB] [--kv8]\n"
+        fprintf(stderr, "usage: gfxi chat <model.gguf> [--system S] [--no-think] [--effort xhigh|high|low|off] [-n max reply tokens]\n"
+                        "                 [--ctx N|max] [--reserve GiB] [--kv8]\n"
                         "                 [--temp T] [--top-k K] [--top-p P] [--seed S] [--batch N] [--device name]\n"
                         "                 [--load-state file]   start from a saved context (for example a long document)\n");
         return 2;
@@ -252,7 +258,7 @@ int cmd_chat(int argc, char **argv) {
     ChatFormat cf = detect_chat_format(g);
     if (!cf.supported && !inkling) throw std::runtime_error("this model's chat template (" + cf.name + ") is not supported");
     const ChatTemplate tmpl = ChatTemplate::detect(g);   // used to read Inkling's replies
-    std::string system_prompt, device, load_path;
+    std::string system_prompt, effort, device, load_path;
     bool think = true, kv8 = false, ctx_max = false;
     int n_reply = 2048, n_ctx = 8192, batch = 0;
     double reserve_gib = 0.25;
@@ -269,7 +275,11 @@ int cmd_chat(int argc, char **argv) {
         };
         if (a == "--system") system_prompt = read_arg_text(next());
         else if (a == "--no-think") think = false;
-        else if (a == "-n") n_reply = atoi(next());
+        else if (a == "--effort") {
+            effort = next();
+            check_effort(effort);
+            think = effort != "off";
+        } else if (a == "-n") n_reply = atoi(next());
         else if (a == "--ctx") {
             std::string v = next();
             if (v == "max") ctx_max = true;
@@ -322,7 +332,7 @@ int cmd_chat(int argc, char **argv) {
             text += "<|message_user|><|content_text|>" + line + "<|end_message|>";
         } else {
             text = reply_open ? cf.reply_end() : "";
-            if (first && !system_prompt.empty()) text += cf.message("system", system_prompt);
+            if (first) text += cf.start(system_prompt, think, effort);
             text += cf.message("user", line) + cf.reply_start(think);
         }
         std::vector<int32_t> ids = tok.encode(text, first && !inkling, true);
@@ -387,7 +397,7 @@ int cmd_serve(int argc, char **argv) {
     if (argc < 1) {
         fprintf(stderr, "usage: gfxi serve <model.gguf> [--host 127.0.0.1] [--port 8080] [--api-key KEY] [--model-id NAME]\n"
                         "                  [--ctx N|max] [--reserve GiB] [--kv8] [--batch N] [--device name]\n"
-                        "                  [--think auto|on|off] [--effort low|medium|high] [--drop-thinking]\n"
+                        "                  [--think auto|on|off] [--effort low|medium|high|xhigh] [--drop-thinking]\n"
                         "                  [--temp T] [--top-k K] [--top-p P] [--client-sampling]\n"
                         "                  [--conversations N] [--checkpoints N] [--prompt-cache DIR] [--log-prompts] [--dump-requests DIR]\n"
                         "                  [--lookup N]   guess the next tokens where the last N repeat something in the context (default 4, 0: off)\n");
@@ -423,7 +433,8 @@ int cmd_serve(int argc, char **argv) {
             if (so.think != "auto" && so.think != "on" && so.think != "off") throw std::runtime_error("--think takes auto, on or off");
         } else if (a == "--effort") {
             so.effort = next();
-            if (so.effort != "low" && so.effort != "medium" && so.effort != "high") throw std::runtime_error("--effort takes low, medium or high");
+            if (so.effort != "low" && so.effort != "medium" && so.effort != "high" && so.effort != "xhigh")
+                throw std::runtime_error("--effort takes low, medium, high or xhigh");
         } else if (a == "--drop-thinking") so.keep_thinking = false;
         else if (a == "--temp") so.sampling.temperature = (float)atof(next());
         else if (a == "--top-k") so.sampling.top_k = atoi(next());

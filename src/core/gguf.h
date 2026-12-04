@@ -109,7 +109,8 @@ class GGUF {
     // allow_truncated: accept a file that ends before its tensor data (for example a downloaded
     // header); tensors that are not fully present get data == nullptr.
     // A model split into parts (<name>-00001-of-0000N.gguf, as llama.cpp's gguf-split writes it)
-    // is opened by its first part; the others are found by name and their tensors added.
+    // is opened by its first part; the others are found by name and their tensors added. With
+    // allow_truncated, parts that are missing are left out.
     void open(const std::string &path, bool allow_truncated = false);
 
     const MetaValue *find(std::string_view key) const;
