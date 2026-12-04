@@ -21,7 +21,10 @@ room for more clock).
 
 The GPU hangs of [item 6](lab-notes.md#item-6) are a separate and open question: five took the
 machine down, the last at 60 mV, and after that one the card was put at stock altogether to
-see whether they stop.
+see whether they stop. In the day that followed, with about 20 hours of load, there was no
+spontaneous hang. Two submissions did time out, when two processes shared the card by mistake
+([item 22](lab-notes.md#item-22)), and both resets succeeded where the five before had not
+returned. Five in two days against none in one is suggestive, not proof; the card stays at stock.
 
 | | gfxi | llama.cpp, Vulkan (b12930 unless noted) |
 |---|---|---|

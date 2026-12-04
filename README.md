@@ -41,7 +41,8 @@ in [Performance](docs/performance.md).
 Two things to know before relying on it:
 
 - **Five GPU hangs that took the machine down are unexplained.** They happened with the card
-  undervolted; whether they stop at stock settings is being tested
+  undervolted. At stock settings there was none in a day and about 20 hours of load, which is
+  suggestive and not proof; the card stays at stock
   ([lab notes, item 6](docs/lab-notes.md#item-6)).
 - **An undervolt that passes games gave wrong values here.** Dense compute kernels in waves of
   64 did not always compute the same thing twice at 100 mV below stock. It looked like a

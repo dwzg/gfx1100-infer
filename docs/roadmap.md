@@ -2,12 +2,13 @@
 
 What is open, roughly in the order it would be taken up.
 
-1. On the tune the card will keep: the speeds again (it clocks differently), a long session,
-   and the wave-64 probe of [item 12](lab-notes.md#item-12) on the multi-query attention kernels of [item 16](lab-notes.md#item-16), which
-   are faster in waves of 64 or with scalar loads and are held back as protection (the
-   portable batched kernels of [item 15](lab-notes.md#item-15) got what waves of 64 gave them in waves of 32, [item 23](lab-notes.md#item-23)).
-2. What hangs the card (items [6](lab-notes.md#item-6) and [12](lab-notes.md#item-12)): the result of a day at stock settings, then the tune
-   back one setting at a time.
+1. The wave-64 probe of [item 12](lab-notes.md#item-12) on the multi-query attention kernels of [item 16](lab-notes.md#item-16), now
+   that the card stays at stock: they are faster in waves of 64 or with scalar loads and are
+   held back as protection for an undervolted card (the portable batched kernels of
+   [item 15](lab-notes.md#item-15) got what waves of 64 gave them in waves of 32, [item 23](lab-notes.md#item-23)).
+2. What hung the card (items [6](lab-notes.md#item-6) and [12](lab-notes.md#item-12)): a day at stock settings had no hang
+   ([Performance](performance.md)), and the card stays at stock. Whether it was the memory clock, the
+   voltage or the power limit is not known and no longer looked for.
 3. Prompts deep in a context with the half-precision cache: 30,000 tokens deep attention is 402
    of 1,134 us per token (value sum 181, scores 144, softmax 60) and the 8-bit cache is now
    ahead of it. Both kernels read their cache once per 16 queries; 32 queries per workgroup
