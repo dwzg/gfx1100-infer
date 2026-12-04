@@ -16,9 +16,10 @@ concurrency:
 # warnings as errors, every kernel's compilation to SPIR-V, the unit tests, the weight decoders
 # against the gguf package and the kernels against the scalar decoder on generated blocks (on
 # Mesa's CPU Vulkan driver), Qwen 4's CPU reference against a NumPy forward pass of a tiny
-# random model, the same under sanitizers, and a short fuzzing of the two parsers
-# that read untrusted input. The comparisons of whole models against the CPU reference and the
-# speeds are measured on the card (docs/verification.md).
+# random model and its GPU engine against that reference (on the CPU driver), the same under
+# sanitizers, and a short fuzzing of the two parsers that read untrusted input. The comparisons
+# of whole models against the CPU reference and the speeds are measured on the card
+# (docs/verification.md).
 
 env:
   PACKAGES: cmake ninja-build libvulkan-dev glslang-tools mesa-vulkan-drivers clang python3-venv
@@ -53,8 +54,8 @@ jobs:
           venv/bin/python tests/make_samples.py samples
           raw=(); for f in samples/q_*.bin; do t=${f##*q_}; raw+=(--raw "${t%.bin}:$f"); done
           venv/bin/python tests/test_quant.py build/gfxi "${raw[@]}"
-      - name: Qwen 4 on the CPU reference, against a NumPy forward pass of a tiny random model
-        run: venv/bin/python tests/test_qwen4.py build/gfxi qwen4-test
+      - name: Qwen 4 on the CPU reference against a NumPy forward pass, and the GPU engine against it (CPU driver), on tiny random models
+        run: venv/bin/python tests/test_qwen4.py build/gfxi qwen4-test --gpu
       - name: Kernels against the scalar decoder, on the CPU driver
         run: |
           for f in samples/q_*.bin; do

@@ -12,6 +12,7 @@
 #include "core/env.h"
 #include "core/inkling.h"
 #include "core/model.h"
+#include "core/qwen4.h"
 #include "vk/vk.h"
 
 namespace gfx {
@@ -32,6 +33,10 @@ class GpuModel {
     GpuModel(Device &dev, const GGUF &g, const InklingDesc &desc, int n_ctx, bool kv8 = false, uint64_t reserve_bytes = 256ull << 20,
              int batch = k_default_batch, bool allow_wmma = true, const ExpertFilter &want_expert = {});
     static uint64_t bytes_per_token(const InklingDesc &d, bool kv8);
+    // Qwen 4 models (gpu_qwen4.cpp).
+    GpuModel(Device &dev, const GGUF &g, const Qwen4Desc &desc, int n_ctx, bool kv8 = false, uint64_t reserve_bytes = 256ull << 20, int batch = k_default_batch,
+             bool allow_wmma = true);
+    static uint64_t bytes_per_token(const Qwen4Desc &d, bool kv8);
     // The experts the last token used, per cache slot (Inkling; for tests).
     std::vector<std::vector<int>> last_experts();
     // Inkling, for tests: keep the experts every token of a batch is given in every cache slot
@@ -164,6 +169,7 @@ class GpuModel {
         Buffer conv_w, dt, a, ssm_norm, state, hist;
         Buffer g_mixed, g_qkv, g_alpha, g_beta;   // a guess's inputs to this layer's state update, per token (see eval_guess)
         bool has_qk_norm = false;
+        bool masked = false;   // sparse attention (Qwen 4): the softmax skips the positions the indexer left out (mask_sel_)
     };
     Matrix load_matrix(const TensorInfo *w, const TensorInfo *bias = nullptr);
     Buffer load_vector(const TensorInfo *t);
@@ -207,13 +213,20 @@ class GpuModel {
     void verify_wmma();
     void alloc_activations();
     void init_batching(int batch, bool allow_wmma);
-    void init_context(uint64_t reserve_bytes, uint64_t fixed, int n_caches);
+    void init_context(uint64_t reserve_bytes, uint64_t fixed, int n_caches, uint64_t extra_per_pos = 0);
     void finish_init();
     // all_logits: the logits of every token, not only the last. attn_subs: how many sub-batches the
     // matrix-instruction attention kernels are recorded with (0: as many as 16 queries each need).
     Program &program(int n_tokens, bool all_logits = false, uint32_t attn_subs = 0, bool no_logits = false);
     struct Ink;   // everything specific to Inkling 2 models (gpu_inkling.cpp)
     std::shared_ptr<Ink> ink_;
+    struct Q4;   // everything specific to Qwen 4 models (gpu_qwen4.cpp)
+    std::shared_ptr<Q4> q4_;
+    struct Q4Mix;
+    bool dn_sigmoid_ = false;   // the delta-net read-out's gate is a sigmoid (Qwen 4), not SiLU
+    Buffer mask_sel_;   // the sparse attention's choice of blocks, per query (q4_idx_select.comp)
+    uint32_t mask_stride_ = 0, mask_kpool_ = 0;
+    Buffer table_for(const struct PackFormat *f);   // the codebook buffer of a format that needs one (loaded on first use)
     // What the steps of a pass share while it is recorded: the program, its tokens, whether every
     // token's logits are wanted (a guess), the attention sub-batches, and whether the
     // matrix-instruction kernels get half-precision inputs (for n16 tokens: whole tiles).
@@ -230,8 +243,12 @@ class GpuModel {
     void record_delta_net(Pass &pass, Layer &l);
     void record_attention(Pass &pass, Layer &l);
     void record_ffn(Pass &pass, Layer &l);
+    void record_swiglu(Pass &pass, Layer &l);   // record_ffn without its norm: from act_.h into act_.a
     void record_output(Pass &pass, bool no_logits);
     void record_inkling(Program &p, uint32_t N, bool all_logits, uint32_t attn_subs);
+    void record_qwen4(Program &p, uint32_t N, bool no_logits);
+    void q4_mix(Pass &pass, const Buffer &res, uint32_t T, const Q4Mix &m, const Vec &out, bool halves);
+    void q4_fill(const int32_t *tokens, int n, uint32_t pos0);   // a Qwen 4 batch's host inputs (eval_batch)
     // The parts of an Inkling pass (gpu_inkling.cpp).
     struct InkPass;
     void ink_half(InkPass &ctx, const Vec &y);
@@ -253,6 +270,7 @@ class GpuModel {
         bool live = false;
         int len = 0;
         std::vector<uint32_t> pages;
+        std::vector<int32_t> toks;   // Qwen 4: the tokens, for the n-gram embedding
     };
     void take_pages(uint32_t pos0, uint32_t n);
     void release_pages(Seq &s, size_t keep);
@@ -263,6 +281,7 @@ class GpuModel {
     void write_regions(const Buffer &b, const Regions &r, const uint8_t *data);
     Regions key_regions(const Seq &s, int n) const;
     Regions value_regions(const Seq &s, int n) const;
+    Regions row_regions(const Seq &s, int n, uint64_t row) const;   // a cache with `row` bytes per position, page after page
 
     Device &dev_;
     const GGUF &g_;
@@ -285,6 +304,7 @@ class GpuModel {
     std::vector<std::pair<uint32_t, Buffer>> tables_;   // codebooks, by tensor type
     uint32_t stride_ = 0, kv_words_ = 0;   // cache plane stride (positions, padded) and words per head per position
     std::vector<std::pair<Buffer, Buffer>> caches_;   // paged key / value caches, one pair per layer that attends to everything
+    std::vector<std::pair<Buffer, uint64_t>> row_caches_;   // other paged caches, a row of the given bytes per position (Qwen 4's indexer keys)
     std::vector<Buffer> state_bufs_;   // everything else that depends on the tokens processed (cleared by reset)
     // Activations for up to batch_cap_ tokens (one vector per token, consecutive).
     struct Act {

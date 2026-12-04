@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Qwen 4 without a model file: a tiny random model, checked against an independent forward pass.
 
-usage: test_qwen4.py <path to gfxi> [work directory]
+usage: test_qwen4.py <path to gfxi> [work directory] [--gpu]
 
 Writes a small Qwen 4 ("qwen4exp") model with random weights as a GGUF file, in the layout
 llama.cpp's converter gives the real one (tensor names, keys, the folded norm weights), once whole
@@ -15,6 +15,11 @@ attention layers, sparse attention (with a budget of two blocks of four, so prom
 tokens already choose), the n-gram embedding with its end-of-text cut, experts with a shared
 expert, and each of the merged tensors llama.cpp may write in some layers and not in others.
 Needs only numpy.
+
+With --gpu it also writes a second tiny model, with the sizes the GPU kernels need (heads of 64,
+delta-net heads of 128, widths that are multiples of 64, Q8_0 experts), and checks the GPU engine
+against the C++ reference on it with `gfxi compare` (on any Vulkan device; GFX_DEVICE picks one),
+in batches, one token at a time and with the 8-bit cache.
 """
 import os, struct, subprocess, sys, tempfile
 import numpy as np
@@ -22,7 +27,19 @@ import numpy as np
 # ---------------------------------------------------------------- a GGUF writer (numpy only)
 
 U8, I8, U16, I16, U32, I32, F32, BOOL, STR, ARR, U64, I64, F64 = range(13)
-T_F32, T_F16 = 0, 1
+T_F32, T_F16, T_Q8_0 = 0, 1, 8
+
+
+def q8_0(a):
+    """The Q8_0 encoding of the rows of a (a multiple of 32 wide): bytes, and the values they decode to."""
+    blocks = a.reshape(-1, 32).astype(np.float32)
+    d = (np.abs(blocks).max(axis=1) / 127).astype(np.float16)
+    inv = np.where(d.astype(np.float32) > 0, 1 / np.maximum(d.astype(np.float32), 1e-30), 0)
+    qs = np.clip(np.round(blocks * inv[:, None]), -127, 127).astype(np.int8)
+    raw = np.empty((blocks.shape[0], 34), dtype=np.uint8)
+    raw[:, :2] = d.view(np.uint8).reshape(-1, 2)
+    raw[:, 2:] = qs.view(np.uint8)
+    return raw.tobytes(), (qs.astype(np.float32) * d.astype(np.float32)[:, None]).reshape(a.shape)
 
 
 def _str(s):
@@ -47,7 +64,7 @@ def write_gguf(path, kv, tensors, align=32):
         head += _str(k) + struct.pack("<I", t) + _value(t, v)
     blobs, offset = [], 0
     for name, a, tt in tensors:
-        data = np.ascontiguousarray(a, dtype=np.float32 if tt == T_F32 else np.float16).tobytes()
+        data = q8_0(a)[0] if tt == T_Q8_0 else np.ascontiguousarray(a, dtype=np.float32 if tt == T_F32 else np.float16).tobytes()
         dims = list(reversed(a.shape))
         head += _str(name) + struct.pack("<I", len(dims)) + b"".join(struct.pack("<Q", d) for d in dims) + struct.pack("<IQ", tt, offset)
         pad = (-len(data)) % align
@@ -75,6 +92,17 @@ PLE_VOCAB = [97, 89, 83, 79]
 PLE_OFFSET = [0, 97, 186, 269]
 EPS = 1e-6
 RECURRENT = [(i + 1) % 4 != 0 for i in range(N_LAYER)]
+EXPERT_TYPE = T_F16
+
+
+def configure_gpu():
+    """The sizes of the model for the GPU check (see the head of the file)."""
+    global N_EMBD, HEAD_DIM, ROPE_DIM, DN_S, RANK, IDX_H, IDX_D, N_EXP, N_USED, FF_EXP, FF_SH, PLE_HD, EXPERT_TYPE
+    N_EMBD, HEAD_DIM, ROPE_DIM, DN_S, RANK = 256, 64, 16, 128, 16
+    IDX_H, IDX_D = 4, 64
+    N_EXP, N_USED, FF_EXP, FF_SH = 16, 4, 64, 64
+    PLE_HD = N_EMBD // PLE_HEADS
+    EXPERT_TYPE = T_Q8_0
 
 SPECIALS = ["<|endoftext|>", "<|im_start|>", "<|im_end|>"]
 
@@ -105,6 +133,12 @@ def make_model(seed=20261204):
         if t == T_F16:
             a = a.astype(np.float16).astype(np.float32)
         W[name] = (a, t)
+
+    def experts(name, *shape, scale):
+        a = rng.standard_normal(shape).astype(np.float16).astype(np.float32) / scale
+        if EXPERT_TYPE == T_Q8_0:
+            a = q8_0(a)[1]
+        W[name] = (a, EXPERT_TYPE)
 
     def vec(name, n, base=1.0, scale=0.1):
         W[name] = ((base + scale * rng.standard_normal(n)).astype(np.float32), T_F32)
@@ -168,11 +202,11 @@ def make_model(seed=20261204):
             W[p + "ple_conv1d.weight"] = ((0.5 * rng.standard_normal((hc_dim, PLE_CONV))).astype(np.float32), T_F32)
         mat(p + "ffn_gate_inp.weight", N_EXP, N_EMBD, T_F32, scale=3.0)
         if merged:
-            W[p + "ffn_gate_up_exps.weight"] = (rng.standard_normal((N_EXP, 2 * FF_EXP, N_EMBD)).astype(np.float16).astype(np.float32) / 8, T_F16)
+            experts(p + "ffn_gate_up_exps.weight", N_EXP, 2 * FF_EXP, N_EMBD, scale=8)
         else:
-            W[p + "ffn_gate_exps.weight"] = (rng.standard_normal((N_EXP, FF_EXP, N_EMBD)).astype(np.float16).astype(np.float32) / 8, T_F16)
-            W[p + "ffn_up_exps.weight"] = (rng.standard_normal((N_EXP, FF_EXP, N_EMBD)).astype(np.float16).astype(np.float32) / 8, T_F16)
-        W[p + "ffn_down_exps.weight"] = (rng.standard_normal((N_EXP, N_EMBD, FF_EXP)).astype(np.float16).astype(np.float32) / 6, T_F16)
+            experts(p + "ffn_gate_exps.weight", N_EXP, FF_EXP, N_EMBD, scale=8)
+            experts(p + "ffn_up_exps.weight", N_EXP, FF_EXP, N_EMBD, scale=8)
+        experts(p + "ffn_down_exps.weight", N_EXP, N_EMBD, FF_EXP, scale=6)
         vec(p + "ffn_gate_inp_shexp.weight", N_EMBD, 0.0, 0.3)
         mat(p + "ffn_gate_shexp.weight", FF_SH, N_EMBD)
         mat(p + "ffn_up_shexp.weight", FF_SH, N_EMBD)
@@ -476,9 +510,34 @@ def gfxi_logits(gfxi, model, text, work):
     return ids, np.fromfile(out, dtype=np.float32)
 
 
+def check_gpu(gfxi, work):
+    """The GPU engine against the C++ reference, on a model of the sizes its kernels take."""
+    configure_gpu()
+    W, kv, mult = make_model()
+    path = save(W, kv, os.path.join(work, "tiny-qwen4-gpu.gguf"))
+    text = "The quick brown fox jumps over the lazy dog; it then naps in the warm sun<|endoftext|>and wakes up."
+    failed = 0
+    runs = {
+        "GPU engine against the reference, in batches": ["compare", path, "-p", text, "-n", "6", "--tol", "1e-3", "--batch", "16"],
+        "GPU engine against the reference, one token at a time": ["compare", path, "-p", text, "-n", "6", "--tol", "1e-3", "--batch", "1"],
+        "GPU engine against the reference, 8-bit cache": ["compare", path, "-p", text, "-n", "6", "--tol", "3e-3", "--kv8"],
+        "conversation cache (continuing, branching, returning)": ["test-context", path],
+    }
+    for what, cmd in runs.items():
+        r = subprocess.run([gfxi] + cmd, capture_output=True, text=True)
+        ok = r.returncode == 0
+        failed += not ok
+        print(f"{'ok  ' if ok else 'FAIL'} {what}: {(r.stdout.strip().splitlines() or [r.stderr.strip()])[-1]}")
+        if not ok:
+            print(r.stdout + r.stderr)
+    return failed
+
+
 def main():
-    gfxi = sys.argv[1]
-    work = sys.argv[2] if len(sys.argv) > 2 else tempfile.mkdtemp(prefix="gfxi-qwen4-")
+    gpu = "--gpu" in sys.argv
+    args = [a for a in sys.argv[1:] if a != "--gpu"]
+    gfxi = args[0]
+    work = args[1] if len(args) > 1 else tempfile.mkdtemp(prefix="gfxi-qwen4-")
     os.makedirs(work, exist_ok=True)
     W, kv, mult = make_model()
     whole = save(W, kv, os.path.join(work, "tiny-qwen4.gguf"))
@@ -514,6 +573,8 @@ def main():
     same = np.array_equal(a, b)
     failed += not same
     print(f"{'ok  ' if same else 'FAIL'} the model split into two parts gives the same logits")
+    if gpu:
+        failed += check_gpu(gfxi, work)
     print("all passed" if not failed else f"{failed} failed")
     return 1 if failed else 0
 

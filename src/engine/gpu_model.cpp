@@ -158,15 +158,15 @@ void GpuModel::init_batching(int batch, bool allow_wmma) {
 
 // Size the context (n_ctx_ <= 0: from the free GPU memory), set up the pages and allocate
 // `n_caches` paged key/value caches.
-void GpuModel::init_context(uint64_t reserve_bytes, uint64_t fixed, int n_caches) {
+void GpuModel::init_context(uint64_t reserve_bytes, uint64_t fixed, int n_caches, uint64_t extra_per_pos) {
     const uint64_t per_pos_layer = 4ull * d_.n_head_kv * kv_words_;
     const uint64_t limit_ctx = dev_.caps().max_storage_range / std::max<uint64_t>(per_pos_layer, 4ull * d_.n_head) / 64 * 64;
     if (n_ctx_ <= 0) {
         uint64_t freeb = dev_.vram_free();
         if (freeb <= reserve_bytes + fixed) throw std::runtime_error("no GPU memory left for context after loading the weights");
         // Per position: the caches, and with attention on the matrix instructions the scores and weights of 16 queries.
-        uint64_t fit =
-            (freeb - reserve_bytes - fixed) / std::max<uint64_t>(1, 2 * per_pos_layer * n_caches + (attn_wmma_ ? 6ull * k_attn_tile * d_.n_head : 0));
+        uint64_t fit = (freeb - reserve_bytes - fixed) /
+                       std::max<uint64_t>(1, 2 * per_pos_layer * n_caches + extra_per_pos + (attn_wmma_ ? 6ull * k_attn_tile * d_.n_head : 0));
         if (d_.n_ctx_train > 0) fit = std::min<uint64_t>(fit, d_.n_ctx_train);
         n_ctx_ = (int)(std::min(fit, limit_ctx) / 64 * 64);
         if (n_ctx_ < 64) throw std::runtime_error("not enough GPU memory left for any context");
@@ -250,6 +250,7 @@ void GpuModel::eval_batch(const int32_t *tokens, int n, bool all_logits, bool no
     const TypeInfo *ti = type_info(d_.tok_embd->type);
     const uint64_t row_bytes = (uint64_t)(d_.n_embd / ti->block_elems) * ti->block_bytes;
     const uint32_t pos0 = (uint32_t)n_past;
+    if (q4_) q4_fill(tokens, n, pos0);
     memcpy(ctl_.mapped, &pos0, 4);
     float *rot = (float *)((char *)ctl_.mapped + k_ctl_header);
     for (int t = 0; t < n; t++) {
@@ -317,6 +318,7 @@ void GpuModel::eval_batch(const int32_t *tokens, int n, bool all_logits, bool no
     }
     program(n, all_logits, attn_subs, no_logits).run();
     seqs_[active_].len += n;
+    if (q4_) seqs_[active_].toks.insert(seqs_[active_].toks.end(), tokens, tokens + n);
 }
 
 int GpuModel::batch_limit(int n_past) const {
@@ -356,7 +358,8 @@ Program &GpuModel::guess_replay(int kept) {
     return p;
 }
 
-int GpuModel::guess_max() const { return std::min<int>({k_guess_max, batch_cap_, ink_ ? k_guess_max : (int)wmma_min_ - 1}); }
+// (Qwen 4 takes no guesses yet: its n-gram history and indexer keys would need putting back as well.)
+int GpuModel::guess_max() const { return q4_ ? 1 : std::min<int>({k_guess_max, batch_cap_, ink_ ? k_guess_max : (int)wmma_min_ - 1}); }
 
 int GpuModel::eval_guess(const int32_t *tokens, int n, const std::function<int32_t(const float *logits)> &next, std::vector<int32_t> &out) {
     if (n <= 0) throw std::runtime_error("eval_guess needs at least one token");

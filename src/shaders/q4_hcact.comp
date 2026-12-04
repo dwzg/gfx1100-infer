@@ -1,0 +1,29 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+// Qwen 4's stream mixer, middle step (see GpuModel::q4_mix): from the low-rank product of the
+// normalised streams, divided by the number of streams, the activation the up projection reads
+// (SiLU of the first r values, with its sums over blocks of 16) and, flags 1, the weights the
+// block's output is added back to the streams with (2 sigmoid of the next hc values).
+// One workgroup per token.
+#include "common.glsl"
+layout(local_size_x = 64) in;
+layout(binding = 0) readonly buffer BL { float lo[]; };       // [token][lo_stride]
+layout(binding = 1) writeonly buffer BA { float act[]; };     // [token][r]
+layout(binding = 2) writeonly buffer BAS { float acts[]; };   // [token][r / 16]
+layout(binding = 3) writeonly buffer BI { float inj[]; };     // [token][hc]
+layout(push_constant) uniform PC { uint r; uint hc; uint lo_stride; uint flags; } pc;
+
+void main() {
+    uint t = gl_WorkGroupID.x, lid = gl_LocalInvocationID.x, l0 = t * pc.lo_stride;
+    float inv = 1.0 / float(pc.hc);
+    for (uint blk = lid; blk < pc.r / 16u; blk += 64u) {
+        float s = 0.0;
+        for (uint i = 0u; i < 16u; i++) {
+            float v = silu(lo[l0 + 16u * blk + i] * inv);
+            act[t * pc.r + 16u * blk + i] = v;
+            s += v;
+        }
+        acts[t * (pc.r / 16u) + blk] = s;
+    }
+    if ((pc.flags & 1u) != 0u && lid < pc.hc) inj[t * pc.hc + lid] = 2.0 * sigmoid(lo[l0 + pc.r + lid] * inv);
+}

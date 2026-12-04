@@ -2,16 +2,17 @@
 
 What is open, roughly in the order it would be taken up.
 
-1. Qwen 4 (Qwen4-35B-A3B, December 2026). Done: reading the file (also split into two parts), the
-   tokenizer, and a CPU reference checked on a tiny random model against a NumPy pass written
-   from llama.cpp's graph. Next, in order: the CPU reference on the real file against llama.cpp
-   (top tokens and logits on a few prompts, one past 2,048 tokens so that the sparse attention
-   chooses); the chat format (an effort line in the system message, `<think>` without line
-   breaks, the `tool` role); then the GPU engine. Its new parts: four residual streams through
-   every layer and the mixers between them; the indexer, a second small key cache, a top-k over
-   blocks and attention over the chosen positions; 8 of 256 experts per token (Inkling's
-   expert kernels take 8 of 128); the n-gram table (about 11 GB at 4 bits) kept in main memory
-   and read 16 rows per token. With it the 4-bit files leave about 20 to 24 GB for the card.
+1. Qwen 4 (Qwen4-35B-A3B, December 2026). Done: reading the file (also split into two parts),
+   the tokenizer, a CPU reference (against llama.cpp on the real file and a NumPy pass on a tiny
+   one), the chat format and server prompts, and the GPU engine, checked against the reference
+   on Mesa's CPU driver with a tiny model ([Verification](verification.md)). Next: the real
+   file on the card (`gfxi compare`, `gfxi bench`; the IQ2 expert kernels with their codebooks
+   have not run on a device), then speed. What is known to be slow: every (token, expert) pair
+   of a prompt batch reads its expert's weights (Inkling's batches sort the pairs by expert and
+   read each expert once; that path takes no codebook formats yet); the attention of a batch
+   runs on the portable kernels, which apply the sparse attention's mask (the matrix-instruction
+   ones do not); the indexer scores every block for every query. Then guessed tokens, which need
+   the n-gram history and the indexer's keys put back after a wrong guess.
 2. The wave-64 probe of [item 12](lab-notes.md#item-12) on the multi-query attention kernels of [item 16](lab-notes.md#item-16), now
    that the card stays at stock: they are faster in waves of 64 or with scalar loads and are
    held back as protection for an undervolted card (the portable batched kernels of

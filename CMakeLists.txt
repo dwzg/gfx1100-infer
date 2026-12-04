@@ -121,6 +121,16 @@ gfx_shader(dn_step dn_step.comp)
 gfx_shader(dn_norm dn_norm.comp)
 gfx_shader(dn_hist dn_hist.comp)
 
+# Qwen 4
+gfx_shader(q4_hcact q4_hcact.comp)
+gfx_shader(q4_hcmix q4_hcmix.comp)
+gfx_shader(q4_combine q4_combine.comp)
+gfx_shader(q4_ple_gate q4_ple_gate.comp)
+gfx_shader(q4_ple_conv q4_ple_conv.comp)
+gfx_shader(q4_idx_pool q4_idx_pool.comp)
+gfx_shader(q4_idx_select q4_idx_select.comp)
+gfx_shader(attn_soft_mask attn_soft.comp MASK)
+
 # Inkling
 gfx_shader(ink_wsoft_h ink_wsoft_h.comp)
 gfx_shader(ink_mix ink_mix.comp)
@@ -155,7 +165,7 @@ gfx_shaders_finish()
 
 add_library(gfxgpu STATIC
   src/engine/gpu_model.cpp src/engine/gpu_cache.cpp src/engine/gpu_weights.cpp src/engine/gpu_matmul.cpp
-  src/engine/gpu_program.cpp src/engine/gpu_inkling.cpp src/engine/context.cpp
+  src/engine/gpu_program.cpp src/engine/gpu_inkling.cpp src/engine/gpu_qwen4.cpp src/engine/context.cpp
   src/engine/pack.cpp
   src/vk/vk.cpp
   src/vk/shaders.cpp)

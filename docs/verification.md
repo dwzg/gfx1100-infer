@@ -26,7 +26,12 @@ Mesa's CPU driver and small models. What was checked, and how:
 | Conversation cache with the Inkling engine: continuing, a side request branching off, returning, a second conversation with the same beginning | Processing the same tokens from scratch | Bit-identical logits |
 | Inkling prompt formatting (32 prompts) and reply parsing (6 cases at every piece size) | Its own template run with jinja2; expected blocks | Byte-identical; all pass |
 | Prompt store: a request, a server restart, the same request and a different one | The first run | The restart begins from the stored prefix (415 of 430 tokens), gives the same answer, and the next question reuses it too |
-| Qwen 4 CPU reference on a tiny random model (`tests/test_qwen4.py`): four residual streams, delta-net and sparse attention layers, the n-gram embedding, experts, merged and separate tensors; prompts of 13 to 74 tokens, one across an end-of-text token, and the model split into two files | A NumPy forward pass over the whole sequence, written from llama.cpp's graph (`qwen4exp.cpp` at 74e7f44) | Relative logit error 4e-5 to 1e-4, same top token; the split file bit-identical. The check is not blind: dense attention in place of the block selection gives 0.14, a hash without the end-of-text cut 0.06. Both sides are this project's reading of llama.cpp: neither has met the real model |
+| Qwen 4 CPU reference on a tiny random model (`tests/test_qwen4.py`): four residual streams, delta-net and sparse attention layers, the n-gram embedding, experts, merged and separate tensors; prompts of 13 to 74 tokens, one across an end-of-text token, and the model split into two files | A NumPy forward pass over the whole sequence, written from llama.cpp's graph (`qwen4exp.cpp` at 74e7f44) | Relative logit error 4e-5 to 1e-4, same top token; the split file bit-identical. The check is not blind: dense attention in place of the block selection gives 0.14, a hash without the end-of-text cut 0.06 |
+| The same tiny model with llama.cpp itself (74e7f44, its CPU code; the fused query-key-value tensor split into three, which its graph needs) | llama.cpp's logits (`tests/llamacpp/llama_logits.cpp`) | Relative logit error 3e-5 |
+| Qwen 4 on the real file (Qwen4-35B-A3B `UD-IQ2_XXS`, two parts): token ids of five texts, and the logits of the last position of a 14-token chat prompt and a 5-token sentence (`tests/compare_llamacpp.py`) | llama.cpp (74e7f44, CPU) | Token ids identical. KL divergence 6.3e-3 and 2.7e-2, same top token, top five the same on the first and four of five on the second. llama.cpp rounds the activations to 8 bits (16 for BF16 weights) before its quantised products and gfxi does not; with that rounding emulated in the reference the divergence drops to 4.4e-4 and 1.3e-2, and the rounding alone moves the reference by 5.3e-3 and 1.3e-2. A 2-bit model is that sensitive; the rest was not traced further. The reference writes coherent text (" Paris. The capital of Germany is Berlin") |
+| Qwen 4 GPU engine on a tiny random model of GPU-sized dimensions (Q8_0 experts; `tests/test_qwen4.py --gpu`): an 87-token prompt across an end-of-text token with the block selection active, then 6 generated tokens; in batches of 16, token by token, with the 8-bit cache | Its CPU reference (`gfxi compare`) | Relative logit error 3.8e-5 (both) and 9.4e-4 (8-bit cache), same top token in every step. Not blind: without the attention mask 0.14 |
+| Conversation cache with the Qwen 4 engine: continuing, branching, returning, eviction, in pages of 64 positions (the indexer's keys and the n-gram history included) | Processing the same prompt from scratch | Relative error at most 1.5e-6 (most cases bit-identical) |
+| Qwen 4 prompt formatting (45 prompts: effort levels, tools, calls, results in another order than the calls, earlier reasoning kept and dropped) and reply parsing (5 cases at every piece size) | Its own template run with jinja2; expected blocks | Byte-identical; all pass |
 | Claude Code itself: CLI 2.1.332 with its default system prompt and 13 tools (12,453 prompt tokens), asked to read a file and report a value from it; Qwen 3.5 0.8B on the CPU driver | The right answer | Called its Read tool, then answered correctly; the second request reused 12,558 of 12,587 prompt tokens |
 
 ## On the RX 7900 XTX
@@ -87,7 +92,10 @@ With Qwen 3.8 27B `UD-Q4_K_XL`, and Inkling 2 Mini `UD-Q4_K_M` where a row says 
   packages that are not on the workstation yet. What ran here is listed above; the conversation
   cache test, the server test with the SDK, and the chat-format tests did not.
 - **Claude Code against the 27B model beyond one small task.** See the table above.
-- **Agreement with llama.cpp** beyond speed: its logits were not compared.
+- **Agreement with llama.cpp** beyond speed: compared for Qwen 4 only (on the CPU), above.
+- **Qwen 4 on the card.** The engine ran on Mesa's CPU driver with a tiny model; the real file
+  has not been on a GPU, and its IQ2_XXS and IQ2_XS expert kernels (which read a codebook) have
+  not run in this engine.
 - **Inkling 2 Mini beyond 3,600 tokens against its reference.** The comparisons on the card go
   3,000 tokens deep (the reference is a CPU, and slow); the 29,790-token text was only run
   twice for the same logits, with the half-precision cache. Its matrix products are not
@@ -114,6 +122,7 @@ Without either (`ctest --test-dir build`, and what GitHub Actions runs on every 
 | Weight decoders of 13 formats on generated blocks (`tests/make_samples.py`, `tests/test_quant.py --raw`) | `gguf` Python package | CI: bit-identical |
 | Matrix kernels of six formats on the same blocks (`gfxi test-matvec`) | Scalar decoder | CI, on Mesa's CPU Vulkan driver |
 | Qwen 4's CPU reference on a tiny random model, whole and split into two files (`tests/test_qwen4.py`) | NumPy forward pass after llama.cpp's graph | CI: relative logit error under 2e-4 |
+| Qwen 4's GPU engine on a second tiny model, in batches, token by token, with the 8-bit cache, and its conversation cache (`tests/test_qwen4.py --gpu`) | Its CPU reference; processing from scratch | CI, on Mesa's CPU Vulkan driver: relative logit error under 1e-3 (8-bit cache 3e-3), same top tokens |
 | The unit tests, the decoders and the Qwen 4 test again, built with the address and undefined-behaviour sanitizers (`-DGFX_SANITIZE=address,undefined`) | | CI |
 | Fuzzing of the JSON parser and the GGUF reader, the two parsers of untrusted input (`-DGFX_FUZZ=ON`, `tests/fuzz/`), one minute each | No crash, no sanitizer report | CI |
 

@@ -1,0 +1,595 @@
+// The GPU engine for Qwen 4 models. See core/qwen4.h for the architecture. The delta-net and
+// attention blocks are those of Qwen 3.5 (record_delta_net and record_attention, with a sigmoid
+// gate and the sparse attention's mask), and the shared expert is record_swiglu; this file adds
+// the residual streams and their mixers, the n-gram embedding, the indexer of the sparse
+// attention and the mixture of experts. Sequences, paging and state copies are shared with the
+// other architectures.
+#include <algorithm>
+#include <cmath>
+#include <cstring>
+#include <stdexcept>
+
+#include "core/env.h"
+#include "core/quant.h"
+#include "core/threads.h"
+#include "gpu_internal.h"
+#include "gpu_model.h"
+#include "pack.h"
+
+namespace gfx {
+
+namespace {
+struct PcRoute {
+    uint32_t n_expert, used;
+    float scale;
+    uint32_t flags, n;
+};
+struct PcExpert {
+    uint32_t n_sb, stride, n_rows, row0, flags, used, x_stride, xs_stride;
+    float p0 = 0, p1 = 0;
+};
+
+// Rows [r0, r0 + n) of a matrix, as a tensor of its own.
+TensorInfo rows_of(const TensorInfo *t, uint64_t r0, uint64_t n, const char *what) {
+    const TypeInfo *ti = type_info(t->type);
+    const uint64_t row_bytes = t->dim(0) / ti->block_elems * ti->block_bytes;
+    TensorInfo v = *t;
+    v.name += std::string(" (") + what + ")";
+    v.dims = {t->dim(0), n};
+    v.data = t->data + r0 * row_bytes;
+    v.nbytes = n * row_bytes;
+    v.nelems = n * t->dim(0);
+    return v;
+}
+
+// Two matrices with the same columns and encoding, one's rows after the other's.
+struct Stacked {
+    std::vector<uint8_t> bytes;
+    TensorInfo t;
+};
+Stacked stack_rows(const TensorInfo *a, const TensorInfo *b) {
+    if (a->type != b->type || a->dim(0) != b->dim(0)) throw std::runtime_error("tensors " + a->name + " and " + b->name + " differ in their encoding");
+    Stacked s;
+    s.bytes.resize(a->nbytes + b->nbytes);
+    memcpy(s.bytes.data(), a->data, a->nbytes);
+    memcpy(s.bytes.data() + a->nbytes, b->data, b->nbytes);
+    s.t = *a;
+    s.t.name += " + " + b->name;
+    s.t.dims = {a->dim(0), a->dim(1) + b->dim(1)};
+    s.t.data = s.bytes.data();
+    s.t.nbytes = s.bytes.size();
+    s.t.nelems = a->nelems + b->nelems;
+    return s;
+}
+}  // namespace
+
+// A stream mixer: the per-stream norm, the low-rank product (down rows, then the inject rows) and
+// the up projection.
+struct GpuModel::Q4Mix {
+    Buffer norm;
+    Matrix down, up;
+    uint32_t lo_rows = 0;
+    bool inject = false;
+};
+
+struct GpuModel::Q4 {
+    Qwen4Desc d;
+    struct Layer {
+        Q4Mix attn_mix, ffn_mix;
+        // sparse attention: positions per indexer block; the indexer's products and norms; its
+        // caches of raw keys (per position) and block keys (per block), both paged
+        uint32_t kp = 0;
+        Matrix idx_q, idx_k;
+        Buffer idx_q_norm, idx_k_norm, raw, pooled;
+        // mixture of experts: the router, every expert's gate and up rows interleaved, the down
+        // projections, a scale of one per expert; the shared expert's gate (its matrices are in
+        // the shared Layer)
+        Buffer router, gate_up, down, ones, shexp_gate;
+        const PackFormat *gu_fmt = nullptr, *dn_fmt = nullptr;
+        // n-gram embedding
+        Matrix ple_key, ple_value;
+        Buffer ple_nk, ple_nq, ple_nc, ple_conv, ple_hist;
+    };
+    std::vector<Layer> layers;
+    Q4Mix head;
+    uint32_t n_blocks = 0, scr_stride = 0, sel_stride = 0, kp = 0;
+    // activations (B = batch capacity, n = n_embd, hc = streams)
+    Buffer res;                 // the residual streams, [B][hc][n]
+    Vec xn, hact, emb;          // the streams normalised; the mixer's activation; the n-gram rows
+    Buffer lo, gate, inj;       // the mixer's low-rank product, up projection and inject weights
+    Buffer ids, wts, eact, eacts, dn;   // the experts: chosen, their weights, activations, results
+    Buffer iq, ik, scr, sel;    // the indexer: queries, keys, scores, choice of blocks
+    Buffer pkey, pval, pgated, pnormed;   // the n-gram embedding
+    Buffer emb_host, rot;       // host: the n-gram rows; rotations from position pos0 - kp
+};
+
+uint64_t GpuModel::bytes_per_token(const Qwen4Desc &d, bool kv8) {
+    uint64_t words = kv8 ? d.head_dim / 4 + d.head_dim / 64 : d.head_dim / 2, idx = 0;
+    for (const Qwen4Layer &l : d.layers)
+        if (!l.recurrent && l.compress > 0) idx += 4ull * d.idx_dim + 4ull * d.idx_dim / l.compress;
+    return (uint64_t)d.n_attn_layers() * 2 * 4 * d.n_head_kv * words + idx;
+}
+
+Buffer GpuModel::table_for(const PackFormat *f) {
+    if (!f || !f->needs_table) return dummy_;
+    for (auto &t : tables_)
+        if (t.first == f->type) return t.second;
+    uint32_t count;
+    const uint32_t *data = pack_table(*f, &count);
+    Buffer b = dev_.alloc(count * 4ull);
+    dev_.upload(b, data, count * 4ull);
+    tables_.emplace_back(f->type, b);
+    return b;
+}
+
+GpuModel::GpuModel(Device &dev, const GGUF &g, const Qwen4Desc &desc, int n_ctx, bool kv8, uint64_t reserve_bytes, int batch, bool allow_wmma)
+    : dev_(dev), g_(g), n_ctx_(n_ctx), kv8_(kv8) {
+    q4_ = std::make_shared<Q4>();
+    Q4 &q = *q4_;
+    q.d = desc;
+    const Qwen4Desc &D = q.d;
+    // The parts of the description the shared code reads.
+    d_.arch = Arch::Qwen35;
+    d_.name = D.name;
+    d_.arch_name = g.architecture;
+    d_.n_vocab = D.n_vocab;
+    d_.n_embd = D.n_embd;
+    d_.n_layer = D.n_layer;
+    d_.n_ff = D.n_expert > 0 ? std::max(D.n_ff_shexp, 16) : D.n_ff;
+    d_.n_ctx_train = D.n_ctx_train;
+    d_.n_head = D.n_head;
+    d_.n_head_kv = D.n_head_kv;
+    d_.head_dim = D.head_dim;
+    d_.norm_eps = D.norm_eps;
+    d_.rope_dim = D.rope_dim;
+    d_.rope_base = D.rope_base;
+    d_.rope_half_split = true;
+    d_.q_has_gate = true;
+    d_.dn_head_dim = D.dn_head_dim;
+    d_.dn_k_heads = D.dn_k_heads;
+    d_.dn_v_heads = D.dn_v_heads;
+    d_.dn_conv = D.dn_conv;
+    d_.tok_embd = D.tok_embd;
+    d_.output = D.output;
+    d_.layers.resize(D.n_layer);
+    for (int il = 0; il < D.n_layer; il++) d_.layers[il].recurrent = D.layers[il].recurrent;
+    dn_sigmoid_ = true;
+    const uint32_t n = D.n_embd, hc = D.n_stream, r = D.mix_rank;
+    if (n % 64 || r % 16 || hc > 64 || D.n_expert > 256 || D.n_expert_used > 64 || (D.n_expert > 0 && D.n_ff_exp % 16) || D.n_ff_shexp % 16 ||
+        (D.n_attn_layers() < D.n_layer && D.dn_head_dim != 128) || D.idx_heads * D.idx_dim > 1024 || D.idx_dim > 512 || D.rope_dim > D.head_dim)
+        throw std::runtime_error("Qwen 4 dimensions outside what the GPU kernels were written for");
+    dev_.note_uploads(!env(Env::NO_VERIFY));
+    init_batching(batch, allow_wmma);
+    attn_wmma_ = false;   // the sparse attention's mask is applied by the portable kernels only
+
+    auto load_mixer = [&](const Qwen4Mixer &m, bool inject) {
+        Q4Mix x;
+        x.norm = load_vector(m.norm);
+        x.inject = inject;
+        if (m.down_inject) x.down = load_matrix(m.down_inject);
+        else if (inject) {
+            Stacked s = stack_rows(m.down, m.inject);
+            x.down = load_matrix(&s.t);
+        } else x.down = load_matrix(m.down);
+        x.lo_rows = x.down.n_out;
+        x.up = load_matrix(m.up);
+        if (x.lo_rows != r + (inject ? hc : 0)) throw std::runtime_error("unexpected stream mixer shape");
+        return x;
+    };
+    // Every expert's matrix in one buffer, in the plane-major layout of its format; with `b`, the
+    // rows of a and b interleaved (a's row 0, b's row 0, a's row 1, ...), or with `split`, the
+    // first and second half of a's rows, so that the kernel can apply the activation to each pair.
+    auto load_experts = [&](const TensorInfo *a, const TensorInfo *b, bool split, const PackFormat *&fmt) {
+        const uint32_t n_in = (uint32_t)a->dim(0), rows_a = (uint32_t)a->dim(1), ne = (uint32_t)D.n_expert;
+        const uint32_t n_out = b ? 2 * rows_a : rows_a;
+        fmt = pack_format(a->type);
+        if (!fmt || n_in % fmt->sb_cols || (b && b->type != a->type))
+            throw std::runtime_error("tensor " + a->name + ": this weight format is not supported for expert matrices yet");
+        table_for(fmt);
+        const uint32_t stride = (n_out + 63) / 64 * 64;
+        const uint64_t words = (uint64_t)(n_in / fmt->sb_cols) * fmt->sb_words * stride;
+        if (words * 4 * ne > dev_.caps().max_storage_range) throw std::runtime_error("tensor " + a->name + " is too large for one buffer on this device");
+        Buffer buf = dev_.alloc(words * 4 * ne);
+        uint32_t *stg = (uint32_t *)dev_.stage(words * 4 * ne), sum = 0;
+        const TypeInfo *ti = type_info(a->type);
+        const uint64_t row_bytes = (uint64_t)n_in / ti->block_elems * ti->block_bytes;
+        std::vector<uint8_t> rows(b || split ? row_bytes * n_out : 0);
+        for (uint32_t e = 0; e < ne; e++) {
+            uint32_t *dst = stg + (uint64_t)e * words;
+            const uint8_t *src_a = a->data + (uint64_t)e * rows_a * row_bytes;
+            if (b || split) {
+                const uint8_t *src_b = b ? b->data + (uint64_t)e * rows_a * row_bytes : src_a + (uint64_t)(n_out / 2) * row_bytes;
+                parallel_ranges(n_out / 2, 64, [&](uint64_t r0, uint64_t r1) {
+                    for (uint64_t k = r0; k < r1; k++) {
+                        memcpy(&rows[2 * k * row_bytes], src_a + k * row_bytes, row_bytes);
+                        memcpy(&rows[(2 * k + 1) * row_bytes], src_b + k * row_bytes, row_bytes);
+                    }
+                });
+                sum += pack_rows(*fmt, rows.data(), n_in, 0, n_out, stride, dst);
+            } else sum += pack_rows(*fmt, a->data, n_in, (uint64_t)e * n_out, n_out, stride, dst);
+        }
+        dev_.upload_staged(buf, words * 4 * ne, sum);
+        weight_bytes_ += buf.size;
+        return buf;
+    };
+    // A feed-forward of gate, up and down matrices into the shared layer, as the other
+    // architectures keep theirs (gate and up interleaved when they can be).
+    auto load_swiglu = [&](Layer &l, const TensorInfo *gate, const TensorInfo *up, const TensorInfo *down) {
+        l.ffn_down = load_matrix(down);
+        const PackFormat *pf = pack_format(gate->type);
+        if (pf && gate->type == up->type && gate->dim(0) % pf->sb_cols == 0 && gate->dim(1) % 16 == 0 && !env(Env::NO_PAIR)) {
+            const TypeInfo *ti = type_info(gate->type);
+            const uint64_t row_bytes = gate->dim(0) / ti->block_elems * ti->block_bytes, rows = gate->dim(1);
+            std::vector<uint8_t> both(2 * rows * row_bytes);
+            for (uint64_t k = 0; k < rows; k++) {
+                memcpy(&both[2 * k * row_bytes], gate->data + k * row_bytes, row_bytes);
+                memcpy(&both[(2 * k + 1) * row_bytes], up->data + k * row_bytes, row_bytes);
+            }
+            TensorInfo t = *gate;
+            t.name += " + up";
+            t.dims = {gate->dim(0), 2 * rows};
+            t.data = both.data();
+            t.nbytes = both.size();
+            t.nelems = 2 * gate->nelems;
+            l.ffn_gu = load_matrix(&t);
+        } else {
+            l.ffn_gate = load_matrix(gate);
+            l.ffn_up = load_matrix(up);
+        }
+    };
+
+    layers_.resize(D.n_layer);
+    q.layers.resize(D.n_layer);
+    const uint32_t S = D.dn_head_dim, HV = D.dn_v_heads, C = D.dn_conv_dim(), hd = D.head_dim, nh = D.n_head, nkv = D.n_head_kv;
+    for (int il = 0; il < D.n_layer; il++) {
+        const Qwen4Layer &ld = D.layers[il];
+        Layer &l = layers_[il];
+        Q4::Layer &ql = q.layers[il];
+        l.recurrent = ld.recurrent;
+        ql.attn_mix = load_mixer(ld.attn_mix, true);
+        ql.ffn_mix = load_mixer(ld.ffn_mix, true);
+        if (ld.recurrent) {
+            if (ld.dn_qkvz) {
+                const TensorInfo qkv = rows_of(ld.dn_qkvz, 0, C, "qkv"), z = rows_of(ld.dn_qkvz, C, (uint64_t)HV * S, "z");
+                l.wqkv = load_matrix(&qkv);
+                l.wz = load_matrix(&z);
+            } else {
+                l.wqkv = load_matrix(ld.dn_qkv);
+                l.wz = load_matrix(ld.dn_z);
+            }
+            if (ld.dn_beta_alpha) {
+                const TensorInfo beta = rows_of(ld.dn_beta_alpha, 0, HV, "beta"), alpha = rows_of(ld.dn_beta_alpha, HV, HV, "alpha");
+                l.wbeta = load_matrix(&beta);
+                l.walpha = load_matrix(&alpha);
+            } else {
+                l.wbeta = load_matrix(ld.dn_beta);
+                l.walpha = load_matrix(ld.dn_alpha);
+            }
+            l.ssm_out = load_matrix(ld.ssm_out);
+            l.conv_w = load_vector(ld.conv);
+            l.dt = load_vector(ld.dt_bias);
+            l.a = load_vector(ld.ssm_a);
+            l.ssm_norm = load_vector(ld.ssm_norm);
+            l.state = dev_.alloc(4ull * HV * S * S);
+            l.hist = dev_.alloc(4ull * C * (D.dn_conv - 1));
+            state_bytes_ += l.state.size + l.hist.size;
+            state_bufs_.push_back(l.state);
+            state_bufs_.push_back(l.hist);
+        } else {
+            if (ld.wqkv) {
+                const uint64_t q_out = 2ull * nh * hd, kv_out = (uint64_t)nkv * hd;
+                const TensorInfo tq = rows_of(ld.wqkv, 0, q_out, "q"), tk = rows_of(ld.wqkv, q_out, kv_out, "k"), tv = rows_of(ld.wqkv, q_out + kv_out, kv_out, "v");
+                l.wq = load_matrix(&tq);
+                l.wk = load_matrix(&tk);
+                l.wv = load_matrix(&tv);
+            } else {
+                l.wq = load_matrix(ld.wq);
+                l.wk = load_matrix(ld.wk);
+                l.wv = load_matrix(ld.wv);
+            }
+            l.wo = load_matrix(ld.wo);
+            l.has_qk_norm = true;
+            std::vector<float> both(2 * (size_t)hd);
+            dequantize(ld.q_norm->type, ld.q_norm->data, both.data(), hd);
+            dequantize(ld.k_norm->type, ld.k_norm->data, both.data() + hd, hd);
+            l.qk_norm = dev_.alloc(both.size() * 4);
+            dev_.upload(l.qk_norm, both.data(), both.size() * 4);
+            if (ld.compress > 0) {
+                if (q.kp && q.kp != (uint32_t)ld.compress) throw std::runtime_error("sparse attention layers with different block sizes are not supported");
+                q.kp = ql.kp = (uint32_t)ld.compress;
+                ql.idx_q = load_matrix(ld.idx_q);
+                ql.idx_k = load_matrix(ld.idx_k);
+                ql.idx_q_norm = load_vector(ld.idx_q_norm);
+                ql.idx_k_norm = load_vector(ld.idx_k_norm);
+                l.masked = true;
+            }
+        }
+        if (ld.ple) {
+            ql.ple_key = load_matrix(ld.ple_key);
+            ql.ple_value = load_matrix(ld.ple_value);
+            ql.ple_nk = load_vector(ld.ple_norm_key);
+            ql.ple_nq = load_vector(ld.ple_norm_query);
+            ql.ple_nc = load_vector(ld.ple_norm_conv);
+            ql.ple_conv = load_vector(ld.ple_conv);
+            ql.ple_hist = dev_.alloc(4ull * (D.ple_conv - 1) * D.ple_ngram * n * hc);
+            state_bytes_ += ql.ple_hist.size;
+            state_bufs_.push_back(ql.ple_hist);
+        }
+        if (ld.router) {
+            ql.router = load_transposed(ld.router);
+            if (ld.gate_up_exps) ql.gate_up = load_experts(ld.gate_up_exps, nullptr, true, ql.gu_fmt);
+            else ql.gate_up = load_experts(ld.gate_exps, ld.up_exps, false, ql.gu_fmt);
+            ql.down = load_experts(ld.down_exps, nullptr, false, ql.dn_fmt);
+            std::vector<float> ones(D.n_expert, 1.0f);
+            ql.ones = dev_.alloc(ones.size() * 4);
+            dev_.upload(ql.ones, ones.data(), ones.size() * 4);
+            if (ld.shexp_up) {
+                load_swiglu(l, ld.shexp_gate, ld.shexp_up, ld.shexp_down);
+                ql.shexp_gate = load_vector(ld.shexp_gate_inp);
+            }
+        } else load_swiglu(l, ld.ffn_gate, ld.ffn_up, ld.ffn_down);
+    }
+    q.head = load_mixer(D.head_mix, false);
+    output_ = load_matrix(D.output);
+
+    // The context: the paged key / value caches, and the indexer's paged caches of raw keys (a
+    // row per position) and block keys (a row per block, that is a part of one per position).
+    const uint64_t B = batch_cap_, hcn = (uint64_t)hc * n, U = std::max(1, D.n_expert_used), ffe = std::max(16, D.n_ff_exp), id = D.idx_dim;
+    int n_sparse = 0;
+    for (const Q4::Layer &ql : q.layers) n_sparse += ql.kp > 0;
+    const uint64_t idx_row = 4 * id, pool_row = q.kp ? 4 * id / q.kp : 0;
+    if (q.kp && (4 * id) % q.kp) throw std::runtime_error("unexpected indexer dimensions");
+    const uint64_t fixed = 4ull * B * (8 * hcn + 6 * n + 4 * (uint64_t)d_.n_ff + 8 * (uint64_t)nh * hd + 4 * C + U * (ffe + n) + id * (D.idx_heads + 1)) +
+                           4ull * D.n_vocab + 2 * k_scores_budget + (32ull << 20);
+    init_context(reserve_bytes, fixed, D.n_attn_layers(), n_sparse * (idx_row + pool_row) + (q.kp ? 4ull * B / q.kp : 0));
+    if (q.kp && page_ % q.kp) throw std::runtime_error("internal: pages must hold whole indexer blocks");
+    size_t ci = 0;
+    for (int il = 0; il < D.n_layer; il++) {
+        Layer &l = layers_[il];
+        if (l.recurrent) continue;
+        l.kc = caches_[ci].first;
+        l.vc = caches_[ci].second;
+        ci++;
+        Q4::Layer &ql = q.layers[il];
+        if (!ql.kp) continue;
+        ql.raw = dev_.alloc(idx_row * n_ctx_);
+        ql.pooled = dev_.alloc(pool_row * n_ctx_);
+        dev_.fill_zero(ql.raw);
+        dev_.fill_zero(ql.pooled);
+        row_caches_.emplace_back(ql.raw, idx_row);
+        row_caches_.emplace_back(ql.pooled, pool_row);
+        state_bytes_ += ql.raw.size + ql.pooled.size;
+        cache_bytes_ += ql.raw.size + ql.pooled.size;
+    }
+    alloc_activations();
+
+    q.res = scratch(B * hcn);
+    q.xn = scratch_vec(B * hcn);
+    q.lo = scratch(B * (r + hc));
+    q.hact = scratch_vec(B * r);
+    q.gate = scratch(B * hcn);
+    q.inj = scratch(B * hc);
+    q.ids = scratch(B * U);
+    q.wts = scratch(B * U);
+    q.eact = scratch(B * U * ffe);
+    q.eacts = scratch(B * U * ffe / 16);
+    q.dn = scratch(B * U * n);
+    q.rot = dev_.alloc_host(4ull * std::max(2, D.rope_dim) * (B + std::max<uint32_t>(q.kp, 1)));
+    if (q.kp) {
+        q.n_blocks = (uint32_t)n_ctx_ / q.kp;
+        q.scr_stride = q.n_blocks;
+        q.sel_stride = 1 + (q.n_blocks + 31) / 32;
+        q.iq = scratch(B * D.idx_heads * id);
+        q.ik = scratch(B * id);
+        q.scr = dev_.alloc(4ull * B * q.scr_stride);
+        q.sel = scratch(B * q.sel_stride);
+        mask_sel_ = q.sel;
+        mask_stride_ = q.sel_stride;
+        mask_kpool_ = q.kp;
+    }
+    if (D.ple_layer >= 0) {
+        const uint64_t E = (uint64_t)D.ple_heads() * D.ple_head_dim;
+        q.emb = scratch_vec(B * E);
+        q.emb_host = dev_.alloc_host(4ull * B * E);
+        q.pkey = scratch(B * hcn);
+        q.pval = scratch(B * n);
+        q.pgated = scratch(B * hcn);
+        q.pnormed = scratch(B * hcn);
+    }
+    load_mark("init finished");
+    if (wmma_) verify_wmma();
+    load_mark("matrix kernels verified");
+    finish_init();
+}
+
+// The host's part of a batch: the n-gram rows of each token, decoded, and the rotations from
+// kp positions before the batch (the indexer's block keys are rotated to their first position).
+void GpuModel::q4_fill(const int32_t *tokens, int n, uint32_t pos0) {
+    Q4 &q = *q4_;
+    const Qwen4Desc &D = q.d;
+    const int kp = (int)std::max<uint32_t>(q.kp, 1), rd = D.rope_dim;
+    float *rot = (float *)q.rot.mapped;
+    for (int t = -kp; t < n; t++) {
+        const int64_t p = (int64_t)pos0 + t;
+        float *row = rot + (size_t)(t + kp) * std::max(2, rd);
+        for (int i = 0; i < rd / 2; i++) {
+            const double theta = (double)std::max<int64_t>(p, 0) * std::pow((double)D.rope_base, -2.0 * i / rd);
+            row[2 * i] = (float)std::cos(theta);
+            row[2 * i + 1] = (float)std::sin(theta);
+        }
+    }
+    if (D.ple_layer < 0) return;
+    const std::vector<int32_t> &prev = seqs_[active_].toks;
+    const int nh = D.ple_heads(), hd = D.ple_head_dim;
+    const TypeInfo *ti = type_info(D.ple_table->type);
+    const size_t row_bytes = (size_t)hd / ti->block_elems * ti->block_bytes;
+    float *out = (float *)q.emb_host.mapped;
+    for (int t = 0; t < n; t++) {
+        if (tokens[t] < 0 || tokens[t] >= D.n_vocab) throw std::runtime_error("token id out of range");
+        int32_t before[8];
+        int n_prev = 0;
+        for (int s = 1; s < D.ple_ngram && s <= 8; s++, n_prev++) {
+            const int64_t j = (int64_t)t - s;
+            if (j >= 0) before[s - 1] = tokens[j];
+            else if ((int64_t)prev.size() + j >= 0) before[s - 1] = prev[prev.size() + j];
+            else break;
+        }
+        uint32_t rows[64];
+        qwen4_ngram_rows(D, tokens[t], before, n_prev, rows);
+        float *e = out + (size_t)t * nh * hd;
+        for (int h = 0; h < nh; h++)
+            if (!dequantize(D.ple_table->type, D.ple_table->data + rows[h] * row_bytes, e + (size_t)h * hd, hd))
+                throw std::runtime_error("no decoder for the n-gram table");
+        if (D.ple_scale != 1.0f)
+            for (int i = 0; i < nh * hd; i++) e[i] *= D.ple_scale;
+    }
+}
+
+// A stream mixer for T tokens of `res`: into `out`, the block's input with its block sums (and
+// half-precision copy with `halves`); the inject weights into q.inj if the mixer has them.
+void GpuModel::q4_mix(Pass &pass, const Buffer &res, uint32_t T, const Q4Mix &m, const Vec &out, bool halves) {
+    Program &p = pass.p;
+    Q4 &q = *q4_;
+    const uint32_t n = d_.n_embd, hc = q.d.n_stream, r = q.d.mix_rank, t16 = (T + k_wmma_tile - 1) / k_wmma_tile * k_wmma_tile;
+    p.label("mix");
+    struct {
+        uint32_t n, segs, seg_stride;
+        float eps;
+        uint32_t flags, wgroups;
+    } pn{n, 0, 0, d_.norm_eps, halves ? 1u : 0u, hc};
+    p.dispatch(dev_.pipeline("norm2"), {W(res), R(dummy_), R(m.norm), W(q.xn.v), W(q.xn.s), W(halves ? q.xn.h : dummy_)}, &pn, sizeof pn, T * hc);
+    matmul(p, m.down, q.xn, q.lo, T);
+    struct {
+        uint32_t r, hc, lo_stride, flags;
+    } pa{r, hc, m.lo_rows, m.inject ? 1u : 0u};
+    p.dispatch(dev_.pipeline("q4_hcact"), {R(q.lo), W(q.hact.v), W(q.hact.s), W(q.inj)}, &pa, sizeof pa, T);
+    if (halves) to_half(p, q.hact, r, t16);
+    matmul(p, m.up, q.hact, q.gate, T);
+    struct {
+        uint32_t n, hc;
+    } pm{n, hc};
+    p.dispatch(dev_.pipeline("q4_hcmix"), {R(q.xn.v), R(q.gate), W(out.v), W(out.s)}, &pm, sizeof pm, T);
+    if (halves) to_half(p, out, n, t16);
+}
+
+// The forward pass of a Qwen 4 model for N tokens.
+void GpuModel::record_qwen4(Program &p, uint32_t N, bool no_logits) {
+    Q4 &q = *q4_;
+    const Qwen4Desc &D = q.d;
+    Pass pass{p, N, false, 0, wmma_ && !wmma_ok_.empty() && N >= wmma_min_, (N + k_wmma_tile - 1) / k_wmma_tile * k_wmma_tile};
+    Act &a = act_;
+    const uint32_t n = d_.n_embd, hc = D.n_stream, U = D.n_expert_used, ne = D.n_expert, hcn = n * hc;
+    // Every stream starts as the token's embedding.
+    std::vector<VkBufferCopy> spread;
+    for (uint32_t t = 0; t < N; t++)
+        for (uint32_t s = 0; s < hc; s++) spread.push_back({4ull * t * n, 4ull * (t * hc + s) * n, 4ull * n});
+    p.copy_many(embd_, q.res, spread);
+    seg_ = !env(Env::NO_SEG);
+    watch_sums(p);
+    for (int il = 0; il < D.n_layer; il++) {
+        Layer &l = layers_[il];
+        Q4::Layer &ql = q.layers[il];
+        if (D.layers[il].ple) {
+            // The n-gram embedding, added to the streams before the layer's blocks.
+            p.label("ngram");
+            const uint32_t E = (uint32_t)(D.ple_heads() * D.ple_head_dim);
+            p.copy(q.emb_host.sub(0, 4ull * N * E), q.emb.v.sub(0, 4ull * N * E));
+            const uint32_t nb = N * E / 16;
+            p.dispatch(dev_.pipeline("blocksum"), {R(q.emb.v), W(q.emb.s)}, &nb, sizeof nb, (nb + 63) / 64);
+            if (pass.halves) to_half(p, q.emb, E, pass.n16);
+            matmul(p, ql.ple_key, q.emb, q.pkey, N);
+            matmul(p, ql.ple_value, q.emb, q.pval, N);
+            struct {
+                uint32_t n, hc;
+                float eps;
+            } pg{n, hc, d_.norm_eps};
+            p.dispatch(dev_.pipeline("q4_ple_gate"), {R(q.pkey), R(q.res), R(q.pval), R(ql.ple_nk), R(ql.ple_nq), R(ql.ple_nc), W(q.pgated), W(q.pnormed)}, &pg,
+                       sizeof pg, hc, N);
+            struct {
+                uint32_t C, K, dil, n_tokens;
+            } pc{hcn, (uint32_t)D.ple_conv, (uint32_t)D.ple_ngram, N};
+            p.dispatch(dev_.pipeline("q4_ple_conv"), {R(q.pgated), R(q.pnormed), R(ql.ple_conv), W(ql.ple_hist), W(q.res)}, &pc, sizeof pc, (hcn + 63) / 64);
+        }
+        // The token mixer.
+        q4_mix(pass, q.res, N, ql.attn_mix, a.h, pass.halves);
+        if (l.recurrent) record_delta_net(pass, l);
+        else {
+            if (ql.kp) {
+                // The indexer: the keys into their caches, the blocks completed by the batch, and for
+                // each query that sees more blocks than its budget, the choice of blocks.
+                p.label("indexer");
+                matmul(p, ql.idx_k, a.h, q.ik, N);
+                matmul(p, ql.idx_q, a.h, q.iq, N);
+                struct {
+                    uint32_t d, kp, rope_dim, page_shift;
+                    float eps;
+                } pp{(uint32_t)D.idx_dim, ql.kp, (uint32_t)D.rope_dim, page_shift_, d_.norm_eps};
+                p.dispatch(dev_.pipeline("q4_idx_pool"), {R(ctl_), R(q.ik), W(ql.raw), W(ql.pooled), R(ql.idx_k_norm), R(q.rot), R(pt_)}, &pp, sizeof pp, N);
+                struct {
+                    uint32_t heads, d, kp, n_top, rope_dim, page_shift, scr_stride, sel_stride;
+                    float eps, scale;
+                } ps{(uint32_t)D.idx_heads,
+                     (uint32_t)D.idx_dim,
+                     ql.kp,
+                     (uint32_t)D.idx_top_k / ql.kp,
+                     (uint32_t)D.rope_dim,
+                     page_shift_,
+                     q.scr_stride,
+                     q.sel_stride,
+                     d_.norm_eps,
+                     1.0f / std::sqrt((float)D.idx_dim)};
+                p.dispatch(dev_.pipeline("q4_idx_select"), {R(ctl_), R(q.iq), R(ql.idx_q_norm), R(q.rot), R(ql.pooled), R(pt_), W(q.scr), W(q.sel)}, &ps,
+                           sizeof ps, N);
+            }
+            record_attention(pass, l);
+        }
+        struct {
+            uint32_t n, hc, used, flags;
+        } pb{n, hc, 0, 0};
+        p.label("residual");
+        p.dispatch(dev_.pipeline("q4_combine"), {W(q.res), R(a.a), R(q.inj), R(dummy_), R(dummy_), R(dummy_), R(dummy_)}, &pb, sizeof pb, N);
+        // The feed-forward: experts and the shared expert, or a dense one.
+        q4_mix(pass, q.res, N, ql.ffn_mix, a.h, pass.halves);
+        if (!ql.router.valid()) {
+            record_swiglu(pass, l);
+            p.label("residual");
+            p.dispatch(dev_.pipeline("q4_combine"), {W(q.res), R(a.a), R(q.inj), R(dummy_), R(dummy_), R(dummy_), R(dummy_)}, &pb, sizeof pb, N);
+            continue;
+        }
+        p.label("experts");
+        const float scale = D.expert_scale != 0.0f ? D.expert_scale : 1.0f;
+        PcRoute pr{ne, U, scale, 2u, n};
+        p.dispatch(dev_.pipeline("ink_route"), {R(a.h.v), R(ql.router), R(dummy_), W(q.ids), W(q.wts)}, &pr, sizeof pr, N);
+        {
+            const uint32_t ff = D.n_ff_exp, rows = 2 * ff, stride = (rows + 63) / 64 * 64;
+            PcExpert pe{n / ql.gu_fmt->sb_cols, stride, rows, 0, 0u, U, n, n / 16};
+            p.dispatch(dev_.pipeline(std::string("expertpair") + (ql.gu_fmt->kernel + 6)),
+                       {R(ql.gate_up), R(a.h.v), R(a.h.s), W(q.eact), R(ql.ones), R(table_for(ql.gu_fmt)), R(q.ids), W(q.eacts)}, &pe, sizeof pe, stride / 64, U,
+                       N);
+            const uint32_t dstride = (n + 63) / 64 * 64;
+            PcExpert pd{ff / ql.dn_fmt->sb_cols, dstride, n, 0, 2u, U, ff, ff / 16};
+            p.dispatch(dev_.pipeline(std::string("expert") + (ql.dn_fmt->kernel + 6)),
+                       {R(ql.down), R(q.eact), R(q.eacts), W(q.dn), R(ql.ones), R(table_for(ql.dn_fmt)), R(q.ids)}, &pd, sizeof pd, dstride / 64, U, N);
+        }
+        const bool shexp = ql.shexp_gate.valid();
+        if (shexp) record_swiglu(pass, l);
+        pb = {n, hc, U, 1u | (shexp ? 6u : 0u)};
+        p.label("residual");
+        p.dispatch(dev_.pipeline("q4_combine"),
+                   {W(q.res), R(shexp ? a.a : dummy_), R(q.inj), R(q.dn), R(q.wts), R(shexp ? a.h.v : dummy_), R(shexp ? ql.shexp_gate : dummy_)}, &pb, sizeof pb,
+                   N);
+    }
+    if (no_logits) flush_sums(p);
+    else {
+        // The last mixer is the output norm; the logits of the last token.
+        q4_mix(pass, q.res.sub(4ull * (N - 1) * hcn, 4ull * hcn), 1, q.head, a.h_last, false);
+        p.label("output");
+        matmul(p, output_, a.h_last, a.logits, 1);
+        flush_sums(p);
+        p.copy(a.logits, logits_host_);
+    }
+    seg_ = false;
+    p.before_step = nullptr;
+}
+
+}  // namespace gfx

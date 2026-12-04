@@ -23,6 +23,7 @@
 #include "core/model.h"
 #include "core/quant.h"
 #include "core/threads.h"
+#include "core/qwen4.h"
 #include "core/ref.h"
 #include "core/sampler.h"
 #include "core/unicode.h"
@@ -234,25 +235,38 @@ int cmd_compare(int argc, char **argv) {
                want.size());
         return ok ? 0 : 1;
     }
-    ModelDesc desc = describe_model(g);
+    // Qwen 4 has a CPU reference of its own (and no skip_to: its n-gram embedding needs the tokens).
+    const bool qwen4 = is_qwen4(g);
+    if (qwen4 && (skip > 0 || fp16)) throw std::runtime_error("--skip and --fp16 are not available for Qwen 4");
+    ModelDesc desc;
+    Qwen4Desc qdesc;
+    if (qwen4) {
+        qdesc = describe_qwen4(g);
+        desc.name = qdesc.name;
+    } else desc = describe_model(g);
     Tokenizer tok(g);
     std::vector<int32_t> ids = tok.encode(prompt, true, true);
     int n_ctx = skip + (int)ids.size() + n_extra + 1;
     Device dev(device);
-    GpuModel gpu(dev, g, desc, n_ctx, fp16, kv8, 256ull << 20, batch);
+    std::unique_ptr<GpuModel> gpu_ptr = qwen4 ? std::make_unique<GpuModel>(dev, g, qdesc, n_ctx, kv8, 256ull << 20, batch)
+                                              : std::make_unique<GpuModel>(dev, g, desc, n_ctx, fp16, kv8, 256ull << 20, batch);
+    GpuModel &gpu = *gpu_ptr;
     printf("weights on device: %.3f GiB\n", gpu.weight_bytes() / 1073741824.0);
     if (!gpu.wmma_report().empty()) printf("matrix-instruction kernels verified for: %s\n", gpu.wmma_report().c_str());
-    RefModel ref(g, desc, n_ctx, (int)std::thread::hardware_concurrency());
+    std::unique_ptr<RefModel> ref;
+    std::unique_ptr<Qwen4Ref> qref;
+    if (qwen4) qref = std::make_unique<Qwen4Ref>(g, qdesc, n_ctx, (int)std::thread::hardware_concurrency());
+    else ref = std::make_unique<RefModel>(g, desc, n_ctx, (int)std::thread::hardware_concurrency());
     if (skip > 0) {
         gpu.skip_to(skip);
-        ref.skip_to(skip);
+        ref->skip_to(skip);
     }
-    printf("device %s, model %s, %zu prompt tokens + %d generated, starting at position %d\n", dev.caps().name.c_str(), desc.name.c_str(), ids.size(), n_extra,
-           skip);
+    printf("device %s, model %s, %zu prompt tokens + %d generated, starting at position %d, %zu dispatches per token\n", dev.caps().name.c_str(),
+           desc.name.c_str(), ids.size(), n_extra, skip, gpu.dispatches_per_token());
     double worst = 0;
     int mismatches = 0, steps = 0;
     auto step = [&](const int32_t *t, int n) -> int32_t {
-        const std::vector<float> &lr = ref.eval(t, n), &lg = gpu.eval(t, n);
+        const std::vector<float> &lr = qwen4 ? qref->eval(t, n) : ref->eval(t, n), &lg = gpu.eval(t, n);
         double num = 0, den = 0, maxd = 0;
         for (size_t i = 0; i < lr.size(); i++) {
             double d = (double)lg[i] - lr[i];
@@ -411,11 +425,22 @@ int cmd_test_context(int argc, char **argv) {
     GGUF g;
     g.open(argv[0]);
     if (is_inkling(g)) return test_context_inkling(g, device, kv8, tol);
-    ModelDesc desc = describe_model(g);
+    const bool qwen4 = is_qwen4(g);
+    ModelDesc desc;
+    Qwen4Desc qdesc;
+    if (qwen4) {
+        qdesc = describe_qwen4(g);
+        desc.name = qdesc.name;
+    } else desc = describe_model(g);
     Tokenizer tok(g);
     Device dev(device);
     setenv("GFX_PAGE", "64", 0);   // small pages, so that this short test crosses many of them
-    GpuModel plain(dev, g, desc, n_ctx, false, kv8, 256ull << 20, 8), cached(dev, g, desc, n_ctx, false, kv8, 256ull << 20, 8);
+    auto make = [&] {
+        return qwen4 ? std::make_unique<GpuModel>(dev, g, qdesc, n_ctx, kv8, 256ull << 20, 8)
+                     : std::make_unique<GpuModel>(dev, g, desc, n_ctx, false, kv8, 256ull << 20, 8);
+    };
+    std::unique_ptr<GpuModel> plain_p = make(), cached_p = make();
+    GpuModel &plain = *plain_p, &cached = *cached_p;
     ContextCache::Options opt;
     opt.min_gap = 24;
     opt.leave_gap = 24;

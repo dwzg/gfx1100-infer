@@ -59,11 +59,17 @@ ink_model=; for g in "${big[@]}"; do case "$(basename "$g")" in Inkling*) ink_mo
 [ -n "$ink_model" ] && run "$GFXI" test-context "$ink_model"
 [ -n "$ink_model" ] && "$PY" -c "import jinja2" 2>/dev/null && run "$PY" "$(dirname "$0")/test_chat.py" "$GFXI" "$ink_model"
 
-# 6c. Qwen 4 (by its first part, if split): prompt formatting and reply parsing, and with
-#     LLAMA_LOGITS set (tests/llamacpp/llama_logits.cpp, built) the CPU reference against llama.cpp.
+# 6c. Qwen 4 (by its first part, if split): prompt formatting and reply parsing, the GPU engine
+#     against its CPU reference and the conversation cache, and with LLAMA_LOGITS set
+#     (tests/llamacpp/llama_logits.cpp, built) the CPU reference against llama.cpp.
 q4_model=; for g in "${big[@]}"; do case "$(basename "$g")" in Qwen4*-0000[2-9]-of-*) ;; Qwen4*) q4_model=$g;; esac; done
 [ -n "$q4_model" ] && "$PY" -c "import jinja2" 2>/dev/null && run "$PY" "$(dirname "$0")/test_chat.py" "$GFXI" "$q4_model"
 [ -n "$q4_model" ] && run "$PY" "$(dirname "$0")/test_reply.py" "$GFXI" --qwen4 "$q4_model"
+[ -n "$q4_model" ] && run "$GFXI" compare "$q4_model" -p "<|im_start|>user
+Name a prime.<|im_end|>
+<|im_start|>assistant
+<think>" -n 2 --batch 8 --tol 0.02
+[ -n "$q4_model" ] && run "$GFXI" test-context "$q4_model"
 [ -n "$q4_model" ] && [ -n "${LLAMA_LOGITS:-}" ] && "$PY" -c "import numpy" 2>/dev/null &&
   run "$PY" "$(dirname "$0")/compare_llamacpp.py" "$GFXI" "$LLAMA_LOGITS" "$q4_model" \
     "<|im_start|>user

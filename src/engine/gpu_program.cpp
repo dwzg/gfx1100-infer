@@ -23,9 +23,10 @@ Program &GpuModel::program(int n_tokens, bool all_logits, uint32_t attn_subs, bo
     if (ink_) no_logits = false;
     auto &slot = programs_[n_tokens + (all_logits ? k_all_logits : 0) + (no_logits ? k_no_logits : 0) + (int)attn_subs * k_attn_subs];
     if (slot) return *slot;
-    if (ink_) {
+    if (ink_ || q4_) {
         slot = std::make_unique<Program>(dev_);
-        record_inkling(*slot, (uint32_t)n_tokens, all_logits, attn_subs);
+        if (ink_) record_inkling(*slot, (uint32_t)n_tokens, all_logits, attn_subs);
+        else record_qwen4(*slot, (uint32_t)n_tokens, no_logits);
         slot->finish();
         return *slot;
     }
@@ -67,8 +68,8 @@ bool GpuModel::record_norm(Pass &pass, const Buffer &xin, const Buffer &add, con
         struct {
             uint32_t n, segs, seg_stride;
             float eps;
-            uint32_t flags;
-        } pc{len, add.valid() ? 1u : 0u, 0, d_.norm_eps, half ? 1u : 0u};
+            uint32_t flags, wgroups;
+        } pc{len, add.valid() ? 1u : 0u, 0, d_.norm_eps, half ? 1u : 0u, 1};
         Buffer addend = add.valid() ? add : dummy_;
         for (size_t i = 0; i < sums_.size(); i++) {
             const PendingSum &ps = sums_[i];
@@ -99,6 +100,7 @@ void GpuModel::record_delta_net(Pass &pass, Layer &l) {
     const uint64_t n16 = pass.n16;
     const int S = d_.dn_head_dim, HK = d_.dn_k_heads, HV = d_.dn_v_heads, C = d_.dn_conv_dim();
     const bool dn_reg = S == 128 && !env(Env::DN_OLD);   // the kernels that keep the state in registers
+    if (dn_sigmoid_ && !dn_reg) throw std::runtime_error("this model's delta-net layers need the kernels for heads of 128 (and no GFX_DN_OLD)");
     // A guess (eval_guess): what this layer feeds its state update goes to buffers of its
     // own instead of the shared scratch, so the update can be done again for fewer tokens.
     const bool keep = all_logits && dn_reg && l.g_qkv.valid();
@@ -147,7 +149,7 @@ void GpuModel::record_delta_net(Pass &pass, Layer &l) {
             uint32_t hv_total;
             float eps;
             uint32_t segs, stride, flags;
-        } pn{(uint32_t)HV, d_.norm_eps, pz.segs, pz.stride, halves ? 1u : 0u};
+        } pn{(uint32_t)HV, d_.norm_eps, pz.segs, pz.stride, (halves ? 1u : 0u) | (dn_sigmoid_ ? 2u : 0u)};
         p.dispatch(dev_.pipeline("dn_norm", {(uint32_t)S}), {R(a.dn_o), R(l.ssm_norm), R(pz.buf), W(a.dn_on.v), W(a.dn_on.s), W(halves ? a.dn_on.h : dummy_)},
                    &pn, sizeof pn, HV, N);
     } else {
@@ -200,7 +202,7 @@ void GpuModel::record_attention(Pass &pass, Layer &l) {
     p.dispatch(p_prep, {R(a.qfull), R(a.kraw), R(a.vraw), R(l.has_qk_norm ? l.qk_norm : dummy_), R(ctl_), W(a.q), W(a.gate), W(l.kc), W(l.vc), R(pt_)}, &pp,
                sizeof pp, std::max(nh, nkv), N);
     // All keys and values of the batch are in the cache now; each query attends up to its own position.
-    const bool attn_w = attn_wmma_ && N >= wmma_min_;
+    const bool attn_w = attn_wmma_ && N >= wmma_min_ && !l.masked;
     if (attn_w) {
         struct {
             uint32_t n, row;
@@ -236,8 +238,16 @@ void GpuModel::record_attention(Pass &pass, Layer &l) {
         uint32_t nb = std::min<uint32_t>(q_batch_, N - q0);
         PcScore ps{(uint32_t)hd, stride_, stride_, 1.0f / std::sqrt((float)hd), (uint32_t)nh, q0, page_shift_};
         p.dispatch_indirect(p_score, {R(a.q), R(l.kc), R(ctl_), W(a.scores), R(pt_)}, &ps, sizeof ps, ind_.sub(32ull * sub, 12));
-        PcSoft pf{stride_, (uint32_t)nh, q0};
-        p.dispatch(p_soft, {R(ctl_), W(a.scores), W(a.zsum)}, &pf, sizeof pf, nh, nb);
+        if (l.masked) {
+            // Qwen 4's sparse attention: only the positions of the blocks the indexer chose (q4_idx_select.comp)
+            struct {
+                uint32_t n_ctx, nh, tq0, sel_stride, kpool;
+            } pf{stride_, (uint32_t)nh, q0, mask_stride_, mask_kpool_};
+            p.dispatch(dev_.pipeline("attn_soft_mask", {}, wq), {R(ctl_), W(a.scores), W(a.zsum), R(mask_sel_)}, &pf, sizeof pf, nh, nb);
+        } else {
+            PcSoft pf{stride_, (uint32_t)nh, q0};
+            p.dispatch(p_soft, {R(ctl_), W(a.scores), W(a.zsum)}, &pf, sizeof pf, nh, nb);
+        }
         PcVsum pv{(uint32_t)hd, (uint32_t)nh, (uint32_t)nkv, stride_, page_, part_stride_, q0};
         // Stress aid: GFX_VSUM_REPEAT=n runs this step n times (see the note on scalar loads in attn_vsum.comp).
         for (int rep = 0, reps = env(Env::VSUM_REPEAT) ? atoi(env(Env::VSUM_REPEAT)) : 1; rep < reps; rep++)
@@ -261,6 +271,15 @@ void GpuModel::record_ffn(Pass &pass, Layer &l) {
     const int n = d_.n_embd;
     p.label("norm");
     if (!record_norm(pass, a.x, a.a, l.ffn_norm, Buffer{}, a.h, n, N, halves) && halves) to_half(p, a.h, n, n16);
+    record_swiglu(pass, l);
+}
+
+void GpuModel::record_swiglu(Pass &pass, Layer &l) {
+    Program &p = pass.p;
+    const uint32_t N = pass.N;
+    Act &a = act_;
+    const bool halves = pass.halves;
+    const uint64_t n16 = pass.n16;
     p.label("ffn.gate+up");
     // The activation adds up the products' partial results itself, and writes what the down
     // projection reads: half precision for the matrix-instruction kernels (whole tiles of

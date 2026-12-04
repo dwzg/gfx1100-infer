@@ -14,13 +14,15 @@ src/engine/    the GPU engine
                  gpu_matmul.cpp    matrix products and the deferred sums of their column segments
                  gpu_program.cpp   the recorded pass of the Qwen-style and Llama-style models
                  gpu_inkling.cpp   the Inkling engine: weights, cache, the recorded pass
+                 gpu_qwen4.cpp     the Qwen 4 engine: streams, n-gram embedding, indexer, experts
                  gpu_cache.cpp     sequences, cache pages, saved state
                  context.cpp       conversations sharing the cache (the server's)
 src/shaders/   the compute kernels (GLSL); CMakeLists.txt lists the variants built from each
 src/server/    Messages API server: prompt formatting, reply parsing, HTTP
 src/tools/     gfxi: main.cpp is the command table, the commands are in inspect.cpp,
                generate.cpp, verify.cpp and bench.cpp
-tests/         unit.cpp (CTest), the Python tests, fuzz targets, the sample generator
+tests/         unit.cpp (CTest), the Python tests, fuzz targets, the sample generator;
+               llamacpp/llama_logits.cpp (built against llama.cpp) for compare_llamacpp.py
 ```
 
 A forward pass is recorded once per batch size as a `Program` (a list of dispatches with their
@@ -58,7 +60,9 @@ the right thing on the card, or how fast. For that:
    instructions) against the scalar decoder on the model's own weights.
 2. **A model against the CPU reference**: `gfxi compare <model.gguf>`, with `--batch N`, `--kv8`,
    `--skip N`; for Inkling with `--follow`, because a mixture of experts cannot be compared
-   otherwise ([lab notes, item 20](lab-notes.md#item-20)).
+   otherwise ([lab notes, item 20](lab-notes.md#item-20)). Qwen 4 has no `--follow` yet: where two
+   of its experts score almost alike the two sides can choose differently. Its CPU reference is
+   compared with llama.cpp by `tests/compare_llamacpp.py`.
 3. **Against itself**: `gfxi test-repeat` (the same batch several times must give the same
    bits, and prints a checksum of the logits), `gfxi test-guess`, `gfxi test-context`.
 4. **Speed**: `gfxi bench <model.gguf>`, with `--batch N --each-logits` for the small batches and

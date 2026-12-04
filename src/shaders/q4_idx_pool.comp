@@ -1,0 +1,47 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+// Qwen 4's sparse attention, keys of the indexer: each token's raw key goes into its paged cache,
+// and a token that completes a block of kp positions also writes the block's key: the mean of its
+// raw keys, normalised, and rotated to the block's first position (see Qwen4Ref::attention).
+// One workgroup per token.
+#include "common.glsl"
+layout(local_size_x = 128) in;
+layout(binding = 0) readonly buffer BCTL { uint pos; } ctl;
+layout(binding = 1) readonly buffer BK { float kraw[]; };     // the batch's raw keys, [token][d]
+layout(binding = 2) buffer BC { float cache[]; };             // raw keys by cache place, [place][d]
+layout(binding = 3) writeonly buffer BP { float pooled[]; };  // block keys, [place / kp][d]
+layout(binding = 4) readonly buffer BW { float w[]; };        // norm weight, [d]
+layout(binding = 5) readonly buffer BROT { float rot[]; };    // cos, sin per position from pos - kp, [position][rope_dim]
+layout(binding = 6) readonly buffer BPT { uint pt[]; };       // page table
+layout(push_constant) uniform PC { uint d; uint kp; uint rope_dim; uint page_shift; float eps; } pc;
+shared float v[512];
+shared float red;
+
+uint place(uint p) { return (pt[p >> pc.page_shift] << pc.page_shift) | (p & ((1u << pc.page_shift) - 1u)); }
+
+void main() {
+    uint t = gl_WorkGroupID.x, lid = gl_LocalInvocationID.x, pos = ctl.pos + t;
+    for (uint i = lid; i < pc.d; i += 128u) cache[place(pos) * pc.d + i] = kraw[t * pc.d + i];
+    if ((pos + 1u) % pc.kp != 0u) return;
+    uint p0 = pos + 1u - pc.kp;
+    for (uint i = lid; i < pc.d; i += 128u) {
+        float s = 0.0;
+        for (uint m = 0u; m < pc.kp; m++) {
+            uint p = p0 + m;
+            s += p >= ctl.pos ? kraw[(p - ctl.pos) * pc.d + i] : cache[place(p) * pc.d + i];
+        }
+        v[i] = s / float(pc.kp);
+    }
+    barrier();
+    if (lid == 0u) { float ss = 0.0; for (uint i = 0u; i < pc.d; i++) ss += v[i] * v[i]; red = inversesqrt(ss / float(pc.d) + pc.eps); }
+    barrier();
+    for (uint i = lid; i < pc.d; i += 128u) v[i] *= red * w[i];
+    barrier();
+    uint half_ = pc.rope_dim / 2u, rb = (p0 + pc.kp - ctl.pos) * pc.rope_dim, out0 = place(p0) / pc.kp * pc.d;
+    for (uint i = lid; i < pc.d; i += 128u) {
+        float o = v[i];
+        if (i < half_) o = v[i] * rot[rb + 2u * i] - v[i + half_] * rot[rb + 2u * i + 1u];
+        else if (i < pc.rope_dim) o = v[i - half_] * rot[rb + 2u * (i - half_) + 1u] + v[i] * rot[rb + 2u * (i - half_)];
+        pooled[out0 + i] = o;
+    }
+}

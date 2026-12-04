@@ -106,7 +106,6 @@ int cmd_run(int argc, char **argv) {
     } else if (qwen4) {
         qdesc = describe_qwen4(g);
         desc.name = qdesc.name;
-        if (device != "cpu") throw std::runtime_error("Qwen 4 runs only on the CPU reference so far: add --device cpu");
     } else desc = describe_model(g);
     Tokenizer tok(g);
     if (chat && inkling) {
@@ -130,7 +129,7 @@ int cmd_run(int argc, char **argv) {
     std::unique_ptr<Device> dev;
     std::unique_ptr<GpuModel> gpu;
     std::function<const std::vector<float> &(const int32_t *, int)> eval;
-    if (qwen4) {
+    if (qwen4 && device == "cpu") {
         fprintf(stderr, "[reference CPU path] %s: %d layers (%d attention), %d residual streams, %d of %d experts per token, %d prompt tokens\n",
                 qdesc.name.c_str(), qdesc.n_layer, qdesc.n_attn_layers(), qdesc.n_stream, qdesc.n_expert_used, qdesc.n_expert, (int)ids.size());
         qref = std::make_unique<Qwen4Ref>(g, qdesc, n_ctx, threads);

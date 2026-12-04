@@ -1,0 +1,31 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+// Qwen 4's n-gram embedding, last step: a depthwise causal convolution of `normed` over every
+// dil-th earlier position (K taps), its SiLU and `gated` added to the residual streams; then the
+// history moves on by the batch. One lane per channel, every token of the batch in turn.
+#include "common.glsl"
+layout(local_size_x = 64) in;
+layout(binding = 0) readonly buffer BG { float gated[]; };    // [token][C]
+layout(binding = 1) readonly buffer BN { float normed[]; };   // [token][C]
+layout(binding = 2) readonly buffer BW { float w[]; };        // [C][K]
+layout(binding = 3) buffer BH { float hist[]; };              // [(K - 1) * dil][C], oldest first
+layout(binding = 4) buffer BR { float res[]; };               // [token][C]
+layout(push_constant) uniform PC { uint C; uint K; uint dil; uint n_tokens; } pc;
+
+void main() {
+    uint c = gl_GlobalInvocationID.x;
+    if (c >= pc.C) return;
+    int H = int((pc.K - 1u) * pc.dil), N = int(pc.n_tokens);
+    for (int t = 0; t < N; t++) {
+        float acc = w[c * pc.K + pc.K - 1u] * normed[uint(t) * pc.C + c];
+        for (uint k = 0u; k + 1u < pc.K; k++) {
+            int j = t - int((pc.K - 1u - k) * pc.dil);
+            acc += w[c * pc.K + k] * (j >= 0 ? normed[uint(j) * pc.C + c] : hist[uint(H + j) * pc.C + c]);
+        }
+        res[uint(t) * pc.C + c] += gated[uint(t) * pc.C + c] + silu(acc);
+    }
+    for (int j = 0; j < H; j++) {
+        int src = N - H + j;
+        hist[uint(j) * pc.C + c] = src >= 0 ? normed[uint(src) * pc.C + c] : hist[uint(N + j) * pc.C + c];
+    }
+}

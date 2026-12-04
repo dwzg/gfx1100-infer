@@ -19,7 +19,7 @@ quantiser), and, for `matvec_q.comp`, `matvec_acc.glsl` and `matvec_formats.glsl
 | | `matmat<T>_<fmt>`, T = 2 to 8, 16 | Times a tile of T tokens (the portable batched kernels) |
 | | `matmat<T>_r2_<fmt>` | The same with two rows per lane (Q4_K, Q5_K, Q6_K, Q8_0, IQ4_XS) |
 | | `wmma_<fmt>`, `wmmaemu_<fmt>` | Times up to 128 tokens on the matrix instructions; emulated with plain arithmetic for testing |
-| | `expert_<fmt>`, `expertpair_<fmt>` | One expert of a mixture, one (token, expert) pair per workgroup (Inkling, single token) |
+| | `expert_<fmt>`, `expertpair_<fmt>` | One expert of a mixture, one (token, expert) pair per workgroup (Inkling: a single token; Qwen 4: also batches) |
 | | `xtile_<fmt>`, `xtile8_`, `xtile4_` | One expert times a tile of 16, 8 or 4 of the pairs that chose it (Inkling, batches) |
 | | `xw_<fmt>` | One expert times up to 128 of its pairs on the matrix instructions |
 | `matvec_f16.comp`, `matmat_f16.comp` | `matvec_f16`, `matmat_f16`, `matmat2_f16` | Half-precision matrices (formats without a native layout) |
@@ -43,7 +43,7 @@ quantiser), and, for `matvec_q.comp`, `matvec_acc.glsl` and `matvec_formats.glsl
 |---|---|---|
 | `attn_prep.comp` | `attn_prep`, `attn_prep_kv8` | Normalises and rotates queries and keys, writes keys and values into the cache |
 | `attn_score.comp` | `attn_score`, `attn_score1`, each also `_kv8` | Scores of each query against the cached positions; `1`: a single query through the scalar path |
-| `attn_soft.comp` | `attn_soft`, `attn_soft_h`; `ink_soft`, `ink_soft_h`, `ink_wsoft` | Softmax over a query head's scores; `_h`: half-precision output for the matrix instructions; `ink_`: with Inkling's sink (and position bias), `w`: a sliding window |
+| `attn_soft.comp` | `attn_soft`, `attn_soft_h`, `attn_soft_mask`; `ink_soft`, `ink_soft_h`, `ink_wsoft` | Softmax over a query head's scores; `_h`: half-precision output for the matrix instructions; `_mask`: only the positions Qwen 4's indexer chose; `ink_`: with Inkling's sink (and position bias), `w`: a sliding window |
 | `attn_vsum.comp` | `attn_vsum`, `attn_vsum1`, `ink_wvsum`, `ink_wvsum1`, each also `_kv8` | Weighted sum of cached values, a page of positions per workgroup |
 | `attn_combine.comp` | `attn_combine`, `attn_combine_h` | Adds the pages' partial sums, applies the gate |
 | `attn_score_w.comp` | `attn_score_w`, `_kv8`, `_ring` | Scores of a batch of queries on the matrix instructions; `_ring`: a sliding-window cache |
@@ -56,7 +56,7 @@ quantiser), and, for `matvec_q.comp`, `matvec_acc.glsl` and `matvec_formats.glsl
 | `dn_prep.comp` | `dn_prep` | Convolution over the last projections and normalisation of queries and keys |
 | `dn_hist.comp` | `dn_hist` | Keeps the last projections for the next batch's convolution |
 | `dn_step.comp` | `dn_step` | State update and read-out for a batch, the state in registers |
-| `dn_norm.comp` | `dn_norm` | Normalisation and gate of the read-out, all tokens at once |
+| `dn_norm.comp` | `dn_norm` | Normalisation and gate of the read-out (SiLU, or Qwen 4's sigmoid), all tokens at once |
 | `dn_update.comp` | `dn_update` | The first version, state in memory (heads that are not 128 wide, and `GFX_DN_OLD`) |
 
 ## Inkling
@@ -71,10 +71,22 @@ quantiser), and, for `matvec_q.comp`, `matvec_acc.glsl` and `matvec_formats.glsl
 | `ink_table.comp` | `ink_table` | The position bias by distance for the tokens of a batch |
 | `ink_score.comp` | `ink_score`, `ink_wscore`, each also `_kv8` | Scores with the position bias; `w`: a sliding window |
 | `ink_wsoft_h.comp` | `ink_wsoft_h` | Softmax of the window layers for a batch on the matrix instructions |
-| `ink_route.comp` | `ink_route` | Expert routing: the router's logits and the choice of experts |
+| `ink_route.comp` | `ink_route` | Expert routing: the router's logits and the choice of experts (Inkling's sigmoid, or Qwen 4's softmax) |
 | `ink_group.comp` | `ink_group` | Sorts a batch's (token, expert) pairs by expert and makes the tile lists |
 | `ink_gather.comp` | `ink_gather` | Copies the experts' inputs by place, in half precision |
 | `ink_act.comp` | `ink_act` | The experts' activation for a batch |
+
+## Qwen 4
+
+| File | Kernels | |
+|---|---|---|
+| `q4_hcact.comp` | `q4_hcact` | Stream mixer: the activation of its low-rank product, and the weights a block's output is added back with |
+| `q4_hcmix.comp` | `q4_hcmix` | Stream mixer: a block's input, the gated mean of the normalised streams |
+| `q4_combine.comp` | `q4_combine` | A block's output (or the experts' weighted sum and the shared expert) added back to each stream |
+| `q4_ple_gate.comp` | `q4_ple_gate` | n-gram embedding: the gate of each stream and the normalised gated value |
+| `q4_ple_conv.comp` | `q4_ple_conv` | n-gram embedding: the dilated causal convolution into the streams, and its history |
+| `q4_idx_pool.comp` | `q4_idx_pool` | Sparse attention: the indexer's keys into their cache, and the key of each completed block |
+| `q4_idx_select.comp` | `q4_idx_select` | Sparse attention: scores the blocks for a query and chooses the best (a top-k by the scores' bits) |
 
 ## Measurement
 

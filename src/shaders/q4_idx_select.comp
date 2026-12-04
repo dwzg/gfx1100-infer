@@ -1,0 +1,112 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+// Qwen 4's sparse attention, the choice of blocks (see Qwen4Ref::attention): a query that sees more
+// whole blocks of kp positions than its budget of n_top scores each block's key,
+//   sum over the indexer's heads of max(0, q_h . key) * scale,
+// and takes the n_top best (the lower index first among equals). The result, for attn_soft.comp
+// (MASK): the number of whole blocks it sees, or 0 if it sees every position, then one bit per
+// block. One workgroup per query.
+//
+// The n_top-th largest score is found by its bits (the scores are not negative, so their bits
+// order as they do): four passes over the scores, each counting them by the next 8 bits among
+// those that share the bits found so far.
+#include "common.glsl"
+layout(local_size_x = 256) in;
+layout(binding = 0) readonly buffer BCTL { uint pos; } ctl;
+layout(binding = 1) readonly buffer BQ { float qraw[]; };      // the batch's indexer queries, [token][heads][d]
+layout(binding = 2) readonly buffer BW { float w[]; };         // norm weight, [d]
+layout(binding = 3) readonly buffer BROT { float rot[]; };     // cos, sin per position from pos - kp, [position][rope_dim]
+layout(binding = 4) readonly buffer BP { float pooled[]; };    // block keys, [place / kp][d]
+layout(binding = 5) readonly buffer BPT { uint pt[]; };
+layout(binding = 6) coherent buffer BS { uint scr[]; };        // scores, [token][scr_stride]
+layout(binding = 7) writeonly buffer BSEL { uint sel[]; };     // [token][sel_stride]
+layout(push_constant) uniform PC { uint heads; uint d; uint kp; uint n_top; uint rope_dim; uint page_shift; uint scr_stride; uint sel_stride; float eps; float scale; } pc;
+shared float q[1024];
+shared float rs[8];
+shared uint hist[256];
+shared uint s_prefix, s_need;
+shared uint eqc[256];
+
+uint place(uint p) { return (pt[p >> pc.page_shift] << pc.page_shift) | (p & ((1u << pc.page_shift) - 1u)); }
+
+void main() {
+    uint t = gl_WorkGroupID.x, lid = gl_LocalInvocationID.x, pos = ctl.pos + t, n_vis = (pos + 1u) / pc.kp;
+    uint s0 = t * pc.scr_stride, o0 = t * pc.sel_stride;
+    if (n_vis <= pc.n_top) {
+        if (lid == 0u) sel[o0] = 0u;
+        return;
+    }
+    // the query: each head normalised and rotated
+    uint nq = pc.heads * pc.d;
+    for (uint i = lid; i < nq; i += 256u) q[i] = qraw[t * nq + i];
+    barrier();
+    if (lid < pc.heads) { float ss = 0.0; for (uint i = 0u; i < pc.d; i++) { float x = q[lid * pc.d + i]; ss += x * x; } rs[lid] = inversesqrt(ss / float(pc.d) + pc.eps); }
+    barrier();
+    for (uint i = lid; i < nq; i += 256u) q[i] *= rs[i / pc.d] * w[i % pc.d];
+    barrier();
+    uint half_ = pc.rope_dim / 2u, rb = (t + pc.kp) * pc.rope_dim;
+    for (uint i = lid; i < pc.heads * half_; i += 256u) {
+        uint h = i / half_, j = i % half_, a = h * pc.d + j;
+        float c = rot[rb + 2u * j], s = rot[rb + 2u * j + 1u], x0 = q[a], x1 = q[a + half_];
+        q[a] = x0 * c - x1 * s;
+        q[a + half_] = x0 * s + x1 * c;
+    }
+    barrier();
+    for (uint b = lid; b < n_vis; b += 256u) {
+        uint k0 = place(b * pc.kp) / pc.kp * pc.d;
+        float sc = 0.0;
+        for (uint h = 0u; h < pc.heads; h++) {
+            float dt = 0.0;
+            for (uint i = 0u; i < pc.d; i++) dt += q[h * pc.d + i] * pooled[k0 + i];
+            sc += max(0.0, dt) * pc.scale;
+        }
+        scr[s0 + b] = floatBitsToUint(sc) & 0x7FFFFFFFu;
+    }
+    memoryBarrierBuffer();
+    barrier();
+    // the n_top-th largest score, 8 bits at a time
+    uint prefix = 0u, mask = 0u, need = pc.n_top;
+    for (int shift = 24; shift >= 0; shift -= 8) {
+        hist[lid] = 0u;
+        barrier();
+        for (uint b = lid; b < n_vis; b += 256u) {
+            uint v = scr[s0 + b];
+            if ((v & mask) == prefix) atomicAdd(hist[(v >> uint(shift)) & 255u], 1u);
+        }
+        barrier();
+        if (lid == 0u) {
+            uint above = 0u, bin = 255u;
+            for (;; bin--) {
+                if (above + hist[bin] >= need || bin == 0u) break;
+                above += hist[bin];
+            }
+            s_prefix = prefix | (bin << uint(shift));
+            s_need = need - above;
+        }
+        barrier();
+        prefix = s_prefix;
+        need = s_need;
+        mask |= 255u << uint(shift);
+        barrier();
+    }
+    // `need` of the scores equal to `prefix` are taken, those of the lowest blocks; every higher one is
+    uint n_words = (n_vis + 31u) / 32u, w0 = lid * n_words / 256u, w1 = (lid + 1u) * n_words / 256u, eq = 0u;
+    for (uint b = 32u * w0; b < min(32u * w1, n_vis); b++) eq += scr[s0 + b] == prefix ? 1u : 0u;
+    eqc[lid] = eq;
+    barrier();
+    uint rank = 0u;
+    for (uint k = 0u; k < lid; k++) rank += eqc[k];
+    for (uint wd = w0; wd < w1; wd++) {
+        uint bits = 0u;
+        for (uint j = 0u; j < 32u; j++) {
+            uint b = 32u * wd + j;
+            if (b >= n_vis) break;
+            uint v = scr[s0 + b];
+            bool take = v > prefix;
+            if (v == prefix) { take = rank < need; rank++; }
+            if (take) bits |= 1u << j;
+        }
+        sel[o0 + 1u + wd] = bits;
+    }
+    if (lid == 0u) sel[o0] = n_vis;
+}

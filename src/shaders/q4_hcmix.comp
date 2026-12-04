@@ -1,0 +1,29 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+// Qwen 4's stream mixer, last step: a block's input is the mean over the streams of each
+// normalised stream gated by the sigmoid of its row of the up projection,
+//   out[i] = 1/hc * sum_s xn[s][i] * sigmoid(gate[s][i]),
+// with its sums over blocks of 16. One workgroup per token.
+#include "common.glsl"
+layout(local_size_x = 64) in;
+layout(binding = 0) readonly buffer BX { float xn[]; };       // [token][hc][n]
+layout(binding = 1) readonly buffer BG { float gate[]; };     // [token][hc][n]
+layout(binding = 2) writeonly buffer BO { float o[]; };       // [token][n]
+layout(binding = 3) writeonly buffer BOS { float os[]; };     // [token][n / 16]
+layout(push_constant) uniform PC { uint n; uint hc; } pc;
+
+void main() {
+    uint t = gl_WorkGroupID.x, lid = gl_LocalInvocationID.x, base = t * pc.hc * pc.n;
+    float inv = 1.0 / float(pc.hc);
+    for (uint blk = lid; blk < pc.n / 16u; blk += 64u) {
+        float s = 0.0;
+        for (uint i = 16u * blk; i < 16u * blk + 16u; i++) {
+            float v = 0.0;
+            for (uint k = 0u; k < pc.hc; k++) v += xn[base + k * pc.n + i] * sigmoid(gate[base + k * pc.n + i]);
+            v *= inv;
+            o[t * pc.n + i] = v;
+            s += v;
+        }
+        os[t * (pc.n / 16u) + blk] = s;
+    }
+}
