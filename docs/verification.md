@@ -26,6 +26,7 @@ Mesa's CPU driver and small models. What was checked, and how:
 | Conversation cache with the Inkling engine: continuing, a side request branching off, returning, a second conversation with the same beginning | Processing the same tokens from scratch | Bit-identical logits |
 | Inkling prompt formatting (32 prompts) and reply parsing (6 cases at every piece size) | Its own template run with jinja2; expected blocks | Byte-identical; all pass |
 | Prompt store: a request, a server restart, the same request and a different one | The first run | The restart begins from the stored prefix (415 of 430 tokens), gives the same answer, and the next question reuses it too |
+| Qwen 4 CPU reference on a tiny random model (`tests/test_qwen4.py`): four residual streams, delta-net and sparse attention layers, the n-gram embedding, experts, merged and separate tensors; prompts of 13 to 74 tokens, one across an end-of-text token, and the model split into two files | A NumPy forward pass over the whole sequence, written from llama.cpp's graph (`qwen4exp.cpp` at 74e7f44) | Relative logit error 4e-5 to 1e-4, same top token; the split file bit-identical. The check is not blind: dense attention in place of the block selection gives 0.14, a hash without the end-of-text cut 0.06. Both sides are this project's reading of llama.cpp: neither has met the real model |
 | Claude Code itself: CLI 2.1.332 with its default system prompt and 13 tools (12,453 prompt tokens), asked to read a file and report a value from it; Qwen 3.5 0.8B on the CPU driver | The right answer | Called its Read tool, then answered correctly; the second request reused 12,558 of 12,587 prompt tokens |
 
 ## On the RX 7900 XTX
@@ -112,7 +113,8 @@ Without either (`ctest --test-dir build`, and what GitHub Actions runs on every 
 | Unit tests: the JSON value, the lookup of guesses, the tables of switches and weight formats (`tests/unit.cpp`, 902 checks) | Expected values | CTest, CI |
 | Weight decoders of 13 formats on generated blocks (`tests/make_samples.py`, `tests/test_quant.py --raw`) | `gguf` Python package | CI: bit-identical |
 | Matrix kernels of six formats on the same blocks (`gfxi test-matvec`) | Scalar decoder | CI, on Mesa's CPU Vulkan driver |
-| The unit tests and the decoders again, built with the address and undefined-behaviour sanitizers (`-DGFX_SANITIZE=address,undefined`) | | CI |
+| Qwen 4's CPU reference on a tiny random model, whole and split into two files (`tests/test_qwen4.py`) | NumPy forward pass after llama.cpp's graph | CI: relative logit error under 2e-4 |
+| The unit tests, the decoders and the Qwen 4 test again, built with the address and undefined-behaviour sanitizers (`-DGFX_SANITIZE=address,undefined`) | | CI |
 | Fuzzing of the JSON parser and the GGUF reader, the two parsers of untrusted input (`-DGFX_FUZZ=ON`, `tests/fuzz/`), one minute each | No crash, no sanitizer report | CI |
 
 The first fuzzing of the GGUF reader found two defects, both fixed: a metadata number outside

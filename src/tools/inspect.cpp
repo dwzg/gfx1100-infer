@@ -19,6 +19,7 @@
 #include "core/chat.h"
 #include "core/gguf.h"
 #include "core/inkling.h"
+#include "core/qwen4.h"
 #include "core/lookup.h"
 #include "core/model.h"
 #include "core/quant.h"
@@ -153,6 +154,7 @@ int cmd_plan(int argc, char **argv) {
     GGUF g;
     g.open(argv[0], true);
     if (is_inkling(g)) return plan_inkling(g, vram, reserve);
+    if (is_qwen4(g)) throw std::runtime_error("Qwen 4 has no GPU engine yet, so there is no memory plan for it");
     ModelDesc d = describe_model(g);
     const double GiB = 1073741824.0;
     // Weights that live on the GPU: every matrix the forward pass multiplies by, in its native layout

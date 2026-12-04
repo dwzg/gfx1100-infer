@@ -31,6 +31,7 @@ add_library(gfxcore STATIC
   src/core/json.cpp
   src/core/model.cpp
   src/core/quant.cpp
+  src/core/qwen4.cpp
   src/core/ref.cpp
   src/core/regex.cpp
   src/core/sampler.cpp

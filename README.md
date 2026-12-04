@@ -52,7 +52,8 @@ Two things to know before relying on it:
 ## What it does
 
 - **Models:** Qwen 3.5 / 3.6 / 3.8 (gated delta-net layers and gated attention), Llama-style
-  models (`llama`, `qwen2`, `qwen3`), and Inkling 2 Mini (a looped mixture of experts).
+  models (`llama`, `qwen2`, `qwen3`), and Inkling 2 Mini (a looped mixture of experts). Qwen 4
+  (Qwen4-35B-A3B) runs on the CPU reference only, so far.
 - **Weights:** fourteen quantised GGUF formats in a native GPU layout (Q3_K to Q8_0, the IQ2,
   IQ3 and IQ4 families, Q4_0, NVFP4); the others as half precision.
 - **Prompts** in batches on the card's matrix instructions, **generation** at the rate the

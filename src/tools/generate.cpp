@@ -19,6 +19,7 @@
 #include "core/chat.h"
 #include "core/gguf.h"
 #include "core/inkling.h"
+#include "core/qwen4.h"
 #include "core/lookup.h"
 #include "core/model.h"
 #include "core/quant.h"
@@ -90,12 +91,17 @@ int cmd_run(int argc, char **argv) {
     if ((!save_path.empty() || !load_path.empty()) && device == "cpu") throw std::runtime_error("saved contexts need the GPU path");
     GGUF g;
     g.open(argv[0]);
-    const bool inkling = is_inkling(g);
+    const bool inkling = is_inkling(g), qwen4 = is_qwen4(g);
     ModelDesc desc;
     InklingDesc idesc;
+    Qwen4Desc qdesc;
     if (inkling) {
         idesc = describe_inkling(g);
         desc.name = idesc.name;
+    } else if (qwen4) {
+        qdesc = describe_qwen4(g);
+        desc.name = qdesc.name;
+        if (device != "cpu") throw std::runtime_error("Qwen 4 runs only on the CPU reference so far: add --device cpu");
     } else desc = describe_model(g);
     Tokenizer tok(g);
     if (chat && inkling) {
@@ -115,10 +121,16 @@ int cmd_run(int argc, char **argv) {
     if (n_ctx <= 0) n_ctx = (int)ids.size() + n_predict + 1;
     std::unique_ptr<RefModel> ref;
     std::unique_ptr<InklingRef> iref;
+    std::unique_ptr<Qwen4Ref> qref;
     std::unique_ptr<Device> dev;
     std::unique_ptr<GpuModel> gpu;
     std::function<const std::vector<float> &(const int32_t *, int)> eval;
-    if (inkling && device == "cpu") {
+    if (qwen4) {
+        fprintf(stderr, "[reference CPU path] %s: %d layers (%d attention), %d residual streams, %d of %d experts per token, %d prompt tokens\n",
+                qdesc.name.c_str(), qdesc.n_layer, qdesc.n_attn_layers(), qdesc.n_stream, qdesc.n_expert_used, qdesc.n_expert, (int)ids.size());
+        qref = std::make_unique<Qwen4Ref>(g, qdesc, n_ctx, threads);
+        eval = [&](const int32_t *t, int n) -> const std::vector<float> & { return qref->eval(t, n); };
+    } else if (inkling && device == "cpu") {
         fprintf(stderr, "[reference CPU path] %s: %d layers in %d cache slots (%d attend to everything), %d of %d experts per token, %d prompt tokens\n",
                 idesc.name.c_str(), idesc.n_layer, idesc.n_slots(), idesc.n_full_slots(), idesc.n_expert_used, idesc.n_expert, (int)ids.size());
         iref = std::make_unique<InklingRef>(g, idesc, n_ctx, threads);

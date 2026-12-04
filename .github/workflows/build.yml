@@ -15,7 +15,8 @@ concurrency:
 # The runners have no GPU and no model files. What runs here: the build with both compilers and
 # warnings as errors, every kernel's compilation to SPIR-V, the unit tests, the weight decoders
 # against the gguf package and the kernels against the scalar decoder on generated blocks (on
-# Mesa's CPU Vulkan driver), the same under sanitizers, and a short fuzzing of the two parsers
+# Mesa's CPU Vulkan driver), Qwen 4's CPU reference against a NumPy forward pass of a tiny
+# random model, the same under sanitizers, and a short fuzzing of the two parsers
 # that read untrusted input. The comparisons of whole models against the CPU reference and the
 # speeds are measured on the card (docs/verification.md).
 
@@ -52,6 +53,8 @@ jobs:
           venv/bin/python tests/make_samples.py samples
           raw=(); for f in samples/q_*.bin; do t=${f##*q_}; raw+=(--raw "${t%.bin}:$f"); done
           venv/bin/python tests/test_quant.py build/gfxi "${raw[@]}"
+      - name: Qwen 4 on the CPU reference, against a NumPy forward pass of a tiny random model
+        run: venv/bin/python tests/test_qwen4.py build/gfxi qwen4-test
       - name: Kernels against the scalar decoder, on the CPU driver
         run: |
           for f in samples/q_*.bin; do
@@ -93,6 +96,10 @@ jobs:
           venv/bin/python tests/make_samples.py samples 16
           raw=(); for f in samples/q_*.bin; do t=${f##*q_}; raw+=(--raw "${t%.bin}:$f"); done
           venv/bin/python tests/test_quant.py build/gfxi "${raw[@]}"
+      - name: Qwen 4 on the CPU reference
+        env:
+          ASAN_OPTIONS: detect_leaks=0
+        run: venv/bin/python tests/test_qwen4.py build/gfxi qwen4-test
 
   fuzz:
     runs-on: ubuntu-24.04

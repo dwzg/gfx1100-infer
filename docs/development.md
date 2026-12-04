@@ -4,7 +4,7 @@
 
 ```
 src/core/      no GPU needed: GGUF reader, weight decoders, tokenizer, JSON, model descriptions,
-               the CPU references (ref.cpp, inkling.cpp), sampler, lookup of guesses,
+               the CPU references (ref.cpp, inkling.cpp, qwen4.cpp), sampler, lookup of guesses,
                env.h (the table of GFX_* switches)
 src/vk/        Vulkan: device, memory, pipelines, recorded programs
 src/engine/    the GPU engine
