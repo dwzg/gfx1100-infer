@@ -108,6 +108,8 @@ class GGUF {
     // Throws std::runtime_error with a readable message on malformed input.
     // allow_truncated: accept a file that ends before its tensor data (for example a downloaded
     // header); tensors that are not fully present get data == nullptr.
+    // A model split into parts (<name>-00001-of-0000N.gguf, as llama.cpp's gguf-split writes it)
+    // is opened by its first part; the others are found by name and their tensors added.
     void open(const std::string &path, bool allow_truncated = false);
 
     const MetaValue *find(std::string_view key) const;
@@ -123,14 +125,14 @@ class GGUF {
     std::string architecture;
     uint32_t version = 0;
     uint64_t alignment = 32;
-    uint64_t data_offset = 0;
-    uint64_t file_size = 0;
-    std::vector<std::pair<std::string, MetaValue>> meta;  // in file order
-    std::vector<TensorInfo> tensors;                      // in file order
+    uint64_t data_offset = 0;                             // of the first part
+    uint64_t file_size = 0;                               // all parts together
+    std::vector<std::pair<std::string, MetaValue>> meta;  // in file order (the first part's)
+    std::vector<TensorInfo> tensors;                      // in file order, part after part
 
   private:
-    const uint8_t *map_ = nullptr;
-    size_t map_size_ = 0;
+    void open_part(const std::string &path, bool allow_truncated, bool first);
+    std::vector<std::pair<const uint8_t *, size_t>> maps_;   // one mapping per part
     std::map<std::string, size_t, std::less<>> meta_index_, tensor_index_;
 };
 
