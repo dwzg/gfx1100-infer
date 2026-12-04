@@ -439,16 +439,13 @@ int cmd_test_context(int argc, char **argv) {
         return qwen4 ? std::make_unique<GpuModel>(dev, g, qdesc, n_ctx, kv8, 256ull << 20, 8)
                      : std::make_unique<GpuModel>(dev, g, desc, n_ctx, false, kv8, 256ull << 20, 8);
     };
-    std::unique_ptr<GpuModel> plain_p = make(), cached_p = make();
-    GpuModel &plain = *plain_p, &cached = *cached_p;
-    ContextCache::Options opt;
-    opt.min_gap = 24;
-    opt.leave_gap = 24;
-    opt.max_checkpoints = 2;
-    opt.max_conversations = 3;
-    ContextCache cc(cached, opt);
+    // One engine (two copies of a large model's weights would not fit some machines): first every
+    // prompt from scratch, then the same prompts through the conversation cache.
+    std::unique_ptr<GpuModel> gpu_p = make();
+    GpuModel &gpu = *gpu_p;
     printf("model %s on %s, %s cache, %d pages of %d positions, linear-attention state: %s\n", desc.name.c_str(), dev.caps().name.c_str(),
-           kv8 ? "8-bit" : "half-precision", cached.pages_total(), cached.page_size(), cached.has_recurrent_state() ? "yes" : "no");
+           kv8 ? "8-bit" : "half-precision", gpu.pages_total(), gpu.page_size(), gpu.has_recurrent_state() ? "yes" : "no");
+    fflush(stdout);
 
     auto enc = [&](const std::string &t) { return tok.encode(t, false, true); };
     auto cat = [](std::vector<int32_t> a, const std::vector<int32_t> &b) {
@@ -480,15 +477,50 @@ int cmd_test_context(int argc, char **argv) {
         a_long = cat(a_long, enc("The quick brown fox jumps over the lazy dog, again and again, while the rain keeps falling on the old tin roof. "));
     const int sys_end = (int)sys.size();
 
+    struct Check {
+        const char *what;
+        std::vector<int32_t> prompt;
+        int min_reuse, n_push, max_reuse;
+        std::vector<std::vector<float>> want;   // from scratch: the prompt's logits, then each pushed token's
+    };
+    const bool rec = gpu.has_recurrent_state();
+    int shared = 0;   // what the second conversation has in common with the first, which is still there at the end
+    while (shared < (int)b1.size() && b1[shared] == a1[shared]) shared++;
+    const int any = 1 << 30;
+    std::vector<Check> checks = {
+        {"first conversation", a1, 0, 3, any, {}},
+        {"its next turn (generated text replaced)", a2, sys_end, 2, any, {}},
+        {"side request branching off the last turn", side, sys_end, 2, any, {}},
+        {"the conversation continues without the side request", a3, rec ? sys_end : (int)a2.size() - 1, 2, any, {}},
+        {"second conversation with the same system prompt", b1, sys_end, 2, any, {}},
+        {"unrelated conversation", c1, 0, 2, any, {}},
+        {"back to the first conversation", a3, sys_end, 1, any, {}},
+        {"the same prompt again", a3, rec ? sys_end : (int)a3.size() - 1, 0, any, {}},
+        {"a prompt that needs most of the context", a_long, sys_end, 2, any, {}},
+        {"second conversation after being crowded out", b1, 0, 1, rec ? sys_end : shared, {}},
+    };
+    auto top = [](const std::vector<float> &l) { return (int32_t)(std::max_element(l.begin(), l.end()) - l.begin()); };
+    for (Check &c : checks) {
+        gpu.reset();
+        c.want.push_back(gpu.eval(c.prompt.data(), (int)c.prompt.size()));
+        for (int i = 0; i < c.n_push; i++) {
+            int32_t t = top(c.want.back());
+            c.want.push_back(gpu.eval(&t, 1));
+        }
+    }
+    gpu.reset();
+    ContextCache::Options opt;
+    opt.min_gap = 24;
+    opt.leave_gap = 24;
+    opt.max_checkpoints = 2;
+    opt.max_conversations = 3;
+    ContextCache cc(gpu, opt);
     int failed = 0;
-    auto check = [&](const char *what, const std::vector<int32_t> &prompt, int expect_min_reuse, int n_push, int expect_max_reuse = 1 << 30) {
-        ContextCache::Result r = cc.prepare(prompt, {sys_end});
-        std::vector<float> got = cc.logits();
-        plain.reset();
-        std::vector<float> want = plain.eval(prompt.data(), (int)prompt.size());
+    for (const Check &c : checks) {
+        ContextCache::Result r = cc.prepare(c.prompt, {sys_end});
         double worst = 0;
         bool same_top = true;
-        auto compare = [&] {
+        auto compare = [&](const std::vector<float> &got, const std::vector<float> &want) {
             double num = 0, den = 0;
             for (size_t i = 0; i < want.size(); i++) {
                 double d = (double)got[i] - want[i];
@@ -496,35 +528,19 @@ int cmd_test_context(int argc, char **argv) {
                 den += (double)want[i] * want[i];
             }
             worst = std::max(worst, std::sqrt(num / std::max(den, 1e-30)));
-            same_top &= std::max_element(got.begin(), got.end()) - got.begin() == std::max_element(want.begin(), want.end()) - want.begin();
+            same_top &= top(got) == top(want);
         };
-        compare();
-        for (int i = 0; i < n_push; i++) {
-            int32_t t = (int32_t)(std::max_element(want.begin(), want.end()) - want.begin());
-            if (!cc.push(t)) throw std::runtime_error("push failed");
-            got = cc.logits();
-            want = plain.eval(&t, 1);
-            compare();
+        compare(cc.logits(), c.want[0]);
+        for (int i = 0; i < c.n_push; i++) {
+            if (!cc.push(top(c.want[i]))) throw std::runtime_error("push failed");
+            compare(cc.logits(), c.want[i + 1]);
         }
-        const bool ok =
-            worst <= tol && same_top && r.reused >= expect_min_reuse && r.reused <= expect_max_reuse && r.reused + r.evaluated == (int)prompt.size();
-        printf("  %-52s %4zu tokens, %4d reused, %4d processed, error %.1e  %s   [%s, %d checkpoints]\n", what, prompt.size(), r.reused, r.evaluated, worst,
+        const bool ok = worst <= tol && same_top && r.reused >= c.min_reuse && r.reused <= c.max_reuse && r.reused + r.evaluated == (int)c.prompt.size();
+        printf("  %-52s %4zu tokens, %4d reused, %4d processed, error %.1e  %s   [%s, %d checkpoints]\n", c.what, c.prompt.size(), r.reused, r.evaluated, worst,
                ok ? "ok" : "FAILED", cc.summary().c_str(), cc.checkpoints());
+        fflush(stdout);
         failed += !ok;
-    };
-    const bool rec = cached.has_recurrent_state();
-    check("first conversation", a1, 0, 3);
-    check("its next turn (generated text replaced)", a2, sys_end, 2);
-    check("side request branching off the last turn", side, sys_end, 2);
-    check("the conversation continues without the side request", a3, rec ? sys_end : (int)a2.size() - 1, 2);
-    check("second conversation with the same system prompt", b1, sys_end, 2);
-    check("unrelated conversation", c1, 0, 2);
-    check("back to the first conversation", a3, sys_end, 1);
-    check("the same prompt again", a3, rec ? sys_end : (int)a3.size() - 1, 0);
-    check("a prompt that needs most of the context", a_long, sys_end, 2);
-    int shared = 0;   // what it has in common with the conversation that is still there
-    while (shared < (int)b1.size() && b1[shared] == a1[shared]) shared++;
-    check("second conversation after being crowded out", b1, 0, 1, rec ? sys_end : shared);
+    }
     printf("%s\n", failed ? "FAIL" : "PASS");
     return failed ? 1 : 0;
 }
