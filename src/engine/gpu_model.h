@@ -39,8 +39,9 @@ class GpuModel {
     static uint64_t bytes_per_token(const Qwen4Desc &d, bool kv8);
     // The experts the last token used, per cache slot (Inkling; for tests).
     std::vector<std::vector<int>> last_experts();
-    // Inkling, for tests: keep the experts every token of a batch is given in every cache slot
-    // (set before the first eval), and read them for token `token` of the last batch.
+    // Inkling and Qwen 4, for tests: keep the experts every token of a batch is given in every
+    // cache slot (Qwen 4: layer; set before the first eval), and read them for token `token` of
+    // the last batch.
     void trace_experts(bool on);
     std::vector<std::vector<int>> experts_of(int token);
     int batch() const { return batch_; }
@@ -206,8 +207,14 @@ class GpuModel {
     void dispatch_wmma(Program &p, const Matrix &m, size_t chunk, uint32_t row0, const Buffer &xh, const Buffer &y, uint32_t n_tokens, bool may_split = false);
     void to_half(Program &p, const Vec &x, uint64_t row, uint64_t tokens);
     std::vector<const Matrix *> ink_matrices() const;
+    std::vector<const Matrix *> q4_matrices() const;   // a Qwen 4 model's own matrices, for verify_wmma
     std::vector<Buffer> ink_guess_state() const;   // what eval_guess keeps a copy of for an Inkling model
     void verify_xw();   // the on-device check of the experts' matrix-instruction kernels
+    bool xw_check(const struct PackFormat *fmt, const Buffer &w, const Buffer &scale, uint32_t n_in, uint32_t rows, uint32_t expert, uint32_t used,
+                  uint32_t seed, double *diff);
+    void q4_verify_xw();
+    void q4_trace_experts(bool on);
+    std::vector<std::vector<int>> q4_experts_of(int token);
     bool ink_guess_keep();   // sets up what a guess's pass keeps for ink_guess_fix; false: wrong guesses are run again
     void ink_guess_fix(int kept, const Buffer &shadow);   // an Inkling model's matrices for verify_wmma
     void verify_wmma();
@@ -288,6 +295,7 @@ class GpuModel {
     ModelDesc d_;
     int n_ctx_;
     bool force_fp16_ = false, kv8_ = false;
+    bool half_native_ = false;   // F16 and BF16 matrices in the layout of the quantised formats (pack_format_half), so that they get those kernels
     std::vector<Layer> layers_;
     Buffer output_norm_;
     Matrix output_;

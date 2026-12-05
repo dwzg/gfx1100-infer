@@ -44,8 +44,10 @@ namespace gfx {
     X(PAGE_REVERSE,      "testing",  "hand cache pages out from the top") \
     X(NO_VERIFY,         "testing",  "skip the check of uploaded weights and of the matrix-instruction kernels at start-up") \
     X(INK_NO_XW,         "fallback", "Inkling: expert products on the portable tile kernels") \
-    X(INK_XW_MIN,        "tuning",   "Inkling: tiles of 16 pairs from which an expert takes the matrix instructions (default 2)") \
+    X(INK_XW_MIN,        "tuning",   "Inkling, Qwen 4: tiles of 16 pairs from which an expert takes the matrix instructions (default 2)") \
     X(INK_XW_NOPAD,      "fallback", "Inkling: leftover pairs of an expert on the portable kernels instead of a padded tile") \
+    X(Q4_NO_GROUP,       "fallback", "Qwen 4: a batch's expert products one (token, expert) pair at a time") \
+    X(Q4_NO_XW,          "fallback", "Qwen 4: expert products on the portable tile kernels") \
     X(INK_NO_FULL_WMMA,  "fallback", "Inkling: full-context layers' batch attention on the portable kernels") \
     X(INK_NO_ATTN_WMMA,  "fallback", "Inkling: window layers' batch attention on the portable kernels") \
     X(INK_TABLE_OLD,     "fallback", "Inkling: position-bias tables computed in the prepare kernel") \

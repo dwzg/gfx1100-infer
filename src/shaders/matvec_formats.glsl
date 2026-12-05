@@ -288,6 +288,15 @@ void superblock(uint xb, uint p_lo, uint p_hi) {
         acc_end(g_tot, db, a); acc_bias32(g_tot, db, sx + 2u * blk);
     }
 }
+#elif defined(FMT_FP16)
+#define SB 64u
+#define NW 32u
+// Half-precision weights, two to a word: nothing to decode.
+void superblock(uint xb, uint p_lo, uint p_hi) {
+    ACC a = acc_begin(1.0, 0.0);
+    for (uint k = 0u; k < 16u; k++) acc_mul4(a, vec4(unpackHalf2x16(LW(2u * k)), unpackHalf2x16(LW(2u * k + 1u))), xb + 4u * k);
+    acc_end(g_tot, 1.0, a);
+}
 #elif defined(FMT_NVFP4)
 #define SB 64u
 #define NW 9u

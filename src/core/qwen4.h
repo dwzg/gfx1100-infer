@@ -119,6 +119,19 @@ class Qwen4Ref {
     const std::vector<float> &eval(const int32_t *tokens, int n);
     // The experts the last token used, per layer.
     const std::vector<std::vector<int>> &last_experts() const { return experts_; }
+    // The next token takes these experts in each layer instead of choosing its own (weighted as
+    // the router weights them): for comparing with an engine whose choice near a tie came out
+    // the other way, after which the two would no longer compute the same thing.
+    void force_experts(std::vector<std::vector<int>> per_layer) { forced_ = std::move(per_layer); }
+    // The smallest margin by which an expert was chosen over the best one left out (in the
+    // router's probability), since the last call, and the layer it was in.
+    float take_closest_gap(int *layer) {
+        const float g = gap_;
+        if (layer) *layer = gap_layer_;
+        gap_ = 1e30f;
+        gap_layer_ = -1;
+        return g;
+    }
 
   private:
     using Vec = std::vector<float>;
@@ -143,7 +156,9 @@ class Qwen4Ref {
     std::vector<Vec> dn_state_, dn_conv_;                   // per recurrent layer
     Vec ple_hist_;                                          // [(ple_conv - 1) * ple_ngram][n_embd * n_stream], oldest first
     std::vector<int32_t> tokens_;                           // the text so far
-    std::vector<std::vector<int>> experts_;
+    std::vector<std::vector<int>> experts_, forced_;
+    float gap_ = 1e30f;
+    int gap_layer_ = -1;
     Vec res_, logits_;                                      // res_: [n_stream][n_embd]
 };
 

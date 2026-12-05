@@ -18,6 +18,10 @@ const PackFormat k_formats[] = {
     {T_IQ2_XS, "matvec_iq2_xs", 256, 19, 1, true}, {T_IQ2_XXS, "matvec_iq2_xxs", 256, 17, 1, true},
 };
 
+// Half-precision matrices as a format of this family: 64 columns per super-block, two weights to a
+// word. BF16 weights are converted (exact unless outside the range of half precision).
+const PackFormat k_half_formats[] = {{T_F16, "matvec_fp16", 64, 32, 64, false}, {T_BF16, "matvec_fp16", 64, 32, 64, false}};
+
 inline void words(uint32_t *dst, const uint8_t *src, size_t nbytes) {
     // Little-endian bytes -> words; a trailing partial word is zero padded.
     size_t full = nbytes / 4;
@@ -86,6 +90,17 @@ void pack_superblock(const PackFormat &f, const uint8_t *b, uint32_t *w) {
             memcpy(w + 1, b + 2, f.type == T_IQ2_XS ? 72 : 64);
             break;
         }
+        case T_F16: memcpy(w, b, 128); break;
+        case T_BF16: {
+            uint16_t h[64];
+            for (int i = 0; i < 64; i++) {
+                uint16_t v;
+                memcpy(&v, b + 2 * i, 2);
+                h[i] = fp32_to_fp16(bf16_to_fp32(v));
+            }
+            memcpy(w, h, 128);
+            break;
+        }
         case T_Q8_0: {  // two blocks of (d, qs[32]); values are stored biased by 128 (unsigned)
             uint16_t d0, d1;
             memcpy(&d0, b, 2);
@@ -102,6 +117,12 @@ void pack_superblock(const PackFormat &f, const uint8_t *b, uint32_t *w) {
 
 const PackFormat *pack_format(uint32_t type) {
     for (const PackFormat &f : k_formats)
+        if (f.type == type) return &f;
+    return nullptr;
+}
+
+const PackFormat *pack_format_half(uint32_t type) {
+    for (const PackFormat &f : k_half_formats)
         if (f.type == type) return &f;
     return nullptr;
 }

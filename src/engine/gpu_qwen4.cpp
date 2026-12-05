@@ -28,6 +28,9 @@ struct PcExpert {
     uint32_t n_sb, stride, n_rows, row0, flags, used, x_stride, xs_stride;
     float p0 = 0, p1 = 0;
 };
+struct PcXw {
+    uint32_t n_sb, stride, n_rows, row0, flags, n_tokens, x_stride, xs_stride, y_stride, seg_ch = 0, seg_stride = 0;
+};   // as the matrix-instruction kernel's (matvec_q.comp, WMMA)
 
 // Rows [r0, r0 + n) of a matrix, as a tensor of its own.
 TensorInfo rows_of(const TensorInfo *t, uint64_t r0, uint64_t n, const char *what) {
@@ -61,10 +64,24 @@ Stacked stack_rows(const TensorInfo *a, const TensorInfo *b) {
     s.t.nelems = a->nelems + b->nelems;
     return s;
 }
+// A matrix with zero rows appended, up to `rows` of them.
+Stacked pad_rows(const TensorInfo &t, uint64_t rows) {
+    const uint64_t row_bytes = t.nbytes / t.dim(1);
+    Stacked s;
+    s.bytes.assign(rows * row_bytes, 0);
+    memcpy(s.bytes.data(), t.data, t.nbytes);
+    s.t = t;
+    s.t.dims = {t.dim(0), rows};
+    s.t.data = s.bytes.data();
+    s.t.nbytes = s.bytes.size();
+    s.t.nelems = rows * t.dim(0);
+    return s;
+}
 }  // namespace
 
-// A stream mixer: the per-stream norm, the low-rank product (down rows, then the inject rows) and
-// the up projection.
+// A stream mixer: the per-stream norm, the low-rank product (down rows, then the inject rows, then
+// zero rows up to a multiple of 16, which the matrix-instruction kernels need) and the up
+// projection.
 struct GpuModel::Q4Mix {
     Buffer norm;
     Matrix down, up;
@@ -98,6 +115,17 @@ struct GpuModel::Q4 {
     Vec xn, hact, emb;          // the streams normalised; the mixer's activation; the n-gram rows
     Buffer lo, gate, inj;       // the mixer's low-rank product, up projection and inject weights
     Buffer ids, wts, eact, eacts, dn;   // the experts: chosen, their weights, activations, results
+    // A batch's (token, expert) pairs sorted by expert (ink_group.comp): the tile lists, the
+    // workgroup counts of the steps that follow, each pair's place and each place's token; the
+    // gate and up products by place; and for the experts on the matrix instructions their inputs
+    // and activations by place, in half precision. The activations and results of a batch are
+    // rows by place as well.
+    Buffer tinfo, xind, qof, tok, xy, xg, eacth;
+    bool trace = false;            // keep every token's experts (trace_experts): ids_host is [layer][token][used]
+    Buffer ids_host;
+    uint64_t trace_stride = 0;
+    std::vector<uint32_t> xw_ok;   // (tensor type, product) pairs whose kernel passed the on-device check: 2 * type + (down ? 1 : 0)
+    uint32_t xw_min = 2;           // tiles of 16 an expert needs in a batch to go to the matrix instructions
     Buffer iq, ik, scr, sel;    // the indexer: queries, keys, scores, choice of blocks
     Buffer pkey, pval, pgated, pnormed;   // the n-gram embedding
     Buffer emb_host, rot;       // host: the n-gram rows; rotations from position pos0 - kp
@@ -159,6 +187,7 @@ GpuModel::GpuModel(Device &dev, const GGUF &g, const Qwen4Desc &desc, int n_ctx,
         (D.n_attn_layers() < D.n_layer && D.dn_head_dim != 128) || D.idx_heads * D.idx_dim > 1024 || D.idx_dim > 512 || D.rope_dim > D.head_dim)
         throw std::runtime_error("Qwen 4 dimensions outside what the GPU kernels were written for");
     dev_.note_uploads(!env(Env::NO_VERIFY));
+    half_native_ = true;
     init_batching(batch, allow_wmma);
     attn_wmma_ = false;   // the sparse attention's mask is applied by the portable kernels only
 
@@ -166,14 +195,20 @@ GpuModel::GpuModel(Device &dev, const GGUF &g, const Qwen4Desc &desc, int n_ctx,
         Q4Mix x;
         x.norm = load_vector(m.norm);
         x.inject = inject;
-        if (m.down_inject) x.down = load_matrix(m.down_inject);
-        else if (inject) {
-            Stacked s = stack_rows(m.down, m.inject);
-            x.down = load_matrix(&s.t);
-        } else x.down = load_matrix(m.down);
-        x.lo_rows = x.down.n_out;
+        const uint32_t lo = r + (inject ? hc : 0), lo_pad = (lo + 15) / 16 * 16;
+        Stacked both;
+        const TensorInfo *down = m.down_inject ? m.down_inject : m.down;
+        if (!m.down_inject && inject) {
+            both = stack_rows(m.down, m.inject);
+            down = &both.t;
+        }
+        if (down->dim(1) != lo) throw std::runtime_error("unexpected stream mixer shape");
+        if (lo_pad != lo) {
+            const Stacked padded = pad_rows(*down, lo_pad);
+            x.down = load_matrix(&padded.t);
+        } else x.down = load_matrix(down);
+        x.lo_rows = lo_pad;
         x.up = load_matrix(m.up);
-        if (x.lo_rows != r + (inject ? hc : 0)) throw std::runtime_error("unexpected stream mixer shape");
         return x;
     };
     // Every expert's matrix in one buffer, in the plane-major layout of its format; with `b`, the
@@ -278,7 +313,8 @@ GpuModel::GpuModel(Device &dev, const GGUF &g, const Qwen4Desc &desc, int n_ctx,
         } else {
             if (ld.wqkv) {
                 const uint64_t q_out = 2ull * nh * hd, kv_out = (uint64_t)nkv * hd;
-                const TensorInfo tq = rows_of(ld.wqkv, 0, q_out, "q"), tk = rows_of(ld.wqkv, q_out, kv_out, "k"), tv = rows_of(ld.wqkv, q_out + kv_out, kv_out, "v");
+                const TensorInfo tq = rows_of(ld.wqkv, 0, q_out, "q"), tk = rows_of(ld.wqkv, q_out, kv_out, "k"),
+                                 tv = rows_of(ld.wqkv, q_out + kv_out, kv_out, "v");
                 l.wq = load_matrix(&tq);
                 l.wk = load_matrix(&tk);
                 l.wv = load_matrix(&tv);
@@ -365,15 +401,33 @@ GpuModel::GpuModel(Device &dev, const GGUF &g, const Qwen4Desc &desc, int n_ctx,
 
     q.res = scratch(B * hcn);
     q.xn = scratch_vec(B * hcn);
-    q.lo = scratch(B * (r + hc));
+    q.lo = scratch(B * ((r + hc + 15) / 16 * 16));
     q.hact = scratch_vec(B * r);
     q.gate = scratch(B * hcn);
     q.inj = scratch(B * hc);
     q.ids = scratch(B * U);
     q.wts = scratch(B * U);
-    q.eact = scratch(B * U * ffe);
-    q.eacts = scratch(B * U * ffe / 16);
-    q.dn = scratch(B * U * n);
+    // A batch's expert products go by tiles of pairs of one expert, and every expert may leave up
+    // to 15 places of its last tile empty.
+    const bool grouped = B > 1 && D.n_expert > 0 && D.n_ff_exp % 64 == 0 && !env(Env::Q4_NO_GROUP);
+    const uint64_t places = grouped ? B * U + 16ull * D.n_expert : B * U;
+    q.eact = scratch(places * ffe);
+    q.eacts = scratch(places * ffe / 16);
+    q.dn = scratch(places * n);
+    if (grouped) {
+        if (B * U > 16384) throw std::runtime_error("batch too large for the expert sort");
+        q.tinfo = scratch(32 * ((B * U + 15) / 16 + 3ull * D.n_expert) + 4 * (B * U / 128 + D.n_expert + 1));
+        q.xind = scratch(64);
+        q.qof = scratch(B * U);
+        q.xy = scratch(places * 2 * ffe);
+        q.tok = scratch(places);
+        if (wmma_ && !wmma_emu_ && B >= 32 && !env(Env::Q4_NO_XW)) {
+            q.xg = dev_.alloc(2ull * places * (n + k_hpad) + 64);
+            dev_.fill_zero(q.xg);
+            q.eacth = dev_.alloc(2ull * places * (ffe + k_hpad) + 64);
+            dev_.fill_zero(q.eacth);
+        }
+    }
     q.rot = dev_.alloc_host(4ull * std::max(2, D.rope_dim) * (B + std::max<uint32_t>(q.kp, 1)));
     if (q.kp) {
         q.n_blocks = (uint32_t)n_ctx_ / q.kp;
@@ -398,8 +452,73 @@ GpuModel::GpuModel(Device &dev, const GGUF &g, const Qwen4Desc &desc, int n_ctx,
     }
     load_mark("init finished");
     if (wmma_) verify_wmma();
+    if (q.xg.valid()) q4_verify_xw();
     load_mark("matrix kernels verified");
     finish_init();
+}
+
+void GpuModel::q4_trace_experts(bool on) {
+    Q4 &q = *q4_;
+    q.trace = on;
+    q.trace_stride = (uint64_t)batch_cap_ * std::max(1, q.d.n_expert_used);
+    if (on && !q.ids_host.valid()) q.ids_host = dev_.alloc_host(4ull * q.d.n_layer * q.trace_stride);
+}
+
+std::vector<std::vector<int>> GpuModel::q4_experts_of(int token) {
+    Q4 &q = *q4_;
+    if (!q.trace) throw std::runtime_error("experts_of needs trace_experts");
+    const uint32_t *ids = (const uint32_t *)q.ids_host.mapped;
+    const int U = q.d.n_expert_used;
+    std::vector<std::vector<int>> per_layer(q.d.n_layer);
+    for (int il = 0; il < q.d.n_layer; il++)
+        if (q.layers[il].router.valid())
+            for (int u = 0; u < U; u++) per_layer[il].push_back((int)ids[il * q.trace_stride + (uint64_t)token * U + u]);
+    return per_layer;
+}
+
+// The experts' products on the matrix instructions, checked on the device before use as
+// Inkling's are (xw_check): expert 0 of one layer of each weight format.
+void GpuModel::q4_verify_xw() {
+    Q4 &q = *q4_;
+    const Qwen4Desc &D = q.d;
+    if (const char *e = env(Env::INK_XW_MIN)) q.xw_min = (uint32_t)std::max(1, atoi(e));
+    std::vector<uint32_t> seen;
+    std::string ok_names, bad_names;
+    for (const Q4::Layer &l : q.layers) {
+        if (!l.router.valid()) continue;
+        for (uint32_t down = 0; down < 2; down++) {
+            const PackFormat *fmt = down ? l.dn_fmt : l.gu_fmt;
+            const uint32_t key = 2 * fmt->type + down;
+            if (std::find(seen.begin(), seen.end(), key) != seen.end()) continue;
+            seen.push_back(key);
+            const uint32_t n_in = down ? D.n_ff_exp : D.n_embd, rows = down ? D.n_embd : 2 * D.n_ff_exp;
+            const std::string name = std::string(type_info(fmt->type)->name) + (down ? " (down)" : " (gate, up)");
+            double diff;
+            const bool ok = xw_check(fmt, down ? l.down : l.gate_up, l.ones, n_in, rows, 0, (uint32_t)D.n_expert_used, 777 + key, &diff);
+            if (env(Env::XW_TRACE)) fprintf(stderr, "[experts on the matrix instructions, %s: relative difference %.2e]\n", name.c_str(), diff);
+            if (ok) {
+                q.xw_ok.push_back(key);
+                ok_names += std::string(ok_names.empty() ? "" : ", ") + name;
+            } else bad_names += std::string(bad_names.empty() ? "" : ", ") + name;
+        }
+    }
+    wmma_report_ += "; experts: " + (ok_names.empty() ? std::string("none") : ok_names);
+    if (!bad_names.empty()) wmma_report_ += " (not: " + bad_names + ")";
+}
+
+std::vector<const GpuModel::Matrix *> GpuModel::q4_matrices() const {
+    std::vector<const Matrix *> all;
+    auto mixer = [&](const Q4Mix &m) {
+        all.push_back(&m.down);
+        all.push_back(&m.up);
+    };
+    for (const Q4::Layer &l : q4_->layers) {
+        mixer(l.attn_mix);
+        mixer(l.ffn_mix);
+        for (const Matrix *m : {&l.idx_q, &l.idx_k, &l.ple_key, &l.ple_value}) all.push_back(m);
+    }
+    mixer(q4_->head);
+    return all;
 }
 
 // The host's part of a batch: the n-gram rows of each token, decoded, and the rotations from
@@ -528,16 +647,8 @@ void GpuModel::record_qwen4(Program &p, uint32_t N, bool no_logits) {
                 struct {
                     uint32_t heads, d, kp, n_top, rope_dim, page_shift, scr_stride, sel_stride;
                     float eps, scale;
-                } ps{(uint32_t)D.idx_heads,
-                     (uint32_t)D.idx_dim,
-                     ql.kp,
-                     (uint32_t)D.idx_top_k / ql.kp,
-                     (uint32_t)D.rope_dim,
-                     page_shift_,
-                     q.scr_stride,
-                     q.sel_stride,
-                     d_.norm_eps,
-                     1.0f / std::sqrt((float)D.idx_dim)};
+                } ps{(uint32_t)D.idx_heads, (uint32_t)D.idx_dim, ql.kp,       (uint32_t)D.idx_top_k / ql.kp,     (uint32_t)D.rope_dim, page_shift_,
+                     q.scr_stride,          q.sel_stride,        d_.norm_eps, 1.0f / std::sqrt((float)D.idx_dim)};
                 p.dispatch(dev_.pipeline("q4_idx_select"), {R(ctl_), R(q.iq), R(ql.idx_q_norm), R(q.rot), R(ql.pooled), R(pt_), W(q.scr), W(q.sel)}, &ps,
                            sizeof ps, N);
             }
@@ -547,37 +658,88 @@ void GpuModel::record_qwen4(Program &p, uint32_t N, bool no_logits) {
             uint32_t n, hc, used, flags;
         } pb{n, hc, 0, 0};
         p.label("residual");
-        p.dispatch(dev_.pipeline("q4_combine"), {W(q.res), R(a.a), R(q.inj), R(dummy_), R(dummy_), R(dummy_), R(dummy_)}, &pb, sizeof pb, N);
+        p.dispatch(dev_.pipeline("q4_combine"), {W(q.res), R(a.a), R(q.inj), R(dummy_), R(dummy_), R(dummy_), R(dummy_), R(dummy_)}, &pb, sizeof pb, N);
         // The feed-forward: experts and the shared expert, or a dense one.
         q4_mix(pass, q.res, N, ql.ffn_mix, a.h, pass.halves);
         if (!ql.router.valid()) {
             record_swiglu(pass, l);
             p.label("residual");
-            p.dispatch(dev_.pipeline("q4_combine"), {W(q.res), R(a.a), R(q.inj), R(dummy_), R(dummy_), R(dummy_), R(dummy_)}, &pb, sizeof pb, N);
+            p.dispatch(dev_.pipeline("q4_combine"), {W(q.res), R(a.a), R(q.inj), R(dummy_), R(dummy_), R(dummy_), R(dummy_), R(dummy_)}, &pb, sizeof pb, N);
             continue;
         }
         p.label("experts");
         const float scale = D.expert_scale != 0.0f ? D.expert_scale : 1.0f;
         PcRoute pr{ne, U, scale, 2u, n};
         p.dispatch(dev_.pipeline("ink_route"), {R(a.h.v), R(ql.router), R(dummy_), W(q.ids), W(q.wts)}, &pr, sizeof pr, N);
-        {
-            const uint32_t ff = D.n_ff_exp, rows = 2 * ff, stride = (rows + 63) / 64 * 64;
+        if (q.trace) p.copy(q.ids.sub(0, 4ull * N * U), q.ids_host.sub(4ull * il * q.trace_stride, 4ull * N * U));
+        const uint32_t ff = D.n_ff_exp, rows = 2 * ff, stride = (rows + 63) / 64 * 64, dstride = (n + 63) / 64 * 64;
+        const bool grouped = N > 1 && q.tinfo.valid();
+        if (grouped) {
+            // A batch: the pairs are sorted by expert, and each expert's weights are read once for
+            // the tokens that chose it, as Inkling's are (GpuModel::ink_experts). One pair at a
+            // time, the two products were 90 of the 222 ms of a 256-token batch on a 7900 XTX.
+            // The tile lists: of 16 first (at most one per 16 pairs and one more per expert), then of
+            // 8 and of 4 (one per expert each), then the groups of an expert's tiles of 16 that go
+            // to the matrix instructions instead, which decode an expert once per 128 pairs.
+            const uint32_t o8 = 32 * ((N * U + 15) / 16 + ne), o4 = o8 + 32 * ne, ow = o4 + 32 * ne;
+            auto xw_ok = [&](const PackFormat *f, uint32_t down) { return std::find(q.xw_ok.begin(), q.xw_ok.end(), 2 * f->type + down) != q.xw_ok.end(); };
+            const bool xw = pass.halves && q.xg.valid() && xw_ok(ql.gu_fmt, 0) && xw_ok(ql.dn_fmt, 1);
+            struct {
+                uint32_t n_pairs, used, n_expert, gx0, gx1, gx2, o8, o4, ow, wmin, gw0, gw2, gxg, flags;
+            } pg{N * U, U, ne, stride / 64, (ff + 63) / 64, dstride / 64, o8, o4, ow, xw ? q.xw_min : 0xFFFFu, rows / 32, n / 32, ((n + 7) / 8 + 63) / 64, 0u};
+            p.dispatch(dev_.pipeline("ink_group"), {R(q.ids), W(q.tinfo), W(q.xind), W(q.qof), W(q.tok)}, &pg, sizeof pg, 1);
+            const Buffer groups = q.tinfo.sub(4ull * ow, 4ull * 4 * (N * U / 128 + ne + 1));
+            if (xw) {
+                struct {
+                    uint32_t n, stride, n_tokens;
+                } pc{n / 8, (n + k_hpad) / 8, N};
+                p.dispatch_indirect(dev_.pipeline("ink_gather"), {R(a.h.h), R(q.tok), W(q.xg)}, &pc, sizeof pc, q.xind.sub(16ull * 9, 12));
+                PcXw pw{n / ql.gu_fmt->sb_cols, stride, rows, 0, 0, 0, n + k_hpad, 0, rows};
+                p.dispatch_indirect(dev_.pipeline(std::string("xw") + (ql.gu_fmt->kernel + 6), {}, 32),
+                                    {R(ql.gate_up), R(q.xg), R(dummy_), W(q.xy), R(ql.ones), R(table_for(ql.gu_fmt)), R(groups)}, &pw, sizeof pw,
+                                    q.xind.sub(16ull * 7, 12));
+            }
+            const Buffer lists[3] = {q.tinfo.sub(0, 4ull * o8), q.tinfo.sub(4ull * o8, 4ull * 32 * ne), q.tinfo.sub(4ull * o4, 4ull * 32 * ne)};
+            const char *sizes[3] = {"xtile", "xtile8", "xtile4"};
+            PcExpert pe{n / ql.gu_fmt->sb_cols, stride, rows, 0, 0u, U, n, n / 16, 0, 0};
+            for (int c = 0; c < 3; c++)
+                p.dispatch_indirect(dev_.pipeline(std::string(sizes[c]) + (ql.gu_fmt->kernel + 6)),
+                                    {R(ql.gate_up), R(a.h.v), R(a.h.s), W(q.xy), R(ql.ones), R(table_for(ql.gu_fmt)), R(lists[c])}, &pe, sizeof pe,
+                                    q.xind.sub(16ull * c, 12));
+            struct {
+                uint32_t n_ff;
+                float beta, lb;
+                uint32_t h_stride;
+            } pa{ff, 0.0f, 0.0f, xw ? ff + k_hpad : 0u};
+            p.dispatch_indirect(dev_.pipeline("ink_act"), {R(q.xy), W(q.eact), W(q.eacts), W(xw ? q.eacth : dummy_)}, &pa, sizeof pa, q.xind.sub(48, 12));
+            if (xw) {
+                PcXw pw{ff / ql.dn_fmt->sb_cols, dstride, n, 0, 0, 0, ff + k_hpad, 0, n};
+                p.dispatch_indirect(dev_.pipeline(std::string("xw") + (ql.dn_fmt->kernel + 6), {}, 32),
+                                    {R(ql.down), R(q.eacth), R(dummy_), W(q.dn), R(ql.ones), R(table_for(ql.dn_fmt)), R(groups)}, &pw, sizeof pw,
+                                    q.xind.sub(16ull * 8, 12));
+            }
+            PcExpert pd{ff / ql.dn_fmt->sb_cols, dstride, n, 0, 2u, U, ff, ff / 16, 0, 0};
+            for (int c = 0; c < 3; c++)
+                p.dispatch_indirect(dev_.pipeline(std::string(sizes[c]) + (ql.dn_fmt->kernel + 6)),
+                                    {R(ql.down), R(q.eact), R(q.eacts), W(q.dn), R(ql.ones), R(table_for(ql.dn_fmt)), R(lists[c])}, &pd, sizeof pd,
+                                    q.xind.sub(64ull + 16ull * c, 12));
+        } else {
             PcExpert pe{n / ql.gu_fmt->sb_cols, stride, rows, 0, 0u, U, n, n / 16};
             p.dispatch(dev_.pipeline(std::string("expertpair") + (ql.gu_fmt->kernel + 6)),
-                       {R(ql.gate_up), R(a.h.v), R(a.h.s), W(q.eact), R(ql.ones), R(table_for(ql.gu_fmt)), R(q.ids), W(q.eacts)}, &pe, sizeof pe, stride / 64, U,
-                       N);
-            const uint32_t dstride = (n + 63) / 64 * 64;
+                       {R(ql.gate_up), R(a.h.v), R(a.h.s), W(q.eact), R(ql.ones), R(table_for(ql.gu_fmt)), R(q.ids), W(q.eacts)}, &pe, sizeof pe, stride / 64,
+                       U, N);
             PcExpert pd{ff / ql.dn_fmt->sb_cols, dstride, n, 0, 2u, U, ff, ff / 16};
             p.dispatch(dev_.pipeline(std::string("expert") + (ql.dn_fmt->kernel + 6)),
                        {R(ql.down), R(q.eact), R(q.eacts), W(q.dn), R(ql.ones), R(table_for(ql.dn_fmt)), R(q.ids)}, &pd, sizeof pd, dstride / 64, U, N);
         }
         const bool shexp = ql.shexp_gate.valid();
         if (shexp) record_swiglu(pass, l);
-        pb = {n, hc, U, 1u | (shexp ? 6u : 0u)};
+        pb = {n, hc, U, 1u | (shexp ? 6u : 0u) | (grouped ? 8u : 0u)};
         p.label("residual");
         p.dispatch(dev_.pipeline("q4_combine"),
-                   {W(q.res), R(shexp ? a.a : dummy_), R(q.inj), R(q.dn), R(q.wts), R(shexp ? a.h.v : dummy_), R(shexp ? ql.shexp_gate : dummy_)}, &pb, sizeof pb,
-                   N);
+                   {W(q.res), R(shexp ? a.a : dummy_), R(q.inj), R(q.dn), R(q.wts), R(shexp ? a.h.v : dummy_), R(shexp ? ql.shexp_gate : dummy_),
+                    R(grouped ? q.qof : dummy_)},
+                   &pb, sizeof pb, N);
     }
     if (no_logits) flush_sums(p);
     else {

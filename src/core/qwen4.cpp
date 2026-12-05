@@ -687,8 +687,13 @@ void Qwen4Ref::feed_forward(int il, const float *h, float *out) {
     for (float &x : p) x /= sum;
     std::vector<int> order(ne);
     std::iota(order.begin(), order.end(), 0);
-    std::partial_sort(order.begin(), order.begin() + nu, order.end(), [&](int a, int b) { return p[a] > p[b] || (p[a] == p[b] && a < b); });
+    std::partial_sort(order.begin(), order.begin() + std::min(nu + 1, ne), order.end(), [&](int a, int b) { return p[a] > p[b] || (p[a] == p[b] && a < b); });
+    if (nu < ne && p[order[nu - 1]] - p[order[nu]] < gap_) {
+        gap_ = p[order[nu - 1]] - p[order[nu]];
+        gap_layer_ = il;
+    }
     order.resize(nu);
+    if (!forced_.empty() && !forced_[il].empty()) order = forced_[il];
     float wsum = 0;
     for (int e : order) wsum += p[e];
     wsum = std::max(wsum, 6.103515625e-5f);
@@ -744,6 +749,7 @@ void Qwen4Ref::eval_one(int32_t token) {
     }
     tokens_.push_back(token);
     n_past_++;
+    forced_.clear();
 }
 
 const std::vector<float> &Qwen4Ref::eval(const int32_t *tokens, int n) {

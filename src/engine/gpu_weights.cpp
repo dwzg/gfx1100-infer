@@ -56,6 +56,7 @@ GpuModel::Matrix GpuModel::load_matrix(const TensorInfo *w, const TensorInfo *bi
     if (m.n_in % ti->block_elems) throw std::runtime_error("tensor " + w->name + ": rows are not block aligned");
     const uint64_t limit = std::min<uint64_t>(dev_.caps().max_storage_range, 1ull << 30);
     m.fmt = force_fp16_ ? nullptr : pack_format(w->type);
+    if (!m.fmt && half_native_ && !force_fp16_) m.fmt = pack_format_half(w->type);
     if (m.fmt && m.n_in % m.fmt->sb_cols) m.fmt = nullptr;
     if (m.fmt && m.fmt->needs_table) {
         bool have = false;

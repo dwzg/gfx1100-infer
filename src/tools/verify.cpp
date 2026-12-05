@@ -67,7 +67,7 @@ int cmd_compare(int argc, char **argv) {
         else if (a == "--skip") skip = atoi(next());   // start at this position, over an all-zero cache
         else if (a == "--batch") batch = atoi(next());
         else if (a == "--all-experts") all_experts = true;   // Inkling: upload every expert, not only those the reference picked
-        else if (a == "--follow") follow = true;             // Inkling: the reference takes the experts the device chose
+        else if (a == "--follow") follow = true;             // Inkling, Qwen 4: the reference takes the experts the device chose
         else if (a == "--guess") guess = true;               // with --follow: the prompt goes in as guesses (eval_guess), every other one wrong somewhere
         else throw std::runtime_error("unknown option " + a);
     }
@@ -282,8 +282,53 @@ int cmd_compare(int argc, char **argv) {
         steps++;
         return ar;
     };
-    int32_t t = step(ids.data(), (int)ids.size());
-    for (int i = 0; i < n_extra; i++) t = step(&t, 1);
+    int32_t t;
+    if (qwen4 && follow) {
+        // The device first, a batch at a time, then the reference with the experts the device gave
+        // each token: where a choice is near a tie the two otherwise part ways, and what is
+        // compared after that is two different computations.
+        gpu.trace_experts(true);
+        // `quiet`: an intermediate batch of a long prompt, printed only if it is the worst so far.
+        auto judge = [&](const std::vector<float> &lr, const std::vector<float> &lg, bool quiet = false) {
+            double num = 0, den = 0, maxd = 0;
+            for (size_t i = 0; i < lr.size(); i++) {
+                double d = (double)lg[i] - lr[i];
+                num += d * d;
+                den += (double)lr[i] * lr[i];
+                maxd = std::max(maxd, std::fabs(d));
+            }
+            int32_t ar = (int32_t)(std::max_element(lr.begin(), lr.end()) - lr.begin()), ag = (int32_t)(std::max_element(lg.begin(), lg.end()) - lg.begin());
+            double rel = std::sqrt(num / std::max(den, 1e-30));
+            int gl;
+            const float gp = qref->take_closest_gap(&gl);
+            if (!quiet || rel > worst || ar != ag)
+                printf("  step %2d: relative error %.2e, max abs diff %.4f, top token %s; the reference's narrowest expert choice %.1e (layer %d)\n", steps,
+                       rel, maxd, ar == ag ? "same" : "DIFFERENT", gp, gl);
+            worst = std::max(worst, rel);
+            mismatches += ar != ag;
+            steps++;
+            return ar;
+        };
+        const std::vector<float> *lr = nullptr;
+        for (size_t done = 0; done < ids.size();) {
+            const int take = (int)std::min<size_t>(gpu.batch_limit((int)done), ids.size() - done);
+            const std::vector<float> lg = gpu.eval(ids.data() + done, take);
+            for (int i = 0; i < take; i++) {
+                qref->force_experts(gpu.experts_of(i));
+                lr = &qref->eval(&ids[done + i], 1);
+            }
+            done += take;
+            t = judge(*lr, lg, done < ids.size() && ids.size() > 16 * (size_t)take);   // the last token of every batch
+        }
+        for (int i = 0; i < n_extra; i++) {
+            const std::vector<float> lg = gpu.eval(&t, 1);
+            qref->force_experts(gpu.experts_of(0));
+            t = judge(qref->eval(&t, 1), lg);
+        }
+    } else {
+        t = step(ids.data(), (int)ids.size());
+        for (int i = 0; i < n_extra; i++) t = step(&t, 1);
+    }
     bool ok = worst <= tol && mismatches == 0;
     printf("%s: worst relative error %.2e (tolerance %.2e), %d top-token mismatches in %d steps\n", ok ? "PASS" : "FAIL", worst, tol, mismatches, steps);
     return ok ? 0 : 1;
