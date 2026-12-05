@@ -245,11 +245,23 @@ void GpuModel::eval_batch(const int32_t *tokens, int n, bool all_logits, bool no
     const int n_past = seqs_[active_].len;
     if (n_past + n > n_ctx_) throw std::runtime_error("context is full");
     take_pages((uint32_t)n_past, (uint32_t)n);
+    const uint32_t pos0 = (uint32_t)n_past, attn_subs = prep_batch(tokens, n, pos0);
+    if (env(Env::TRACE)) {
+        fprintf(stderr, "[batch of %d at position %u]\n", n, pos0);
+        fflush(stderr);
+    }
+    program(n, all_logits, attn_subs, no_logits, q4_ && q4_dense(pos0, n), q4_ && q4_wide(pos0, n)).run();
+    seqs_[active_].len += n;
+    if (q4_) seqs_[active_].toks.insert(seqs_[active_].toks.end(), tokens, tokens + n);
+}
+
+// What a pass reads from the host for n tokens at position pos0: the embeddings, the rotations,
+// the workgroup counts of the attention kernels (and a Qwen 4 batch's own, q4_fill).
+uint32_t GpuModel::prep_batch(const int32_t *tokens, int n, uint32_t pos0) {
     // Embedding rows are decoded on the CPU; the table never occupies GPU memory unless it is
     // also the output projection.
     const TypeInfo *ti = type_info(d_.tok_embd->type);
     const uint64_t row_bytes = (uint64_t)(d_.n_embd / ti->block_elems) * ti->block_bytes;
-    const uint32_t pos0 = (uint32_t)n_past;
     if (q4_) q4_fill(tokens, n, pos0);
     memcpy(ctl_.mapped, &pos0, 4);
     float *rot = (float *)((char *)ctl_.mapped + k_ctl_header);
@@ -312,13 +324,7 @@ void GpuModel::eval_batch(const int32_t *tokens, int n, bool all_logits, bool no
             memcpy(w, c, sizeof c);
         }
     }
-    if (env(Env::TRACE)) {
-        fprintf(stderr, "[batch of %d at position %u]\n", n, pos0);
-        fflush(stderr);
-    }
-    program(n, all_logits, attn_subs, no_logits, q4_ && q4_dense(pos0, n), q4_ && q4_wide(pos0, n)).run();
-    seqs_[active_].len += n;
-    if (q4_) seqs_[active_].toks.insert(seqs_[active_].toks.end(), tokens, tokens + n);
+    return attn_subs;
 }
 
 int GpuModel::batch_limit(int n_past) const {

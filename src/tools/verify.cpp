@@ -633,6 +633,148 @@ int cmd_test_context(int argc, char **argv) {
 
 // Check guessed tokens (GpuModel::eval_guess) against plain evaluation: a stream of tokens is
 // evaluated one at a time, and again in groups whose guesses are right up to a varying point.
+// Qwen 4's multi-token-prediction block on a text: at every position the block's guess at the
+// token after the next is compared with what the trunk says there once it has seen the next token
+// (a guess is kept when the two agree), and with the text. On the card and in the CPU reference,
+// whose logits must agree; --ref-only: the reference alone.
+int cmd_test_mtp(int argc, char **argv) {
+    if (argc < 1) {
+        fprintf(stderr, "usage: gfxi test-mtp <model.gguf> -p <text | @file> [--from N] [--limit N] [--batch N] [--guess] [--ref-only] [--tol X]\n"
+                        "                     [--logits file] [--device name]\n"
+                        "  --from N: the first N tokens go in as a prompt (in batches of --batch), the comparison starts there\n"
+                        "  --guess: the tokens are evaluated as guesses of two, right and wrong in turn (the block must come out the same)\n"
+                        "  --logits file: the reference's logits of the block at the last position\n");
+        return 2;
+    }
+    std::string text, device, logits_path;
+    int from = 0, limit = 0, batch = 0;
+    bool ref_only = false, guess_mode = false;
+    double tol = 2e-2;
+    for (int i = 1; i < argc; i++) {
+        std::string a = argv[i];
+        if (a == "-p" && i + 1 < argc) text = read_arg_text(argv[++i]);
+        else if (a == "--from" && i + 1 < argc) from = atoi(argv[++i]);
+        else if (a == "--limit" && i + 1 < argc) limit = atoi(argv[++i]);
+        else if (a == "--batch" && i + 1 < argc) batch = atoi(argv[++i]);
+        else if (a == "--tol" && i + 1 < argc) tol = atof(argv[++i]);
+        else if (a == "--device" && i + 1 < argc) device = argv[++i];
+        else if (a == "--ref-only") ref_only = true;
+        else if (a == "--guess") guess_mode = true;
+        else if (a == "--logits" && i + 1 < argc) logits_path = argv[++i];
+        else throw std::runtime_error("unknown option " + a);
+    }
+    GGUF g;
+    g.open(argv[0]);
+    if (!is_qwen4(g)) throw std::runtime_error("test-mtp is for Qwen 4 models");
+    const Qwen4Desc d = describe_qwen4(g);
+    Tokenizer tok(g);
+    std::vector<int32_t> ids = tok.encode(text, true, true);
+    if (limit > 0 && ids.size() > (size_t)limit) ids.resize(limit);
+    if (ids.size() < 3 || (size_t)from + 2 > ids.size()) throw std::runtime_error("the text is too short");
+    Qwen4Ref ref(g, d, (int)ids.size() + 1, (int)std::thread::hardware_concurrency());
+    ref.set_mtp(true);
+    std::unique_ptr<Device> dev;
+    std::unique_ptr<GpuModel> gpu;
+    if (!ref_only) {
+        dev = std::make_unique<Device>(device);
+        gpu = make_engine(*dev, g, ((int)ids.size() + 256) / 256 * 256, false, 0.25, batch, true, true);
+        if (!gpu->has_draft()) throw std::runtime_error("the engine did not load a prediction block");
+    }
+    auto top = [](const float *l, size_t n) { return (int32_t)(std::max_element(l, l + n) - l); };
+    auto rel = [](const float *a, const float *b, size_t n) {
+        double num = 0, den = 0;
+        for (size_t i = 0; i < n; i++) {
+            num += ((double)a[i] - b[i]) * ((double)a[i] - b[i]);
+            den += (double)b[i] * b[i];
+        }
+        return std::sqrt(num / std::max(den, 1e-30));
+    };
+    const size_t nv = (size_t)d.n_vocab;
+    // The reference takes the experts and blocks the card chose, in the trunk and in the block:
+    // near a tie the two choose differently, and then they no longer compute the same thing.
+    if (gpu) gpu->trace_experts(true);
+    for (int p0 = 0; p0 < from;) {
+        const int nb = gpu ? std::min(from - p0, gpu->batch()) : from - p0;
+        if (gpu) gpu->eval(&ids[p0], nb);
+        for (int i = 0; i < nb; i++) {
+            if (gpu) {
+                ref.force_experts(gpu->experts_of(i));
+                ref.force_blocks(gpu->blocks_of(i));
+            }
+            ref.eval(&ids[p0 + i], 1);
+        }
+        p0 += nb;
+    }
+    int n = 0, agree = 0, text_right = 0, trunk_right = 0, tops_differ = 0, round = 0, n_drafts = 0;
+    double worst = 0, worst_trunk = 0, sum = 0;
+    for (size_t p = (size_t)from; p + 1 < ids.size(); p++) {
+        std::vector<float> gd;
+        if (gpu) {
+            const float *l = gpu->draft(ids[p]);
+            gd.assign(l, l + nv);
+            std::vector<int> ex, bl;
+            gpu->draft_choices(ex, bl);
+            ref.force_draft(ex, bl);
+        }
+        const std::vector<float> &rd = ref.draft(ids[p]);   // the block at the token after ids[p]
+        const int32_t guess = top(rd.data(), nv);
+        if (gpu) {
+            const double e = rel(gd.data(), rd.data(), nv);
+            worst = std::max(worst, e);
+            sum += e;
+            n_drafts++;
+            tops_differ += top(gd.data(), nv) != guess;
+        }
+        if (!logits_path.empty() && p + 2 == ids.size()) {
+            FILE *f = fopen(logits_path.c_str(), "wb");
+            if (!f || fwrite(rd.data(), 4, nv, f) != nv) throw std::runtime_error("cannot write " + logits_path);
+            fclose(f);
+        }
+        std::vector<float> gl;
+        int kept = 1;
+        if (gpu && guess_mode && p + 2 < ids.size()) {
+            // A guess of two: the right token after this one, or a wrong one, in turn. The pass
+            // runs the block for both, and a wrong guess is taken back; the drafts that follow
+            // show whether the block's state came out right.
+            const bool right = round++ % 2 == 0;
+            const int32_t group[2] = {ids[p], right ? ids[p + 1] : (int32_t)((ids[p + 1] + 1) % (int32_t)nv)};
+            std::vector<int32_t> out;
+            int k = 0;
+            kept = gpu->eval_guess(group, 2, [&](const float *) { return ids[p + ++k]; }, out);
+            if (kept != (right ? 2 : 1)) throw std::runtime_error("the guess kept " + std::to_string(kept) + " tokens");
+            gl = gpu->logits();
+        } else if (gpu) gl = gpu->eval(&ids[p], 1);
+        const std::vector<float> *rlp = nullptr;
+        for (int i = 0; i < kept; i++) {
+            if (gpu) {
+                ref.force_experts(gpu->experts_of(i));
+                ref.force_blocks(gpu->blocks_of(i));
+            }
+            rlp = &ref.eval(&ids[p + i], 1);
+        }
+        const std::vector<float> &rl = *rlp;
+        const int32_t trunk = top(rl.data(), nv);
+        if (gpu) worst_trunk = std::max(worst_trunk, rel(gl.data(), rl.data(), nv));
+        if (kept == 2) {
+            p++;   // the next position was a right guess: no draft of its own to compare
+            continue;
+        }
+        n++;
+        agree += guess == trunk;
+        text_right += guess == ids[p + 1];
+        trunk_right += trunk == ids[p + 1];
+    }
+    printf("%d positions: the block's guess is the trunk's first choice at %d (%.1f%%), the text's token at %d (%.1f%%); the trunk's is the text's at %d "
+           "(%.1f%%)\n",
+           n, agree, 100.0 * agree / n, text_right, 100.0 * text_right / n, trunk_right, 100.0 * trunk_right / n);
+    if (!gpu) return 0;
+    const bool ok = worst <= tol;
+    printf("%s: the block's logits on the card against the reference at %d positions: worst relative error %.2e, mean %.2e (tolerance %.0e), %d first choices "
+           "differ; the trunk's worst %.2e\n",
+           ok ? "PASS" : "FAIL", n_drafts, worst, sum / std::max(1, n_drafts), tol, tops_differ, worst_trunk);
+    return ok ? 0 : 1;
+}
+
 // The logits given for every token, and the engine's state afterwards (seen through the tokens
 // that follow), must agree.
 int cmd_test_guess(int argc, char **argv) {

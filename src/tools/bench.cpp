@@ -49,6 +49,7 @@ int cmd_bench(int argc, char **argv) {
     bool blocks = false;
     bool kv8 = false, no_wmma = false, profile = false, wmma_sweep = false, shapes = false, each_logits = false;
     int guess = 0;
+    bool mtp = false;
     for (int i = 0; i < argc; i++) {
         std::string a = argv[i];
         auto next = [&]() -> const char * {
@@ -68,6 +69,7 @@ int cmd_bench(int argc, char **argv) {
         else if (a == "--shapes") shapes = true;
         else if (a == "--each-logits") each_logits = true;
         else if (a == "--guess" && i + 1 < argc) guess = atoi(argv[++i]);   // the time of a guess of N tokens (eval_guess), all right and wrong from the second
+        else if (a == "--mtp") mtp = true;   // Qwen 4: with the model's prediction block loaded, which every pass then runs too
         else if (a == "--blocks") blocks = true;   // Qwen 4: how far the queries of the last batch agree on the blocks they attend to
         else if (a == "--ctx") n_ctx_opt = atoi(next());
         else if (a == "--skip") skip = atoi(next());
@@ -82,7 +84,7 @@ int cmd_bench(int argc, char **argv) {
         g.open(model);
         int n_ctx = n_ctx_opt > 0 ? n_ctx_opt : skip + 4 * n_tokens + 2 * batch + 64;
         auto t0 = std::chrono::steady_clock::now();
-        std::unique_ptr<GpuModel> engine = make_engine(dev, g, n_ctx, kv8, 0.25, batch, !no_wmma);
+        std::unique_ptr<GpuModel> engine = make_engine(dev, g, n_ctx, kv8, 0.25, batch, !no_wmma, mtp);
         GpuModel &gpu = *engine;
         printf("%s: loaded in %.1f s, weights %.2f GiB, %zu dispatches and %zu sync points per token\n", g.get_str("general.name").c_str(), seconds_since(t0),
                gpu.weight_bytes() / 1073741824.0, gpu.dispatches_per_token(), gpu.barriers_per_token());
@@ -173,7 +175,6 @@ int cmd_bench(int argc, char **argv) {
                     auto t1 = std::chrono::steady_clock::now();
                     const int kept = gpu.eval_guess(&toks[j], guess, [&](const float *) { return wrong ? (toks[j + 1] + 1) % nv : toks[j + ++k]; }, out);
                     if (r >= 0) sum += seconds_since(t1);
-                    if (getenv("GUESS_DBG")) printf("%.2f ", seconds_since(t1) * 1e3);
                     if (kept != (wrong ? 1 : guess)) throw std::runtime_error("the guess kept " + std::to_string(kept) + " tokens");
                 }
                 printf("a guess of %d tokens, %s: %.2f ms\n", guess, wrong ? "wrong from the second" : "all right", sum / rounds * 1e3);

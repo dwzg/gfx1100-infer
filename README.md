@@ -66,7 +66,8 @@ Two things to know before relying on it:
   IQ3 and IQ4 families, Q4_0, NVFP4); the others as half precision.
 - **Prompts** in batches on the card's matrix instructions, **generation** at the rate the
   card's memory allows, and **speculative decoding by lookup**: where a reply repeats text
-  from its context, up to 16 tokens are guessed and checked in one pass.
+  from its context, up to 16 tokens are guessed and checked in one pass. Qwen 4 can guess
+  with its own multi-token-prediction block as well (`--mtp`: 190 to 220 tok/s instead of 164).
 - **Long contexts:** a half-precision or 8-bit attention cache, sized automatically
   (`--ctx max`: over 200,000 tokens for the 27B model with the 8-bit cache), saved to and
   restored from disk, and shared between conversations in the server.

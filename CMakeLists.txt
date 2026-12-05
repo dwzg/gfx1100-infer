@@ -124,6 +124,7 @@ gfx_shader(dn_hist dn_hist.comp)
 
 # Qwen 4
 gfx_shader(q4_hcact q4_hcact.comp)
+gfx_shader(q4_mtp_in q4_mtp_in.comp)
 gfx_shader(q4_hcmix q4_hcmix.comp)
 gfx_shader(q4_combine q4_combine.comp)
 gfx_shader(q4_resnorm q4_resnorm.comp)

@@ -16,8 +16,12 @@
 //   - The feed-forward is a mixture of experts (8 of 256) plus one shared expert.
 // The delta-net layers are those of Qwen 3.5 with a sigmoid instead of SiLU on the output gate.
 //
-// What this does not cover: the multi-token-prediction block at the end of the file (skipped), and
-// images.
+// The file ends with a multi-token-prediction block: one more attention layer with weights and
+// caches of its own, which reads the next token's embedding together with the streams the trunk
+// left behind at the token before, and predicts the token after the next. It is a guess, checked
+// by the trunk (speculative decoding); see Qwen4Ref::draft.
+//
+// What this does not cover: images.
 #pragma once
 #include <cstdint>
 #include <memory>
@@ -90,6 +94,12 @@ struct Qwen4Desc {
     const TensorInfo *tok_embd = nullptr, *output = nullptr, *ple_table = nullptr;
     Qwen4Mixer head_mix;
     std::vector<Qwen4Layer> layers;
+    // The multi-token-prediction block (blk.<n_layer>), if the file has one: its layer, its own
+    // output mixer, the norms of its two inputs and the projection of the pair to a stream.
+    bool has_mtp = false;
+    Qwen4Layer mtp;
+    Qwen4Mixer mtp_head_mix;
+    const TensorInfo *mtp_eh_proj = nullptr, *mtp_enorm = nullptr, *mtp_hnorm = nullptr;
 
     int n_attn_layers() const {
         int n = 0;
@@ -117,6 +127,17 @@ class Qwen4Ref {
     int n_past() const { return n_past_; }
     int n_ctx() const { return n_ctx_; }
     const std::vector<float> &eval(const int32_t *tokens, int n);
+    // The multi-token-prediction block. After set_mtp(true) (before the first token) it is run
+    // for every position, which its attention needs. draft(next): `next` is the token that
+    // follows what has been evaluated (and must be evaluated next); returns the block's logits
+    // for the token after it.
+    void set_mtp(bool on);
+    const std::vector<float> &draft(int32_t next);
+    // The next draft() takes these experts and blocks in the block's layer (see force_experts).
+    void force_draft(std::vector<int> experts, std::vector<int> blocks) {
+        forced_mtp_ = std::move(experts);
+        forced_mtp_blocks_ = std::move(blocks);
+    }
     // The experts the last token used, per layer.
     const std::vector<std::vector<int>> &last_experts() const { return experts_; }
     // The next token takes these experts in each layer instead of choosing its own (weighted as
@@ -155,6 +176,12 @@ class Qwen4Ref {
     void linear_attention(int il, int slot, const float *h, float *out);
     void feed_forward(int il, const float *h, float *out);
     void eval_one(int32_t token);
+    void mtp_step(int32_t token);
+    const Qwen4Layer &layer(int il) const { return il < d_.n_layer ? d_.layers[il] : d_.mtp; }
+    const std::vector<int> &forced_of(int il) const { return il == d_.n_layer ? forced_mtp_ : (size_t)il < forced_.size() ? forced_[il] : none_; }
+    const std::vector<int> &forced_blocks_of(int il) const {
+        return il == d_.n_layer ? forced_mtp_blocks_ : (size_t)il < forced_blocks_.size() ? forced_blocks_[il] : none_;
+    }
 
     Qwen4Desc d_;
     int n_ctx_, n_past_ = 0;
@@ -172,6 +199,10 @@ class Qwen4Ref {
     float gap_ = 1e30f;
     int gap_layer_ = -1;
     Vec res_, logits_;                                      // res_: [n_stream][n_embd]
+    bool mtp_ = false;
+    std::vector<int> forced_mtp_, forced_mtp_blocks_, none_;
+    int mtp_past_ = 0;                                      // positions the prediction block has seen
+    Vec mtp_res_, mtp_logits_;
 };
 
 }  // namespace gfx

@@ -273,7 +273,7 @@ void GpuModel::save_state(const std::string &path, const std::vector<int32_t> &t
     h.version = 2;
     h.kv8 = kv8_;
     h.n_layer = d_.n_layer;
-    h.n_attn = d_.n_attn_layers();
+    h.n_attn = d_.n_attn_layers() + (mtp_ ? 1 : 0);   // with Qwen 4's prediction block: its cache too
     h.head_dim = d_.head_dim;
     h.n_head_kv = d_.n_head_kv;
     h.kv_words = kv_words_;
@@ -311,7 +311,8 @@ std::vector<int32_t> GpuModel::saved_tokens(const std::string &path) const {
     std::vector<int32_t> tokens;
     const bool ok = fread(&h, 1, sizeof h, f) == sizeof h && !memcmp(h.magic, k_state_magic, 8) && h.version == 2 && h.model_bytes == g_.file_size &&
                     h.n_layer == (uint32_t)d_.n_layer && h.head_dim == (uint32_t)d_.head_dim && h.n_embd == (uint32_t)d_.n_embd &&
-                    h.n_vocab == (uint32_t)d_.n_vocab && h.kv8 == (uint32_t)kv8_ && h.kv_words == kv_words_ && (int)h.n_past < n_ctx_ && h.n_tokens == h.n_past;
+                    h.n_vocab == (uint32_t)d_.n_vocab && h.kv8 == (uint32_t)kv8_ && h.kv_words == kv_words_ && (int)h.n_past < n_ctx_ &&
+                    h.n_tokens == h.n_past && h.n_attn == (uint32_t)(d_.n_attn_layers() + (mtp_ ? 1 : 0));
     if (ok) {
         tokens.resize(h.n_tokens);
         if (fread(tokens.data(), 4, tokens.size(), f) != tokens.size()) tokens.clear();
@@ -328,6 +329,9 @@ std::vector<int32_t> GpuModel::load_state(const std::string &path) {
     if (h.model_bytes != g_.file_size || h.n_layer != (uint32_t)d_.n_layer || h.head_dim != (uint32_t)d_.head_dim || h.n_head_kv != (uint32_t)d_.n_head_kv ||
         h.n_embd != (uint32_t)d_.n_embd || h.n_vocab != (uint32_t)d_.n_vocab)
         throw std::runtime_error("the saved context was made with a different model");
+    if (h.n_attn != (uint32_t)(d_.n_attn_layers() + (mtp_ ? 1 : 0)))
+        throw std::runtime_error("the saved context was made with the model's prediction block " + std::string(mtp_ ? "off" : "on") +
+                                 " (--mtp); run the same way");
     if (h.kv8 != (uint32_t)kv8_ || h.kv_words != kv_words_)
         throw std::runtime_error(std::string("the saved context uses the ") + (h.kv8 ? "8-bit" : "half-precision") + " cache; run with the same cache type");
     if ((int)h.n_past >= n_ctx_) throw std::runtime_error("the saved context (" + std::to_string(h.n_past) + " tokens) does not fit the current context size");

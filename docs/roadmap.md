@@ -33,7 +33,11 @@ What is open, roughly in the order it would be taken up.
      tokens; [item 27](lab-notes.md#item-27)). Only fewer reads would help: the table on the
      card fits beside the 2-bit file only.
    - Not measured: the other quantisations (`gfxi plan` only), the model behind `gfxi serve` with Claude Code.
-     Not implemented: the multi-token-prediction block.
+   - The multi-token-prediction block gives one guess per step (`--mtp`,
+     [item 29](lab-notes.md#item-29)): +18 to +35% generation. Open: a second guess from the
+     block's own output where the first is nearly always right; guesses in `gfxi chat`;
+     `gfxi plan` with the block; whether it should be on by default where the context that
+     is left is enough.
 2. The wave-64 probe of [item 12](lab-notes.md#item-12) on the multi-query attention kernels of [item 16](lab-notes.md#item-16), now
    that the card stays at stock: they are faster in waves of 64 or with scalar loads and are
    held back as protection for an undervolted card (the portable batched kernels of

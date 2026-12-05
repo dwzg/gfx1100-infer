@@ -27,10 +27,11 @@ struct ServerOptions {
     bool log_prompts = false;         // write every prompt and reply to stderr
     std::string dump_dir;             // if set, every /v1/messages request body is written there (for debugging a client)
     ContextCache::Options cache;
-    int lookup = 4;                   // speculative decoding: guess the next tokens where the last `lookup` repeat something in the context (0: off)
+    bool mtp = false;   // speculative decoding: where lookup has no guess, the first choice of the model's multi-token-prediction block (Qwen 4)
+    int lookup = 4;   // speculative decoding: guess the next tokens where the last `lookup` repeat something in the context (0: off)
 };
 
 // Serves until interrupted (SIGINT / SIGTERM). Returns a process exit code.
 int serve(GpuModel &model, const Tokenizer &tok, const ChatTemplate &tmpl, const ServerOptions &opt);
 
-}  // namespace gfx
+}   // namespace gfx

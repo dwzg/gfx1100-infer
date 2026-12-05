@@ -131,6 +131,16 @@ struct GpuModel::Q4 {
     };
     std::vector<Layer> layers;
     Q4Mix head;
+    // The multi-token-prediction block (GpuModel::draft): its layer, in the two parts every layer
+    // has here; its own output mixer; the projection of its input rows and the weights of the
+    // two norms in front of it. mres: the block's streams, [B][hc][n]; min: its input rows,
+    // [B * hc][2n]; mtp_h: the trunk's streams at the last position evaluated (state).
+    GpuModel::Layer mtp_l;
+    Layer mtp;
+    Q4Mix mtp_head;
+    Matrix mtp_eh;
+    Buffer mtp_enorm, mtp_hnorm, mres, mtp_h;
+    Vec min;
     uint32_t n_blocks = 0, scr_stride = 0, sel_stride = 0, kp = 0;
     // activations (B = batch capacity, n = n_embd, hc = streams)
     Buffer res;                 // the residual streams, [B][hc][n]
@@ -178,11 +188,12 @@ Buffer GpuModel::table_for(const PackFormat *f) {
     return b;
 }
 
-GpuModel::GpuModel(Device &dev, const GGUF &g, const Qwen4Desc &desc, int n_ctx, bool kv8, uint64_t reserve_bytes, int batch, bool allow_wmma)
+GpuModel::GpuModel(Device &dev, const GGUF &g, const Qwen4Desc &desc, int n_ctx, bool kv8, uint64_t reserve_bytes, int batch, bool allow_wmma, bool mtp)
     : dev_(dev), g_(g), n_ctx_(n_ctx), kv8_(kv8) {
     q4_ = std::make_shared<Q4>();
     Q4 &q = *q4_;
     q.d = desc;
+    mtp_ = mtp && desc.has_mtp;
     const Qwen4Desc &D = q.d;
     // The parts of the description the shared code reads.
     d_.arch = Arch::Qwen35;
@@ -322,10 +333,11 @@ GpuModel::GpuModel(Device &dev, const GGUF &g, const Qwen4Desc &desc, int n_ctx,
     layers_.resize(D.n_layer);
     q.layers.resize(D.n_layer);
     const uint32_t S = D.dn_head_dim, HV = D.dn_v_heads, C = D.dn_conv_dim(), hd = D.head_dim, nh = D.n_head, nkv = D.n_head_kv;
-    for (int il = 0; il < D.n_layer; il++) {
-        const Qwen4Layer &ld = D.layers[il];
-        Layer &l = layers_[il];
-        Q4::Layer &ql = q.layers[il];
+    for (int il = 0; il < D.n_layer + (mtp_ ? 1 : 0); il++) {
+        const bool block = il == D.n_layer;   // the prediction block's layer
+        const Qwen4Layer &ld = block ? D.mtp : D.layers[il];
+        Layer &l = block ? q.mtp_l : layers_[il];
+        Q4::Layer &ql = block ? q.mtp : q.layers[il];
         l.recurrent = ld.recurrent;
         ql.attn_mix = load_mixer(ld.attn_mix, true);
         ql.ffn_mix = load_mixer(ld.ffn_mix, true);
@@ -413,12 +425,19 @@ GpuModel::GpuModel(Device &dev, const GGUF &g, const Qwen4Desc &desc, int n_ctx,
     }
     q.head = load_mixer(D.head_mix, false);
     output_ = load_matrix(D.output);
+    if (mtp_) {
+        q.mtp_head = load_mixer(D.mtp_head_mix, false);
+        q.mtp_eh = load_matrix(D.mtp_eh_proj);
+        q.mtp_enorm = load_vector(D.mtp_enorm);
+        q.mtp_hnorm = load_vector(D.mtp_hnorm);
+    }
 
     // The context: the paged key / value caches, and the indexer's paged caches of raw keys (a
     // row per position) and block keys (a row per block, that is a part of one per position).
     const uint64_t B = batch_cap_, hcn = (uint64_t)hc * n, U = std::max(1, D.n_expert_used), ffe = std::max(16, D.n_ff_exp), id = D.idx_dim;
     int n_sparse = 0;
     for (const Q4::Layer &ql : q.layers) n_sparse += ql.kp > 0;
+    if (mtp_) n_sparse += q.mtp.kp > 0;
     const uint64_t idx_row = 4 * id, pool_row = q.kp ? 4 * id / q.kp : 0;
     if (q.kp && (4 * id) % q.kp) throw std::runtime_error("unexpected indexer dimensions");
     // A batch's expert products go by tiles of pairs of one expert, and every expert may leave up
@@ -431,17 +450,17 @@ GpuModel::GpuModel(Device &dev, const GGUF &g, const Qwen4Desc &desc, int n_ctx,
     const uint64_t expert_bytes =
         4 * places * (ffe + ffe / 16 + n + (grouped ? 2 * ffe + 1 : 0)) + (xw_bufs ? 2 * places * (n + ffe + 2ull * k_hpad) : 0) + 4 * B * (16 * 256 + 3 * U);
     const uint64_t fixed = 4ull * B * (8 * hcn + 6 * n + 4 * (uint64_t)d_.n_ff + 8 * (uint64_t)nh * hd + 4 * C + id * (D.idx_heads + 1)) + expert_bytes +
-                           4ull * D.n_vocab + 2 * k_scores_budget + (32ull << 20);
-    init_context(reserve_bytes, fixed, D.n_attn_layers(), n_sparse * (idx_row + pool_row) + (q.kp ? 4ull * B / q.kp : 0));
+                           4ull * D.n_vocab + 2 * k_scores_budget + (32ull << 20) + (mtp_ ? 4ull * D.n_vocab + B * hcn * (4 + 8 + 5) : 0);
+    init_context(reserve_bytes, fixed, D.n_attn_layers() + (mtp_ ? 1 : 0), n_sparse * (idx_row + pool_row) + (q.kp ? 4ull * B / q.kp : 0));
     if (q.kp && page_ % q.kp) throw std::runtime_error("internal: pages must hold whole indexer blocks");
     size_t ci = 0;
-    for (int il = 0; il < D.n_layer; il++) {
-        Layer &l = layers_[il];
+    for (int il = 0; il < D.n_layer + (mtp_ ? 1 : 0); il++) {
+        Layer &l = il == D.n_layer ? q.mtp_l : layers_[il];
         if (l.recurrent) continue;
         l.kc = caches_[ci].first;
         l.vc = caches_[ci].second;
         ci++;
-        Q4::Layer &ql = q.layers[il];
+        Q4::Layer &ql = il == D.n_layer ? q.mtp : q.layers[il];
         if (!ql.kp) continue;
         ql.raw = dev_.alloc(idx_row * n_ctx_);
         ql.pooled = dev_.alloc(pool_row * n_ctx_);
@@ -452,7 +471,24 @@ GpuModel::GpuModel(Device &dev, const GGUF &g, const Qwen4Desc &desc, int n_ctx,
         state_bytes_ += ql.raw.size + ql.pooled.size;
         cache_bytes_ += ql.raw.size + ql.pooled.size;
     }
+    if (mtp_) {
+        q.mtp_h = dev_.alloc(4ull * hcn);
+        dev_.fill_zero(q.mtp_h);
+        state_bytes_ += q.mtp_h.size;
+        state_bufs_.push_back(q.mtp_h);
+    }
     alloc_activations();
+    if (mtp_) {
+        const uint64_t rows = B * hc, count = rows * 2 * n;
+        q.mres = scratch(B * hcn);
+        q.min = Vec{scratch(count), scratch(count / 16), Buffer{}, 0};
+        if (wmma_) {
+            q.min.h = dev_.alloc(2 * count + 2ull * k_hpad * (rows + k_wmma_tile) + 4);
+            dev_.fill_zero(q.min.h);
+        }
+        draft_logits_ = scratch(D.n_vocab);
+        draft_logits_host_ = dev_.alloc_host(4ull * D.n_vocab);
+    }
 
     q.res = scratch(B * hcn);
     q.xn = scratch_vec(B * hcn);
@@ -556,8 +592,9 @@ void GpuModel::q4_trace_experts(bool on) {
     Q4 &q = *q4_;
     q.trace = on;
     q.trace_stride = (uint64_t)batch_cap_ * std::max(1, q.d.n_expert_used);
-    if (on && !q.ids_host.valid()) q.ids_host = dev_.alloc_host(4ull * q.d.n_layer * q.trace_stride);
-    if (on && q.kp && !q.sel_host.valid()) q.sel_host = dev_.alloc_host(4ull * q.d.n_layer * batch_cap_ * q.sel_stride);
+    // (one layer more: the prediction block's, see draft_choices)
+    if (on && !q.ids_host.valid()) q.ids_host = dev_.alloc_host(4ull * (q.d.n_layer + 1) * q.trace_stride);
+    if (on && q.kp && !q.sel_host.valid()) q.sel_host = dev_.alloc_host(4ull * (q.d.n_layer + 1) * batch_cap_ * q.sel_stride);
 }
 
 // The blocks the sparse attention chose for a token of the last batch, per layer: empty where the
@@ -575,6 +612,22 @@ std::vector<std::vector<int>> GpuModel::q4_blocks_of(int token) {
             if (sel[1 + (b >> 5)] >> (b & 31) & 1) per_layer[il].push_back((int)b);
     }
     return per_layer;
+}
+
+// With trace_experts on, after draft(): the experts and the blocks the prediction block chose.
+void GpuModel::draft_choices(std::vector<int> &experts, std::vector<int> &blocks) {
+    Q4 &q = *q4_;
+    if (!q.trace || !mtp_) throw std::runtime_error("draft_choices needs trace_experts and a prediction block");
+    experts.clear();
+    blocks.clear();
+    const int il = q.d.n_layer, U = q.d.n_expert_used;
+    const uint32_t *ids = (const uint32_t *)q.ids_host.mapped;
+    if (q.mtp.router.valid())
+        for (int u = 0; u < U; u++) experts.push_back((int)ids[il * q.trace_stride + u]);
+    if (!q.sel_host.valid() || q.last_dense || !q.mtp.kp) return;
+    const uint32_t *sel = (const uint32_t *)q.sel_host.mapped + (uint64_t)il * batch_cap_ * q.sel_stride;
+    for (uint32_t b = 0; b < sel[0]; b++)
+        if (sel[1 + (b >> 5)] >> (b & 31) & 1) blocks.push_back((int)b);
 }
 
 std::vector<std::vector<int>> GpuModel::q4_experts_of(int token) {
@@ -597,7 +650,11 @@ void GpuModel::q4_verify_xw() {
     if (const char *e = env(Env::INK_XW_MIN)) q.xw_min = (uint32_t)std::max(1, atoi(e));
     std::vector<uint32_t> seen;
     std::string ok_names, bad_names;
-    for (const Q4::Layer &l : q.layers) {
+    std::vector<const Q4::Layer *> with_experts;
+    for (const Q4::Layer &l : q.layers) with_experts.push_back(&l);
+    if (mtp_) with_experts.push_back(&q.mtp);
+    for (const Q4::Layer *lp : with_experts) {
+        const Q4::Layer &l = *lp;
         if (!l.router.valid()) continue;
         for (uint32_t down = 0; down < 2; down++) {
             const PackFormat *fmt = down ? l.dn_fmt : l.gu_fmt;
@@ -631,6 +688,15 @@ std::vector<const GpuModel::Matrix *> GpuModel::q4_matrices() const {
         for (const Matrix *m : {&l.idx_q, &l.idx_k, &l.ple_key, &l.ple_value}) all.push_back(m);
     }
     mixer(q4_->head);
+    if (mtp_) {
+        const Q4 &q = *q4_;
+        mixer(q.mtp.attn_mix);
+        mixer(q.mtp.ffn_mix);
+        mixer(q.mtp_head);
+        for (const Matrix *m : {&q.mtp.idx_q, &q.mtp.idx_k, &q.mtp_eh, &q.mtp_l.wq, &q.mtp_l.wk, &q.mtp_l.wv, &q.mtp_l.wo, &q.mtp_l.ffn_down, &q.mtp_l.ffn_gu,
+                                &q.mtp_l.ffn_gate, &q.mtp_l.ffn_up})
+            all.push_back(m);
+    }
     return all;
 }
 
@@ -768,23 +834,77 @@ void GpuModel::q4_guess_replay(Program &p, int kept) {
         p.dispatch(dev_.pipeline("q4_ple_conv"), {R(q.pgated), R(q.pnormed), R(q.layers[il].ple_conv), W(q.layers[il].ple_hist), W(q.pkey)}, &pc, sizeof pc,
                    (hcn + 63) / 64);
     }
+    // The prediction block pairs the next token with the trunk's streams at the last kept one,
+    // which the guess's pass left in their rows.
+    if (mtp_) p.copy(q.res.sub(4ull * (kept - 1) * hcn, 4ull * hcn), q.mtp_h);
 }
 
 // The forward pass of a Qwen 4 model for N tokens.
-void GpuModel::record_qwen4(Program &p, uint32_t N, bool all_logits, uint32_t attn_subs, bool no_logits, bool dense, bool wide) {
+// The prediction block's streams for the batch (q.mres): each a projection of the token's
+// embedding and of that stream as the trunk left it one position back, both normalised
+// (q4_mtp_in.comp). One product over all (token, stream) rows.
+void GpuModel::q4_mtp_input(Pass &pass) {
+    Program &p = pass.p;
+    Q4 &q = *q4_;
+    const uint32_t n = d_.n_embd, hc = q.d.n_stream, T = pass.N * hc;
+    p.label("mtp");
+    struct {
+        uint32_t n, hc;
+        float eps;
+    } pc{n, hc, d_.norm_eps};
+    p.dispatch(dev_.pipeline("q4_mtp_in"), {R(embd_), R(q.res), R(q.mtp_h), R(q.mtp_enorm), R(q.mtp_hnorm), W(q.min.v), W(q.min.s)}, &pc, sizeof pc, 2 * T);
+    if (use_wmma(q.mtp_eh, T)) to_half(p, q.min, 2 * n, (T + k_wmma_tile - 1) / k_wmma_tile * k_wmma_tile);
+    matmul(p, q.mtp_eh, q.min, q.mres, T);
+}
+
+// The block alone for the token that follows what has been evaluated: its caches at that position
+// (the pass that evaluates the token writes the same there again), and its logits.
+const float *GpuModel::draft(int32_t next) {
+    if (!mtp_) throw std::runtime_error("this model was loaded without a multi-token-prediction block");
+    Q4 &q = *q4_;
+    const int n_past = seqs_[active_].len;
+    if (n_past + 1 > n_ctx_) throw std::runtime_error("context is full");
+    take_pages((uint32_t)n_past, 1);
+    prep_batch(&next, 1, (uint32_t)n_past);
+    const bool dense = q4_dense((uint32_t)n_past, 1);
+    auto &slot = drafts_[dense ? 0 : 1];
+    if (!slot) {
+        slot = std::make_unique<Program>(dev_);
+        Program &p = *slot;
+        Pass pass{p, 1, false, 0, false, k_wmma_tile, dense};
+        seg_ = !env(Env::NO_SEG);
+        watch_sums(p);
+        q4_mtp_input(pass);
+        bool normed = false;
+        q4_layer(pass, q.d.n_layer, q.mres, normed, nullptr);
+        q4_mix(pass, q.mres, 1, q.mtp_head, act_.h_last, false, false);
+        p.label("output");
+        matmul(p, output_, act_.h_last, draft_logits_, 1);
+        flush_sums(p);
+        p.copy(draft_logits_, draft_logits_host_);
+        seg_ = false;
+        p.before_step = nullptr;
+        p.finish();
+    }
+    slot->run();
+    return (const float *)draft_logits_host_.mapped;
+}
+
+// One layer on the streams `res`: the n-gram embedding if it is this layer's, the token mixer
+// (attention with its indexer, or the delta-net), and the feed-forward. il = n_layer is the
+// prediction block's layer, on its own streams. `after`: the mixer that follows at once, if any;
+// `normed`: whether the streams come normalised for this layer's first mixer, and on return
+// whether they are for the next.
+void GpuModel::q4_layer(Pass &pass, int il, const Buffer &res, bool &normed, const Q4Mix *after) {
+    Program &p = pass.p;
     Q4 &q = *q4_;
     const Qwen4Desc &D = q.d;
-    Pass pass{p, N, all_logits, attn_subs, wmma_ && !wmma_ok_.empty() && N >= wmma_min_, (N + k_wmma_tile - 1) / k_wmma_tile * k_wmma_tile, dense};
-    pass.wide = wide;
     Act &a = act_;
-    const uint32_t n = d_.n_embd, hc = D.n_stream, U = D.n_expert_used, ne = D.n_expert, hcn = n * hc;
-    // Every stream starts as the token's embedding.
-    std::vector<VkBufferCopy> spread;
-    for (uint32_t t = 0; t < N; t++)
-        for (uint32_t s = 0; s < hc; s++) spread.push_back({4ull * t * n, 4ull * (t * hc + s) * n, 4ull * n});
-    p.copy_many(embd_, q.res, spread);
-    seg_ = !env(Env::NO_SEG);
-    watch_sums(p);
+    const bool block = il == D.n_layer, dense = pass.dense;
+    const Qwen4Layer &ld = block ? D.mtp : D.layers[il];
+    Layer &l = block ? q.mtp_l : layers_[il];
+    Q4::Layer &ql = block ? q.mtp : q.layers[il];
+    const uint32_t N = pass.N, n = d_.n_embd, hc = D.n_stream, U = D.n_expert_used, ne = D.n_expert, hcn = n * hc;
     // A block's output (act_.a, or the experts' weighted sum and the shared expert) added back to
     // the streams. With `next`, the mixer that follows at once, the same step normalises the
     // streams for it; returns whether it did.
@@ -799,7 +919,7 @@ void GpuModel::record_qwen4(Program &p, uint32_t N, bool all_logits, uint32_t at
                 uint32_t flags, hc, used;
             } pc{n, pa.segs, pa.stride, d_.norm_eps, (pass.halves ? 1u : 0u) | (experts ? 2u : 0u) | (shexp ? 12u : 0u) | (grouped ? 16u : 0u), hc, U};
             p.dispatch(dev_.pipeline("q4_resnorm"),
-                       {W(q.res), R(pa.buf), R(next->norm), W(q.xn.v), W(q.xn.s), W(pass.halves ? q.xn.h : dummy_), R(q.inj), R(experts ? q.dn : dummy_),
+                       {W(res), R(pa.buf), R(next->norm), W(q.xn.v), W(q.xn.s), W(pass.halves ? q.xn.h : dummy_), R(q.inj), R(experts ? q.dn : dummy_),
                         R(experts ? q.wts : dummy_), R(grouped ? q.qof : dummy_), R(shexp ? a.h.v : dummy_), R(shexp ? ql.shexp_gate : dummy_)},
                        &pc, sizeof pc, N * hc);
             return true;
@@ -808,15 +928,217 @@ void GpuModel::record_qwen4(Program &p, uint32_t N, bool all_logits, uint32_t at
             uint32_t n, hc, used, flags;
         } pb{n, hc, experts ? U : 0u, experts ? 1u | (shexp ? 6u : 0u) | (grouped ? 8u : 0u) : 0u};
         p.dispatch(dev_.pipeline("q4_combine"),
-                   {W(q.res), R(!experts || shexp ? a.a : dummy_), R(q.inj), R(experts ? q.dn : dummy_), R(experts ? q.wts : dummy_), R(shexp ? a.h.v : dummy_),
+                   {W(res), R(!experts || shexp ? a.a : dummy_), R(q.inj), R(experts ? q.dn : dummy_), R(experts ? q.wts : dummy_), R(shexp ? a.h.v : dummy_),
                     R(shexp ? ql.shexp_gate : dummy_), R(grouped ? q.qof : dummy_)},
                    &pb, sizeof pb, N);
         return false;
     };
+    if (ld.ple) {
+        // The n-gram embedding, added to the streams before the layer's blocks.
+        p.label("ngram");
+        const uint32_t E = (uint32_t)(D.ple_heads() * D.ple_head_dim);
+        p.copy(q.emb_host.sub(0, 4ull * N * E), q.emb.v.sub(0, 4ull * N * E));
+        const uint32_t nb = N * E / 16;
+        p.dispatch(dev_.pipeline("blocksum"), {R(q.emb.v), W(q.emb.s)}, &nb, sizeof nb, (nb + 63) / 64);
+        if (pass.halves) to_half(p, q.emb, E, pass.n16);
+        matmul(p, ql.ple_key, q.emb, q.pkey, N);
+        matmul(p, ql.ple_value, q.emb, q.pval, N);
+        struct {
+            uint32_t n, hc;
+            float eps;
+        } pg{n, hc, d_.norm_eps};
+        p.dispatch(dev_.pipeline("q4_ple_gate"), {R(q.pkey), R(res), R(q.pval), R(ql.ple_nk), R(ql.ple_nq), R(ql.ple_nc), W(q.pgated), W(q.pnormed)}, &pg,
+                   sizeof pg, hc, N);
+        struct {
+            uint32_t C, K, dil, n_tokens;
+        } pc{hcn, (uint32_t)D.ple_conv, (uint32_t)D.ple_ngram, N};
+        p.dispatch(dev_.pipeline("q4_ple_conv"), {R(q.pgated), R(q.pnormed), R(ql.ple_conv), W(ql.ple_hist), W(res)}, &pc, sizeof pc, (hcn + 63) / 64);
+    }
+    // The token mixer.
+    q4_mix(pass, res, N, ql.attn_mix, a.h, pass.halves, normed);
+    if (l.recurrent) record_delta_net(pass, l);
+    else {
+        if (ql.kp) {
+            // The indexer: the keys into their caches, the blocks completed by the batch, and for
+            // each query that sees more blocks than its budget, the choice of blocks.
+            p.label("indexer");
+            matmul(p, ql.idx_k, a.h, q.ik, N);
+            struct {
+                uint32_t d, kp, rope_dim, page_shift;
+                float eps;
+            } pp{(uint32_t)D.idx_dim, ql.kp, (uint32_t)D.rope_dim, page_shift_, d_.norm_eps};
+            p.dispatch(dev_.pipeline("q4_idx_pool"), {R(ctl_), R(q.ik), W(ql.raw), W(ql.pooled), R(ql.idx_k_norm), R(q.rot), R(pt_)}, &pp, sizeof pp, N);
+            struct {
+                uint32_t heads, d, kp, n_top, rope_dim, page_shift, scr_stride, sel_stride;
+                float eps, scale;
+                uint32_t ucap;
+            } ps{(uint32_t)D.idx_heads, (uint32_t)D.idx_dim, ql.kp,       (uint32_t)D.idx_top_k / ql.kp,      (uint32_t)D.rope_dim, page_shift_,
+                 q.scr_stride,          q.sel_stride,        d_.norm_eps, 1.0f / std::sqrt((float)D.idx_dim), gather_cap1_};
+            // The attention kernels that take a list of positions per query (one token, small batches) get it from the selection.
+            pass.lists = !dense && q.idx_split && gather_cap1_ != 0 && !(attn_wmma_ && N >= wmma_min_);
+            if (dense) {
+                // nothing to choose: every query of the batch attends to all it sees
+            } else if (q.idx_split) {
+                matmul(p, ql.idx_q, a.h, q.iq, N);
+                struct {
+                    uint32_t heads, d, kp, n_top, rope_dim;
+                    float eps;
+                } pq{ps.heads, ps.d, ps.kp, ps.n_top, ps.rope_dim, ps.eps};
+                p.dispatch(dev_.pipeline("q4_idx_query"), {R(ctl_), W(q.iq), R(ql.idx_q_norm), R(q.rot)}, &pq, sizeof pq, N);
+                struct {
+                    uint32_t kp, n_top, page_shift, scr_stride;
+                    float scale;
+                } pc{ps.kp, ps.n_top, ps.page_shift, ps.scr_stride, ps.scale};
+                p.dispatch_indirect(dev_.pipeline("q4_idx_score", {ps.heads, ps.d}), {R(ctl_), R(q.iq), R(ql.pooled), R(pt_), W(q.scr)}, &pc, sizeof pc,
+                                    q.idx_ind.sub(0, 12));
+                if (pass.lists) p.dispatch(dev_.pipeline("q4_idx_pick_l"), {R(ctl_), R(q.scr), W(q.sel), W(gather_list_), W(gather_cnt_)}, &ps, sizeof ps, N);
+                else p.dispatch(dev_.pipeline("q4_idx_pick"), {R(ctl_), R(q.scr), W(q.sel)}, &ps, sizeof ps, N);
+            } else {
+                matmul(p, ql.idx_q, a.h, q.iq, N);
+                p.dispatch(dev_.pipeline("q4_idx_select"), {R(ctl_), R(q.iq), R(ql.idx_q_norm), R(q.rot), R(ql.pooled), R(pt_), W(q.scr), W(q.sel)}, &ps,
+                           sizeof ps, N);
+            }
+            if (q.trace && !dense)
+                p.copy(q.sel.sub(0, 4ull * N * q.sel_stride), q.sel_host.sub(4ull * il * batch_cap_ * q.sel_stride, 4ull * N * q.sel_stride));
+        }
+        record_attention(pass, l);
+    }
+    normed = residual(ql, false, false, &ql.ffn_mix);
+    // The feed-forward: experts and the shared expert, or a dense one.
+    q4_mix(pass, res, N, ql.ffn_mix, a.h, pass.halves, normed);
+    if (!ql.router.valid()) {
+        record_swiglu(pass, l);
+        normed = residual(ql, false, false, after);
+        return;
+    }
+    p.label("experts");
+    const float scale = D.expert_scale != 0.0f ? D.expert_scale : 1.0f;
+    // The shared expert of a single token, and of a batch too small for the sort by expert
+    // (a guess of two 7.3 ms instead of 7.5), goes along with the routed ones, step by step: every step
+    // that reads what the one before it wrote waits for everything recorded so far, so the
+    // two chains (route, pick, gate and up, down; and gate and up, activation, down) take
+    // four waits side by side and six one after the other.
+    const bool shexp = ql.shexp_gate.valid(), along = shexp && (N == 1 || N < q.group_min) && !env(Env::Q4_SHEXP_AFTER);
+    if (env(Env::Q4_ROUTE_OLD)) {
+        PcRoute pr{ne, U, scale, 2u, n};
+        p.dispatch(dev_.pipeline("ink_route"), {R(a.h.v), R(ql.router), R(dummy_), W(q.ids), W(q.wts)}, &pr, sizeof pr, N);
+        if (along) record_swiglu(pass, l, 3, true);
+    } else {
+        // the router's product in 16 column segments, then the choice
+        struct {
+            uint32_t n_expert, n, segs;
+        } pv{ne, n, 16};
+        p.dispatch(dev_.pipeline("q4_route"), {R(a.h.v), R(ql.router), W(q.rpart)}, &pv, sizeof pv, 16, N);
+        if (along) record_swiglu(pass, l, 1, true);
+        struct {
+            uint32_t n_expert, used;
+            float scale;
+        } pk{ne, U, scale};
+        p.label("experts");
+        p.dispatch(dev_.pipeline("q4_route_pick"), {R(q.rpart), W(q.ids), W(q.wts)}, &pk, sizeof pk, N);
+        if (along) record_swiglu(pass, l, 2, true);
+    }
+    p.label("experts");
+    if (q.trace) p.copy(q.ids.sub(0, 4ull * N * U), q.ids_host.sub(4ull * il * q.trace_stride, 4ull * N * U));
+    const uint32_t ff = D.n_ff_exp, rows = 2 * ff, stride = (rows + 63) / 64 * 64, dstride = (n + 63) / 64 * 64;
+    // Sorting the pairs by expert pays from about 48 tokens on: below that few pairs share
+    // an expert, and the sort and its lists are steps a small batch waits for (a guess of
+    // two tokens 7.3 ms instead of 8.6, batches of 16 at 1,099 tok/s instead of 764; at 48
+    // the 4-bit file is level and the 2-bit one 12% ahead sorted; at 64, 2,063 against 1,980).
+    const bool grouped = N >= q.group_min && q.tinfo.valid();
+    if (grouped) {
+        // A batch: the pairs are sorted by expert, and each expert's weights are read once for
+        // the tokens that chose it, as Inkling's are (GpuModel::ink_experts). One pair at a
+        // time, the two products were 90 of the 222 ms of a 256-token batch on a 7900 XTX.
+        // The tile lists: of 16 first (at most one per 16 pairs and one more per expert), then of
+        // 8 and of 4 (one per expert each), then the groups of an expert's tiles of 16 that go
+        // to the matrix instructions instead, which decode an expert once per 128 pairs.
+        const uint32_t o8 = 32 * ((N * U + 15) / 16 + ne), o4 = o8 + 32 * ne, ow = o4 + 32 * ne;
+        auto xw_ok = [&](const PackFormat *f, uint32_t down) { return std::find(q.xw_ok.begin(), q.xw_ok.end(), 2 * f->type + down) != q.xw_ok.end(); };
+        const bool xw = pass.halves && q.xg.valid() && xw_ok(ql.gu_fmt, 0) && xw_ok(ql.dn_fmt, 1);
+        struct {
+            uint32_t n_pairs, used, n_expert, gx0, gx1, gx2, o8, o4, ow, wmin, gw0, gw2, gxg, flags;
+        } pg{N * U,
+             U,
+             ne,
+             stride / 64,
+             (ff + 63) / 64,
+             dstride / 64,
+             o8,
+             o4,
+             ow,
+             xw ? q.xw_min : 0xFFFFu,
+             rows / 32,
+             n / 32,
+             ((n + 7) / 8 + 63) / 64,
+             env(Env::INK_XW_NOPAD) ? 1u : 0u};
+        p.dispatch(dev_.pipeline("ink_group"), {R(q.ids), W(q.tinfo), W(q.xind), W(q.qof), W(q.tok)}, &pg, sizeof pg, 1);
+        const Buffer groups = q.tinfo.sub(4ull * ow, 4ull * 4 * (N * U / 128 + ne + 1));
+        if (xw) {
+            struct {
+                uint32_t n, stride, n_tokens;
+            } pc{n / 8, (n + k_hpad) / 8, N};
+            p.dispatch_indirect(dev_.pipeline("ink_gather"), {R(a.h.h), R(q.tok), W(q.xg)}, &pc, sizeof pc, q.xind.sub(16ull * 9, 12));
+            PcXw pw{n / ql.gu_fmt->sb_cols, stride, rows, 0, 0, 0, n + k_hpad, 0, rows};
+            p.dispatch_indirect(dev_.pipeline(std::string("xw") + (ql.gu_fmt->kernel + 6), {}, 32),
+                                {R(ql.gate_up), R(q.xg), R(dummy_), W(q.xy), R(ql.ones), R(table_for(ql.gu_fmt)), R(groups)}, &pw, sizeof pw,
+                                q.xind.sub(16ull * 7, 12));
+        }
+        const Buffer lists[3] = {q.tinfo.sub(0, 4ull * o8), q.tinfo.sub(4ull * o8, 4ull * 32 * ne), q.tinfo.sub(4ull * o4, 4ull * 32 * ne)};
+        const char *sizes[3] = {"xtile", "xtile8", "xtile4"};
+        PcExpert pe{n / ql.gu_fmt->sb_cols, stride, rows, 0, 0u, U, n, n / 16, 0, 0};
+        for (int c = 0; c < 3; c++)
+            p.dispatch_indirect(dev_.pipeline(std::string(sizes[c]) + (ql.gu_fmt->kernel + 6)),
+                                {R(ql.gate_up), R(a.h.v), R(a.h.s), W(q.xy), R(ql.ones), R(table_for(ql.gu_fmt)), R(lists[c])}, &pe, sizeof pe,
+                                q.xind.sub(16ull * c, 12));
+        struct {
+            uint32_t n_ff;
+            float beta, lb;
+            uint32_t h_stride;
+        } pa{ff, 0.0f, 0.0f, xw ? ff + k_hpad : 0u};
+        p.dispatch_indirect(dev_.pipeline("ink_act"), {R(q.xy), W(q.eact), W(q.eacts), W(xw ? q.eacth : dummy_)}, &pa, sizeof pa, q.xind.sub(48, 12));
+        if (xw) {
+            PcXw pw{ff / ql.dn_fmt->sb_cols, dstride, n, 0, 0, 0, ff + k_hpad, 0, n};
+            p.dispatch_indirect(dev_.pipeline(std::string("xw") + (ql.dn_fmt->kernel + 6), {}, 32),
+                                {R(ql.down), R(q.eacth), R(dummy_), W(q.dn), R(ql.ones), R(table_for(ql.dn_fmt)), R(groups)}, &pw, sizeof pw,
+                                q.xind.sub(16ull * 8, 12));
+        }
+        PcExpert pd{ff / ql.dn_fmt->sb_cols, dstride, n, 0, 2u, U, ff, ff / 16, 0, 0};
+        for (int c = 0; c < 3; c++)
+            p.dispatch_indirect(dev_.pipeline(std::string(sizes[c]) + (ql.dn_fmt->kernel + 6)),
+                                {R(ql.down), R(q.eact), R(q.eacts), W(q.dn), R(ql.ones), R(table_for(ql.dn_fmt)), R(lists[c])}, &pd, sizeof pd,
+                                q.xind.sub(64ull + 16ull * c, 12));
+    } else {
+        PcExpert pe{n / ql.gu_fmt->sb_cols, stride, rows, 0, 0u, U, n, n / 16};
+        p.dispatch(dev_.pipeline(std::string("expertpair") + (ql.gu_fmt->kernel + 6)),
+                   {R(ql.gate_up), R(a.h.v), R(a.h.s), W(q.eact), R(ql.ones), R(table_for(ql.gu_fmt)), R(q.ids), W(q.eacts)}, &pe, sizeof pe, stride / 64, U,
+                   N);
+        if (along) record_swiglu(pass, l, 4, true);
+        p.label("experts");
+        PcExpert pd{ff / ql.dn_fmt->sb_cols, dstride, n, 0, 2u, U, ff, ff / 16};
+        p.dispatch(dev_.pipeline(std::string("expert") + (ql.dn_fmt->kernel + 6)),
+                   {R(ql.down), R(q.eact), R(q.eacts), W(q.dn), R(ql.ones), R(table_for(ql.dn_fmt)), R(q.ids)}, &pd, sizeof pd, dstride / 64, U, N);
+    }
+    if (shexp && !along) record_swiglu(pass, l);
+    normed = residual(ql, true, grouped, after);
+}
+
+void GpuModel::record_qwen4(Program &p, uint32_t N, bool all_logits, uint32_t attn_subs, bool no_logits, bool dense, bool wide) {
+    Q4 &q = *q4_;
+    const Qwen4Desc &D = q.d;
+    Pass pass{p, N, all_logits, attn_subs, wmma_ && !wmma_ok_.empty() && N >= wmma_min_, (N + k_wmma_tile - 1) / k_wmma_tile * k_wmma_tile, dense};
+    pass.wide = wide;
+    Act &a = act_;
+    const uint32_t n = d_.n_embd, hc = D.n_stream, hcn = n * hc;
+    // Every stream starts as the token's embedding.
+    std::vector<VkBufferCopy> spread;
+    for (uint32_t t = 0; t < N; t++)
+        for (uint32_t s = 0; s < hc; s++) spread.push_back({4ull * t * n, 4ull * (t * hc + s) * n, 4ull * n});
+    p.copy_many(embd_, q.res, spread);
+    seg_ = !env(Env::NO_SEG);
+    watch_sums(p);
     bool normed = false;   // the streams are normalised for the next mixer already
     for (int il = 0; il < D.n_layer; il++) {
-        Layer &l = layers_[il];
-        Q4::Layer &ql = q.layers[il];
         // A large batch goes to the card in four parts: a submission must stay well under the two
         // seconds the kernel driver allows one (batch_limit counts on this).
         if (N > 128 && il > 0 && il % std::max(1, (D.n_layer + 3) / 4) == 0) {
@@ -825,195 +1147,16 @@ void GpuModel::record_qwen4(Program &p, uint32_t N, bool all_logits, uint32_t at
         }
         // The mixer after this layer's feed-forward, if it follows at once.
         const Q4Mix *after = il + 1 < D.n_layer && !D.layers[il + 1].ple ? &q.layers[il + 1].attn_mix : nullptr;
-        if (D.layers[il].ple) {
-            // The n-gram embedding, added to the streams before the layer's blocks.
-            p.label("ngram");
-            const uint32_t E = (uint32_t)(D.ple_heads() * D.ple_head_dim);
-            p.copy(q.emb_host.sub(0, 4ull * N * E), q.emb.v.sub(0, 4ull * N * E));
-            const uint32_t nb = N * E / 16;
-            p.dispatch(dev_.pipeline("blocksum"), {R(q.emb.v), W(q.emb.s)}, &nb, sizeof nb, (nb + 63) / 64);
-            if (pass.halves) to_half(p, q.emb, E, pass.n16);
-            matmul(p, ql.ple_key, q.emb, q.pkey, N);
-            matmul(p, ql.ple_value, q.emb, q.pval, N);
-            struct {
-                uint32_t n, hc;
-                float eps;
-            } pg{n, hc, d_.norm_eps};
-            p.dispatch(dev_.pipeline("q4_ple_gate"), {R(q.pkey), R(q.res), R(q.pval), R(ql.ple_nk), R(ql.ple_nq), R(ql.ple_nc), W(q.pgated), W(q.pnormed)}, &pg,
-                       sizeof pg, hc, N);
-            struct {
-                uint32_t C, K, dil, n_tokens;
-            } pc{hcn, (uint32_t)D.ple_conv, (uint32_t)D.ple_ngram, N};
-            p.dispatch(dev_.pipeline("q4_ple_conv"), {R(q.pgated), R(q.pnormed), R(ql.ple_conv), W(ql.ple_hist), W(q.res)}, &pc, sizeof pc, (hcn + 63) / 64);
-        }
-        // The token mixer.
-        q4_mix(pass, q.res, N, ql.attn_mix, a.h, pass.halves, normed);
-        if (l.recurrent) record_delta_net(pass, l);
-        else {
-            if (ql.kp) {
-                // The indexer: the keys into their caches, the blocks completed by the batch, and for
-                // each query that sees more blocks than its budget, the choice of blocks.
-                p.label("indexer");
-                matmul(p, ql.idx_k, a.h, q.ik, N);
-                struct {
-                    uint32_t d, kp, rope_dim, page_shift;
-                    float eps;
-                } pp{(uint32_t)D.idx_dim, ql.kp, (uint32_t)D.rope_dim, page_shift_, d_.norm_eps};
-                p.dispatch(dev_.pipeline("q4_idx_pool"), {R(ctl_), R(q.ik), W(ql.raw), W(ql.pooled), R(ql.idx_k_norm), R(q.rot), R(pt_)}, &pp, sizeof pp, N);
-                struct {
-                    uint32_t heads, d, kp, n_top, rope_dim, page_shift, scr_stride, sel_stride;
-                    float eps, scale;
-                    uint32_t ucap;
-                } ps{(uint32_t)D.idx_heads, (uint32_t)D.idx_dim, ql.kp,       (uint32_t)D.idx_top_k / ql.kp,      (uint32_t)D.rope_dim, page_shift_,
-                     q.scr_stride,          q.sel_stride,        d_.norm_eps, 1.0f / std::sqrt((float)D.idx_dim), gather_cap1_};
-                // The attention kernels that take a list of positions per query (one token, small batches) get it from the selection.
-                pass.lists = !dense && q.idx_split && gather_cap1_ != 0 && !(attn_wmma_ && N >= wmma_min_);
-                if (dense) {
-                    // nothing to choose: every query of the batch attends to all it sees
-                } else if (q.idx_split) {
-                    matmul(p, ql.idx_q, a.h, q.iq, N);
-                    struct {
-                        uint32_t heads, d, kp, n_top, rope_dim;
-                        float eps;
-                    } pq{ps.heads, ps.d, ps.kp, ps.n_top, ps.rope_dim, ps.eps};
-                    p.dispatch(dev_.pipeline("q4_idx_query"), {R(ctl_), W(q.iq), R(ql.idx_q_norm), R(q.rot)}, &pq, sizeof pq, N);
-                    struct {
-                        uint32_t kp, n_top, page_shift, scr_stride;
-                        float scale;
-                    } pc{ps.kp, ps.n_top, ps.page_shift, ps.scr_stride, ps.scale};
-                    p.dispatch_indirect(dev_.pipeline("q4_idx_score", {ps.heads, ps.d}), {R(ctl_), R(q.iq), R(ql.pooled), R(pt_), W(q.scr)}, &pc, sizeof pc,
-                                        q.idx_ind.sub(0, 12));
-                    if (pass.lists)
-                        p.dispatch(dev_.pipeline("q4_idx_pick_l"), {R(ctl_), R(q.scr), W(q.sel), W(gather_list_), W(gather_cnt_)}, &ps, sizeof ps, N);
-                    else p.dispatch(dev_.pipeline("q4_idx_pick"), {R(ctl_), R(q.scr), W(q.sel)}, &ps, sizeof ps, N);
-                } else {
-                    matmul(p, ql.idx_q, a.h, q.iq, N);
-                    p.dispatch(dev_.pipeline("q4_idx_select"), {R(ctl_), R(q.iq), R(ql.idx_q_norm), R(q.rot), R(ql.pooled), R(pt_), W(q.scr), W(q.sel)}, &ps,
-                               sizeof ps, N);
-                }
-                if (q.trace && !dense)
-                    p.copy(q.sel.sub(0, 4ull * N * q.sel_stride), q.sel_host.sub(4ull * il * batch_cap_ * q.sel_stride, 4ull * N * q.sel_stride));
-            }
-            record_attention(pass, l);
-        }
-        normed = residual(ql, false, false, &ql.ffn_mix);
-        // The feed-forward: experts and the shared expert, or a dense one.
-        q4_mix(pass, q.res, N, ql.ffn_mix, a.h, pass.halves, normed);
-        if (!ql.router.valid()) {
-            record_swiglu(pass, l);
-            normed = residual(ql, false, false, after);
-            continue;
-        }
-        p.label("experts");
-        const float scale = D.expert_scale != 0.0f ? D.expert_scale : 1.0f;
-        // The shared expert of a single token, and of a batch too small for the sort by expert
-        // (a guess of two 7.3 ms instead of 7.5), goes along with the routed ones, step by step: every step
-        // that reads what the one before it wrote waits for everything recorded so far, so the
-        // two chains (route, pick, gate and up, down; and gate and up, activation, down) take
-        // four waits side by side and six one after the other.
-        const bool shexp = ql.shexp_gate.valid(), along = shexp && (N == 1 || N < q.group_min) && !env(Env::Q4_SHEXP_AFTER);
-        if (env(Env::Q4_ROUTE_OLD)) {
-            PcRoute pr{ne, U, scale, 2u, n};
-            p.dispatch(dev_.pipeline("ink_route"), {R(a.h.v), R(ql.router), R(dummy_), W(q.ids), W(q.wts)}, &pr, sizeof pr, N);
-            if (along) record_swiglu(pass, l, 3, true);
-        } else {
-            // the router's product in 16 column segments, then the choice
-            struct {
-                uint32_t n_expert, n, segs;
-            } pv{ne, n, 16};
-            p.dispatch(dev_.pipeline("q4_route"), {R(a.h.v), R(ql.router), W(q.rpart)}, &pv, sizeof pv, 16, N);
-            if (along) record_swiglu(pass, l, 1, true);
-            struct {
-                uint32_t n_expert, used;
-                float scale;
-            } pk{ne, U, scale};
-            p.label("experts");
-            p.dispatch(dev_.pipeline("q4_route_pick"), {R(q.rpart), W(q.ids), W(q.wts)}, &pk, sizeof pk, N);
-            if (along) record_swiglu(pass, l, 2, true);
-        }
-        p.label("experts");
-        if (q.trace) p.copy(q.ids.sub(0, 4ull * N * U), q.ids_host.sub(4ull * il * q.trace_stride, 4ull * N * U));
-        const uint32_t ff = D.n_ff_exp, rows = 2 * ff, stride = (rows + 63) / 64 * 64, dstride = (n + 63) / 64 * 64;
-        // Sorting the pairs by expert pays from about 48 tokens on: below that few pairs share
-        // an expert, and the sort and its lists are steps a small batch waits for (a guess of
-        // two tokens 7.3 ms instead of 8.6, batches of 16 at 1,099 tok/s instead of 764; at 48
-        // the 4-bit file is level and the 2-bit one 12% ahead sorted; at 64, 2,063 against 1,980).
-        const bool grouped = N >= q.group_min && q.tinfo.valid();
-        if (grouped) {
-            // A batch: the pairs are sorted by expert, and each expert's weights are read once for
-            // the tokens that chose it, as Inkling's are (GpuModel::ink_experts). One pair at a
-            // time, the two products were 90 of the 222 ms of a 256-token batch on a 7900 XTX.
-            // The tile lists: of 16 first (at most one per 16 pairs and one more per expert), then of
-            // 8 and of 4 (one per expert each), then the groups of an expert's tiles of 16 that go
-            // to the matrix instructions instead, which decode an expert once per 128 pairs.
-            const uint32_t o8 = 32 * ((N * U + 15) / 16 + ne), o4 = o8 + 32 * ne, ow = o4 + 32 * ne;
-            auto xw_ok = [&](const PackFormat *f, uint32_t down) { return std::find(q.xw_ok.begin(), q.xw_ok.end(), 2 * f->type + down) != q.xw_ok.end(); };
-            const bool xw = pass.halves && q.xg.valid() && xw_ok(ql.gu_fmt, 0) && xw_ok(ql.dn_fmt, 1);
-            struct {
-                uint32_t n_pairs, used, n_expert, gx0, gx1, gx2, o8, o4, ow, wmin, gw0, gw2, gxg, flags;
-            } pg{N * U,
-                 U,
-                 ne,
-                 stride / 64,
-                 (ff + 63) / 64,
-                 dstride / 64,
-                 o8,
-                 o4,
-                 ow,
-                 xw ? q.xw_min : 0xFFFFu,
-                 rows / 32,
-                 n / 32,
-                 ((n + 7) / 8 + 63) / 64,
-                 env(Env::INK_XW_NOPAD) ? 1u : 0u};
-            p.dispatch(dev_.pipeline("ink_group"), {R(q.ids), W(q.tinfo), W(q.xind), W(q.qof), W(q.tok)}, &pg, sizeof pg, 1);
-            const Buffer groups = q.tinfo.sub(4ull * ow, 4ull * 4 * (N * U / 128 + ne + 1));
-            if (xw) {
-                struct {
-                    uint32_t n, stride, n_tokens;
-                } pc{n / 8, (n + k_hpad) / 8, N};
-                p.dispatch_indirect(dev_.pipeline("ink_gather"), {R(a.h.h), R(q.tok), W(q.xg)}, &pc, sizeof pc, q.xind.sub(16ull * 9, 12));
-                PcXw pw{n / ql.gu_fmt->sb_cols, stride, rows, 0, 0, 0, n + k_hpad, 0, rows};
-                p.dispatch_indirect(dev_.pipeline(std::string("xw") + (ql.gu_fmt->kernel + 6), {}, 32),
-                                    {R(ql.gate_up), R(q.xg), R(dummy_), W(q.xy), R(ql.ones), R(table_for(ql.gu_fmt)), R(groups)}, &pw, sizeof pw,
-                                    q.xind.sub(16ull * 7, 12));
-            }
-            const Buffer lists[3] = {q.tinfo.sub(0, 4ull * o8), q.tinfo.sub(4ull * o8, 4ull * 32 * ne), q.tinfo.sub(4ull * o4, 4ull * 32 * ne)};
-            const char *sizes[3] = {"xtile", "xtile8", "xtile4"};
-            PcExpert pe{n / ql.gu_fmt->sb_cols, stride, rows, 0, 0u, U, n, n / 16, 0, 0};
-            for (int c = 0; c < 3; c++)
-                p.dispatch_indirect(dev_.pipeline(std::string(sizes[c]) + (ql.gu_fmt->kernel + 6)),
-                                    {R(ql.gate_up), R(a.h.v), R(a.h.s), W(q.xy), R(ql.ones), R(table_for(ql.gu_fmt)), R(lists[c])}, &pe, sizeof pe,
-                                    q.xind.sub(16ull * c, 12));
-            struct {
-                uint32_t n_ff;
-                float beta, lb;
-                uint32_t h_stride;
-            } pa{ff, 0.0f, 0.0f, xw ? ff + k_hpad : 0u};
-            p.dispatch_indirect(dev_.pipeline("ink_act"), {R(q.xy), W(q.eact), W(q.eacts), W(xw ? q.eacth : dummy_)}, &pa, sizeof pa, q.xind.sub(48, 12));
-            if (xw) {
-                PcXw pw{ff / ql.dn_fmt->sb_cols, dstride, n, 0, 0, 0, ff + k_hpad, 0, n};
-                p.dispatch_indirect(dev_.pipeline(std::string("xw") + (ql.dn_fmt->kernel + 6), {}, 32),
-                                    {R(ql.down), R(q.eacth), R(dummy_), W(q.dn), R(ql.ones), R(table_for(ql.dn_fmt)), R(groups)}, &pw, sizeof pw,
-                                    q.xind.sub(16ull * 8, 12));
-            }
-            PcExpert pd{ff / ql.dn_fmt->sb_cols, dstride, n, 0, 2u, U, ff, ff / 16, 0, 0};
-            for (int c = 0; c < 3; c++)
-                p.dispatch_indirect(dev_.pipeline(std::string(sizes[c]) + (ql.dn_fmt->kernel + 6)),
-                                    {R(ql.down), R(q.eact), R(q.eacts), W(q.dn), R(ql.ones), R(table_for(ql.dn_fmt)), R(lists[c])}, &pd, sizeof pd,
-                                    q.xind.sub(64ull + 16ull * c, 12));
-        } else {
-            PcExpert pe{n / ql.gu_fmt->sb_cols, stride, rows, 0, 0u, U, n, n / 16};
-            p.dispatch(dev_.pipeline(std::string("expertpair") + (ql.gu_fmt->kernel + 6)),
-                       {R(ql.gate_up), R(a.h.v), R(a.h.s), W(q.eact), R(ql.ones), R(table_for(ql.gu_fmt)), R(q.ids), W(q.eacts)}, &pe, sizeof pe, stride / 64,
-                       U, N);
-            if (along) record_swiglu(pass, l, 4, true);
-            p.label("experts");
-            PcExpert pd{ff / ql.dn_fmt->sb_cols, dstride, n, 0, 2u, U, ff, ff / 16};
-            p.dispatch(dev_.pipeline(std::string("expert") + (ql.dn_fmt->kernel + 6)),
-                       {R(ql.down), R(q.eact), R(q.eacts), W(q.dn), R(ql.ones), R(table_for(ql.dn_fmt)), R(q.ids)}, &pd, sizeof pd, dstride / 64, U, N);
-        }
-        if (shexp && !along) record_swiglu(pass, l);
-        normed = residual(ql, true, grouped, after);
+        q4_layer(pass, il, q.res, normed, after);
+    }
+    if (mtp_) {
+        // The prediction block sees every position: its streams from this batch's tokens and
+        // the trunk's streams one position back, its layer, and the last position's streams
+        // kept for the first token of the next pass.
+        q4_mtp_input(pass);
+        normed = false;
+        q4_layer(pass, D.n_layer, q.mres, normed, nullptr);
+        p.copy(q.res.sub(4ull * (N - 1) * hcn, 4ull * hcn), q.mtp_h);
     }
     if (all_logits) {
         // A guess (eval_guess): the logits after every token, one read of the output projection for all of them.

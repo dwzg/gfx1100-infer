@@ -13,6 +13,7 @@ build/gfxi run   model.gguf --chat -p "Why is the sky blue?" -n 200
 build/gfxi chat  model.gguf --kv8 --ctx max                 # interactive, context kept between turns (Qwen-style and Inkling models)
 build/gfxi serve model.gguf --kv8 --ctx max                 # Messages API server, e.g. for Claude Code
 build/gfxi run   model.gguf --chat -p @edit_request.txt -n 2000 --lookup 8   # guess from the context (the server does by default)
+build/gfxi serve qwen4.gguf --mtp                           # Qwen 4: guesses from the model's own prediction block as well
 build/gfxi run   model.gguf --kv8 --ctx max -p @long_prompt.txt --save-state doc.ctx   # process once
 build/gfxi run   model.gguf --kv8 --load-state doc.ctx --chat -p "Summarise it."         # reuse
 build/gfxi bench                            # kernel throughput on random data, dispatch cost

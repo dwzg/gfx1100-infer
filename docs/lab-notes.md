@@ -36,6 +36,7 @@ the current ones are in [Performance](performance.md) and in the last notes.
 26. [Qwen 4's sparse attention, computed over what it chose](#item-26)
 27. [Qwen 4's n-gram table off a cold disk](#item-27)
 28. [Qwen 4's small batches: the experts unsorted](#item-28)
+29. [Qwen 4's own guesses: the multi-token-prediction block](#item-29)
 
 Two rules that apply to every measurement here are [at the end](#rules).
 
@@ -1092,6 +1093,77 @@ routed ones step by step, as the single token's does (2% more).
 - Checked against the reference in batches of 2, 8 and 48: 7.2e-4, 6.4e-4, 1.8e-3.
 
 `gfxi bench --guess N` times a guess of N tokens, all right and wrong from the second.
+
+<a id="item-29"></a>
+
+## 29. Qwen 4's own guesses: the multi-token-prediction block
+
+The file ends with a block the engine skipped: one more attention layer (`blk.40`, with its
+own indexer, experts and output mixer) and a projection in front of it. It reads the *next*
+token's embedding together with the four streams the trunk left at the token before, and
+predicts the token *after* the next. llama.cpp uses it as the draft of speculative decoding
+(`--spec-type draft-mtp`), and this engine already checks guessed tokens for the lookup
+([item 10](#item-10)), so the block is a second source of guesses: `gfxi run --mtp`,
+`gfxi serve --mtp`.
+
+**What it is worth was measured first**, with llama.cpp (b13004, `UD-Q4_K_S`, three chat
+tasks of 400 tokens at temperature 0): one draft token per step is accepted 87%, 75% and 90%
+of the time (code, prose, a rewrite) and lifts its generation from 126.5 to 160, 152 and
+167 tok/s; three drafts per step are accepted 38%, 33% and 54% and give 135, 132 and 172.
+So: one draft. And a draft only pays if two tokens cost little more than one, which is what
+[item 28](#item-28) came out of.
+
+**How it runs here.**
+- The block's attention has a cache of its own and has to see every position. Its layer is
+  therefore appended to every pass, prompt batches included, on streams of its own:
+  `q4_mtp_in.comp` normalises each token's embedding and the trunk's streams one position
+  back (the last position of the pass before is kept as state), one product over all
+  (token, stream) rows projects the pairs, and the layer is the trunk's own recording
+  (`q4_layer`, split out of `record_qwen4` for this; the checksums of `test-repeat` did not
+  change).
+- A draft is then one small pass: the block for the token just sampled, its output mixer
+  and the output projection, 0.9 ms, most of it the projection's read of 413 MB. Its first
+  choice is checked together with the sampled token as a guess of two (7.0 ms; 5.8 for one
+  token). A wrong guess costs 0.3 ms more and nothing else: the block attends backwards
+  only, and the streams it pairs the next token with are taken from the kept token's row.
+- The sampler is asked for every token in the same order, so the text is the same.
+
+| `UD-Q4_K_S`, 400 tokens, tok/s | plain | `--mtp` | guesses right | llama.cpp, plain / MTP |
+|---|---|---|---|---|
+| code | 164.6 | 208.7 | 179 of 220 | 126.5 / 160.0 |
+| prose | 164.3 | 193.2 | 163 of 237 | 126.3 / 151.9 |
+| the notes of item 25, rewritten | 163.0 | 219.8 | 194 of 206 | 126.7 / 166.8 |
+| `UD-IQ2_XXS`: code / prose | 167.2 / 165.1 | 213.9 / 204.7 | 173 of 227 / 165 of 235 | not measured |
+
+The 70-line rewrite of the lookup test: 210 tok/s with the block alone (600 guesses of 600
+right; 155 plain), 739 with lookup and the block (747 with lookup alone: where lookup has a
+guess the block is not asked, and its layer in every pass costs 1%). Through `gfxi serve`
+(a 300-token reply to the code task, then a second turn on the cached conversation): 169
+to 218 tok/s, and 413 to 435 where lookup carries most of the reply; the same replies.
+
+**What it costs.** 0.55 GiB more weights on the card and a cache for a 41st layer: the
+largest context beside the 4-bit file falls from 90,112 to 60,416 tokens. Prompts are 3 to
+4% slower (4,440 to 4,302 tok/s on 2,048 benchmark tokens, 3,900 to 3,751 on the text), a
+token that is not guessed 2.6% (5.79 to 5.95 ms). So it is a switch, off by default.
+
+**Checked.**
+- The CPU reference has the block (`Qwen4Ref::draft`), and the tiny test model has one too,
+  with a numpy version of it in `tests/test_qwen4.py`: 3.5e-5 between the two.
+- The card against the reference, the reference taking the card's choices of experts and
+  blocks (`gfxi test-mtp`): 5.6e-4 over 59 positions one token at a time, 1.8e-3 after a
+  prompt in batches of 64, and the same 5.6e-4 with the tokens evaluated as guesses, right
+  and wrong in turn. Past 2,300 positions,
+  where the block's own attention chooses blocks, after a prompt in batches of 512 and as
+  guesses: 6.5e-3 at 33 positions (the trunk's own logits are 6.9e-3 off there). No first
+  choice differs in any of these.
+- On real text the reference's block agrees with the trunk's first choice at 72% of 349
+  positions of this repository's README (it was never trained on being forced along a
+  text; on the model's own output it is the 69 to 94% of the table).
+
+Not done: two drafts per step where the first is nearly always right (the rewrite), which
+needs the block run on its own output; a gate on the draft's confidence (worth little:
+a guess pays from a 23% chance of being right); `gfxi chat`, which has no guesses at all;
+`gfxi plan` does not count the block.
 
 <a id="rules"></a>
 

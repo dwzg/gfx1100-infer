@@ -48,7 +48,8 @@ int cmd_run(int argc, char **argv) {
                 "                [--device gpu|cpu|<name>] [--kv8] [--batch N] [--logits out.f32]\n"
                 "                [--save-state file] [--load-state file]   keep / reuse a processed prompt\n"
                 "                [--lookup N]   guess the next tokens where the last N repeat something in the context (GPU; same output, faster on copied "
-                "text)\n");
+                "text)\n"
+                "                [--mtp]        Qwen 4: guess the token after the next with the model's own prediction block (GPU; same output, faster)\n");
         return 2;
     }
     std::string prompt, logits_path, save_path, load_path, system_prompt, effort, device = "gpu";
@@ -57,6 +58,7 @@ int cmd_run(int argc, char **argv) {
     bool chat = false, kv8 = false, ctx_max = false;
     double reserve_gib = 0.25;
     int batch = 0, lookup_n = 0;
+    bool mtp = false;   // guesses from the model's own multi-token-prediction block (Qwen 4)
     SamplerParams sp;
     sp.temperature = 0;
     for (int i = 1; i < argc; i++) {
@@ -91,6 +93,7 @@ int cmd_run(int argc, char **argv) {
         else if (a == "--save-state") save_path = next();
         else if (a == "--load-state") load_path = next();
         else if (a == "--lookup") lookup_n = atoi(next());
+        else if (a == "--mtp") mtp = true;
         else throw std::runtime_error("unknown option " + a);
     }
     if ((!save_path.empty() || !load_path.empty()) && device == "cpu") throw std::runtime_error("saved contexts need the GPU path");
@@ -147,7 +150,8 @@ int cmd_run(int argc, char **argv) {
     } else {
         dev = std::make_unique<Device>(device == "gpu" ? "" : device);
         fprintf(stderr, "[%s] loading %s ...\n", dev->caps().name.c_str(), desc.name.c_str());
-        gpu = make_engine(*dev, g, ctx_max ? 0 : n_ctx, kv8, reserve_gib, batch);
+        gpu = make_engine(*dev, g, ctx_max ? 0 : n_ctx, kv8, reserve_gib, batch, true, mtp);
+        if (mtp && !gpu->has_draft()) fprintf(stderr, "[--mtp: this model has no multi-token-prediction block]\n");
         if (dev->caps().coop_matrix)
             fprintf(stderr, "[matrix instructions verified for: %s]\n", gpu->wmma_report().empty() ? "(disabled)" : gpu->wmma_report().c_str());
         if ((int)ids.size() >= gpu->n_ctx())
@@ -197,6 +201,10 @@ int cmd_run(int argc, char **argv) {
         if (save_path.empty())
             for (int32_t t : ids) lookup.push(t);
     }
+    // The same with the model's own guess, where lookup has none: the prediction block's first
+    // choice for the token after the one just sampled, checked together with it.
+    const bool drafting = mtp && gpu && gpu->has_draft() && gpu->guess_max() > 1;
+    int n_drafts = 0, n_drafts_right = 0;
     const int nv = (int)logits->size();
     int run_len = 4;   // tokens per guess: 4, then twice as many after every guess that held, up to what the engine takes
     for (int32_t t = sampler.sample(logits->data(), nv); n_gen < n_predict && !tok.is_eog(t);) {
@@ -213,12 +221,31 @@ int cmd_run(int argc, char **argv) {
                 }
             lookup.push(t);
         }
+        bool from_block = false;
+        if (n == 1 && drafting && n_gen + 1 <= n_predict && gpu->n_past() + 2 <= gpu->n_ctx()) {
+            const float *dl = gpu->draft(t);
+            group[1] = (int32_t)(std::max_element(dl, dl + nv) - dl);
+            if (!tok.is_eog(group[1])) {
+                n = 2;
+                from_block = true;
+            }
+        }
         if (n == 1) {
             t = sampler.sample(eval(&t, 1).data(), nv);
             continue;
         }
         std::vector<int32_t> out;
         const int kept = gpu->eval_guess(group, n, [&](const float *lg) { return sampler.sample(lg, nv); }, out);
+        if (from_block) {
+            n_drafts++;
+            n_drafts_right += kept - 1;
+            if (kept > 1) {
+                emit(group[1]);
+                lookup.push(group[1]);
+            }
+            t = out[kept - 1];
+            continue;
+        }
         n_guesses++;
         n_guessed += n - 1;
         n_right += kept - 1;
@@ -231,6 +258,7 @@ int cmd_run(int argc, char **argv) {
         t = out[kept - 1];
     }
     if (guessing) fprintf(stderr, "[lookup: %d guesses of %d tokens in all, %d right]\n", n_guesses, n_guessed, n_right);
+    if (drafting) fprintf(stderr, "[mtp: %d guesses, %d right]\n", n_drafts, n_drafts_right);
     fwrite(pending.data(), 1, pending.size(), stdout);
     printf("\n");
     auto t2 = std::chrono::steady_clock::now();
@@ -394,12 +422,14 @@ int cmd_chat(int argc, char **argv) {
 // Messages API server (for Claude Code and other clients of that API).
 int cmd_serve(int argc, char **argv) {
     if (argc < 1) {
-        fprintf(stderr, "usage: gfxi serve <model.gguf> [--host 127.0.0.1] [--port 8080] [--api-key KEY] [--model-id NAME]\n"
-                        "                  [--ctx N|max] [--reserve GiB] [--kv8] [--batch N] [--device name]\n"
-                        "                  [--think auto|on|off] [--effort low|medium|high|xhigh] [--drop-thinking]\n"
-                        "                  [--temp T] [--top-k K] [--top-p P] [--client-sampling]\n"
-                        "                  [--conversations N] [--checkpoints N] [--prompt-cache DIR] [--log-prompts] [--dump-requests DIR]\n"
-                        "                  [--lookup N]   guess the next tokens where the last N repeat something in the context (default 4, 0: off)\n");
+        fprintf(stderr,
+                "usage: gfxi serve <model.gguf> [--host 127.0.0.1] [--port 8080] [--api-key KEY] [--model-id NAME]\n"
+                "                  [--ctx N|max] [--reserve GiB] [--kv8] [--batch N] [--device name]\n"
+                "                  [--think auto|on|off] [--effort low|medium|high|xhigh] [--drop-thinking]\n"
+                "                  [--temp T] [--top-k K] [--top-p P] [--client-sampling]\n"
+                "                  [--conversations N] [--checkpoints N] [--prompt-cache DIR] [--log-prompts] [--dump-requests DIR]\n"
+                "                  [--lookup N]   guess the next tokens where the last N repeat something in the context (default 4, 0: off)\n"
+                "                  [--mtp]        Qwen 4: where lookup has no guess, the model's own prediction block gives one (same output, faster)\n");
         return 2;
     }
     ServerOptions so;
@@ -446,6 +476,7 @@ int cmd_serve(int argc, char **argv) {
         else if (a == "--prompt-cache") so.cache.store_dir = next();
         else if (a == "--prompt-cache-min") so.cache.store_min_tokens = std::max(1, atoi(next()));
         else if (a == "--lookup") so.lookup = std::max(0, atoi(next()));
+        else if (a == "--mtp") so.mtp = true;
         else throw std::runtime_error("unknown option " + a);
     }
     GGUF g;
@@ -462,7 +493,8 @@ int cmd_serve(int argc, char **argv) {
     }
     Device dev(device);
     fprintf(stderr, "[%s] loading %s ...\n", dev.caps().name.c_str(), model_name.c_str());
-    std::unique_ptr<GpuModel> engine = make_engine(dev, g, n_ctx, kv8, reserve_gib, batch);
+    std::unique_ptr<GpuModel> engine = make_engine(dev, g, n_ctx, kv8, reserve_gib, batch, true, so.mtp);
+    so.mtp = engine->has_draft();
     GpuModel &gpu = *engine;
     if (dev.caps().coop_matrix)
         fprintf(stderr, "[matrix instructions verified for: %s]\n", gpu.wmma_report().empty() ? "(disabled)" : gpu.wmma_report().c_str());

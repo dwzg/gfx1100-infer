@@ -34,8 +34,9 @@ class GpuModel {
              int batch = k_default_batch, bool allow_wmma = true, const ExpertFilter &want_expert = {});
     static uint64_t bytes_per_token(const InklingDesc &d, bool kv8);
     // Qwen 4 models (gpu_qwen4.cpp).
+    // mtp: load the file's multi-token-prediction block too, if it has one (see draft()).
     GpuModel(Device &dev, const GGUF &g, const Qwen4Desc &desc, int n_ctx, bool kv8 = false, uint64_t reserve_bytes = 256ull << 20, int batch = k_default_batch,
-             bool allow_wmma = true);
+             bool allow_wmma = true, bool mtp = false);
     static uint64_t bytes_per_token(const Qwen4Desc &d, bool kv8);
     // The experts the last token used, per cache slot (Inkling; for tests).
     std::vector<std::vector<int>> last_experts();
@@ -112,6 +113,14 @@ class GpuModel {
     // looks back, and the linear-attention state is brought back to before the guess and
     // updated again for the kept tokens from what each layer fed it.
     int guess_max() const;
+    // A model with a multi-token-prediction block (Qwen 4, loaded with it): the block's logits for
+    // the token after `next`, where `next` is the token that follows what has been evaluated and
+    // is evaluated next. A guess from the model itself, for eval_guess: {next, the draft's first
+    // choice}. The block has caches of its own and runs over every position along with the
+    // trunk, so this is one layer and the output projection, 0.9 ms.
+    bool has_draft() const { return mtp_; }
+    const float *draft(int32_t next);
+    void draft_choices(std::vector<int> &experts, std::vector<int> &blocks);   // with trace_experts: what the block chose in the last draft()
     int eval_guess(const int32_t *tokens, int n, const std::function<int32_t(const float *logits)> &next, std::vector<int32_t> &out);
 
     // Save / restore the selected sequence with its state in a file, so a long prompt is only
@@ -275,6 +284,10 @@ class GpuModel {
     void record_output(Pass &pass, bool no_logits);
     void record_inkling(Program &p, uint32_t N, bool all_logits, uint32_t attn_subs);
     void record_qwen4(Program &p, uint32_t N, bool all_logits, uint32_t attn_subs, bool no_logits, bool dense, bool wide);
+    // One layer of a Qwen 4 pass on the streams `res` (il = n_layer: the prediction block's).
+    void q4_layer(Pass &pass, int il, const Buffer &res, bool &normed, const Q4Mix *after);
+    void q4_mtp_input(Pass &pass);   // the prediction block's streams from the tokens' embeddings and the trunk's streams one position back
+    uint32_t prep_batch(const int32_t *tokens, int n, uint32_t pos0);   // a batch's host inputs; returns its attention sub-batches
     void q4_guess_replay(Program &p, int kept);   // the n-gram history again for the kept tokens of a guess
     void q4_mix(Pass &pass, const Buffer &res, uint32_t T, const Q4Mix &m, const Vec &out, bool halves, bool normed);
     bool q4_dense(uint32_t pos0, int n) const;   // whether a Qwen 4 batch at that position chooses no blocks (its pass then leaves the choosing out)
@@ -295,6 +308,9 @@ class GpuModel {
     Buffer logits_all_, logits_all_host_;   // [token][vocabulary], for eval_guess
     Buffer shadow_;   // GPU copy of the linear-attention state, to take a guess back
     std::unique_ptr<Program> shadow_save_, shadow_load_;
+    bool mtp_ = false;   // Qwen 4: the prediction block is loaded and runs with every pass
+    std::unique_ptr<Program> drafts_[2];   // draft(): the block alone for one token, without and with the choice of blocks
+    Buffer draft_logits_, draft_logits_host_;
     std::map<int, std::unique_ptr<Program>> replays_;   // by number of tokens: the state update again, for the kept tokens of a guess
     Program &guess_replay(int kept);
     struct Seq {

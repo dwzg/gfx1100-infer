@@ -214,10 +214,13 @@ Qwen4Desc describe_qwen4(const GGUF &g) {
     const uint64_t hd = d.head_dim, q_out = hd * d.n_head * 2, kv_out = hd * d.n_head_kv;
     const uint64_t conv_dim = d.dn_conv_dim(), vdim = d.dn_value_dim(), nv = d.dn_v_heads;
     d.layers.resize(d.n_layer);
-    for (int il = 0; il < d.n_layer; il++) {
-        Qwen4Layer &l = d.layers[il];
+    // The prediction block is a layer like the others (an attention layer whatever the pattern
+    // says), followed by its own tensors.
+    d.has_mtp = n_block == d.n_layer + 1 && f.get("blk." + std::to_string(d.n_layer) + ".nextn.eh_proj.weight", false);
+    for (int il = 0; il < d.n_layer + (d.has_mtp ? 1 : 0); il++) {
+        Qwen4Layer &l = il < d.n_layer ? d.layers[il] : d.mtp;
         const std::string p = "blk." + std::to_string(il) + ".";
-        l.recurrent = recurrent[il] != 0;
+        l.recurrent = il < d.n_layer && recurrent[il] != 0;
         l.ple = il == d.ple_layer;
         l.attn_mix = mixer(p + "hc_attn", true);
         l.ffn_mix = mixer(p + "hc_ffn", true);
@@ -329,6 +332,17 @@ Qwen4Desc describe_qwen4(const GGUF &g) {
             Finder::expect(l.shexp_down, {sff, n});
         }
     }
+    if (d.has_mtp) {
+        const std::string p = "blk." + std::to_string(d.n_layer) + ".nextn.";
+        d.mtp_eh_proj = f.get(p + "eh_proj.weight");
+        d.mtp_enorm = f.get(p + "enorm.weight");
+        d.mtp_hnorm = f.get(p + "hnorm.weight");
+        Finder::expect(d.mtp_eh_proj, {2 * n, n});
+        Finder::expect_elems(d.mtp_enorm, n);
+        Finder::expect_elems(d.mtp_hnorm, hc_dim);
+        d.mtp_head_mix = mixer(p + "hc_head", false);
+        if (d.mtp.recurrent || d.mtp.ple) throw std::runtime_error("the prediction block is expected to be an attention layer");
+    }
     if (d.rope_dim > d.head_dim || d.rope_dim % 2) throw std::runtime_error("unexpected rotary dimension count");
     return d;
 }
@@ -371,7 +385,7 @@ Qwen4Ref::Qwen4Ref(const GGUF &g, const Qwen4Desc &desc, int n_ctx, int n_thread
     dn_state_.assign(n_rec, Vec((size_t)d_.dn_v_heads * d_.dn_head_dim * d_.dn_head_dim));
     dn_conv_.assign(n_rec, Vec((size_t)(d_.dn_conv - 1) * d_.dn_conv_dim()));
     if (d_.ple_layer >= 0) ple_hist_.assign((size_t)(d_.ple_conv - 1) * d_.ple_ngram * d_.n_embd * d_.n_stream, 0.0f);
-    experts_.resize(d_.n_layer);
+    experts_.resize(d_.n_layer + 1);
     res_.resize((size_t)d_.n_stream * d_.n_embd);
     logits_.resize(d_.n_vocab);
     (void)g;
@@ -380,6 +394,7 @@ Qwen4Ref::~Qwen4Ref() = default;
 
 void Qwen4Ref::reset() {
     n_past_ = 0;
+    mtp_past_ = 0;
     tokens_.clear();
     for (Vec &s : dn_state_) std::fill(s.begin(), s.end(), 0.0f);
     for (Vec &s : dn_conv_) std::fill(s.begin(), s.end(), 0.0f);
@@ -513,7 +528,7 @@ void Qwen4Ref::ngram(int il, Vec &res, int32_t token) {
 }
 
 void Qwen4Ref::attention(int il, int slot, const float *h, float *out) {
-    const Qwen4Layer &l = d_.layers[il];
+    const Qwen4Layer &l = layer(il);
     const int hd = d_.head_dim, nh = d_.n_head, nkv = d_.n_head_kv, pos = n_past_;
     const size_t q_out = (size_t)nh * hd * 2, kv_out = (size_t)nkv * hd;
     Vec qkv(q_out + 2 * kv_out), q((size_t)nh * hd), gate((size_t)nh * hd);
@@ -573,8 +588,8 @@ void Qwen4Ref::attention(int il, int slot, const float *h, float *out) {
                               [&](int a, int b) { return score[a] > score[b] || (score[a] == score[b] && a < b); });
             block_gap_ = std::min(block_gap_, score[order[n_top - 1]] - score[order[n_top]]);
             order.resize(n_top);
-            if ((size_t)il < forced_blocks_.size() && !forced_blocks_[il].empty()) {
-                order = forced_blocks_[il];
+            if (!forced_blocks_of(il).empty()) {
+                order = forced_blocks_of(il);
                 for (int b : order)
                     if (b < 0 || b >= n_visible) throw std::runtime_error("force_blocks: a block the query cannot see");
             }
@@ -670,7 +685,7 @@ void Qwen4Ref::linear_attention(int il, int slot, const float *h, float *out) {
 }
 
 void Qwen4Ref::feed_forward(int il, const float *h, float *out) {
-    const Qwen4Layer &l = d_.layers[il];
+    const Qwen4Layer &l = layer(il);
     const int n = d_.n_embd;
     auto swiglu = [&](const TensorInfo *gate, const TensorInfo *up, const TensorInfo *down, int ff, float *y) {
         Vec g(ff), u(ff);
@@ -699,7 +714,7 @@ void Qwen4Ref::feed_forward(int il, const float *h, float *out) {
         gap_layer_ = il;
     }
     order.resize(nu);
-    if (!forced_.empty() && !forced_[il].empty()) order = forced_[il];
+    if (!forced_of(il).empty()) order = forced_of(il);
     float wsum = 0;
     for (int e : order) wsum += p[e];
     wsum = std::max(wsum, 6.103515625e-5f);
@@ -729,6 +744,7 @@ void Qwen4Ref::feed_forward(int il, const float *h, float *out) {
 void Qwen4Ref::eval_one(int32_t token) {
     if (token < 0 || token >= d_.n_vocab) throw std::runtime_error("token id out of range");
     if (n_past_ >= n_ctx_) throw std::runtime_error("context is full");
+    if (mtp_ && mtp_past_ == n_past_) mtp_step(token);   // the prediction block sees every position, before the streams move on
     const int n = d_.n_embd, hc = d_.n_stream;
     {   // every stream starts as the token's embedding
         const TypeInfo *ti = type_info(d_.tok_embd->type);
@@ -757,6 +773,64 @@ void Qwen4Ref::eval_one(int32_t token) {
     n_past_++;
     forced_.clear();
     forced_blocks_.clear();
+}
+
+void Qwen4Ref::set_mtp(bool on) {
+    if (on && !d_.has_mtp) throw std::runtime_error("the model file has no multi-token-prediction block");
+    if (on && n_past_ != 0) throw std::runtime_error("the prediction block has to see the text from its start");
+    if (on && !mtp_) {
+        const Qwen4Layer &l = d_.mtp;
+        slot_.push_back((int)k_cache_.size());
+        const size_t kv = (size_t)n_ctx_ * d_.n_head_kv * d_.head_dim;
+        k_cache_.emplace_back(kv);
+        v_cache_.emplace_back(kv);
+        idx_raw_.emplace_back(l.compress > 0 ? (size_t)n_ctx_ * d_.idx_dim : 0, 0.0f);
+        idx_pooled_.emplace_back(l.compress > 0 ? (size_t)(n_ctx_ / l.compress + 1) * d_.idx_dim : 0, 0.0f);
+    }
+    mtp_ = on;
+}
+
+// The prediction block at the position of `token`, which follows what the trunk has evaluated:
+// each stream becomes a projection of the token's embedding and of that stream as the trunk left
+// it (nothing, at the start of a text), both normalised; then the block's layer.
+void Qwen4Ref::mtp_step(int32_t token) {
+    if (token < 0 || token >= d_.n_vocab) throw std::runtime_error("token id out of range");
+    const int n = d_.n_embd, hc = d_.n_stream, il = d_.n_layer;
+    Vec e(n), in(2 * (size_t)n), hn((size_t)hc * n, 0.0f);
+    const TypeInfo *ti = type_info(d_.tok_embd->type);
+    if (!dequantize(d_.tok_embd->type, d_.tok_embd->data + (size_t)token * (n / ti->block_elems) * ti->block_bytes, e.data(), n))
+        throw std::runtime_error("no decoder for the embedding table");
+    rms_norm(e.data(), full(d_.mtp_enorm), in.data(), n, 1);
+    if (n_past_ > 0) rms_norm(res_.data(), full(d_.mtp_hnorm), hn.data(), n, hc);
+    mtp_res_.resize((size_t)hc * n);
+    for (int s = 0; s < hc; s++) {
+        std::copy(hn.begin() + (size_t)s * n, hn.begin() + (size_t)(s + 1) * n, in.begin() + n);
+        matvec(d_.mtp_eh_proj, in.data(), mtp_res_.data() + (size_t)s * n);
+    }
+    Vec inject, out(n);
+    auto add_back = [&]() {
+        for (int s = 0; s < hc; s++)
+            for (int i = 0; i < n; i++) mtp_res_[(size_t)s * n + i] += out[i] * inject[s];
+    };
+    Vec h = mix(mtp_res_, d_.mtp.attn_mix, &inject);
+    attention(il, slot_[il], h.data(), out.data());
+    add_back();
+    h = mix(mtp_res_, d_.mtp.ffn_mix, &inject);
+    feed_forward(il, h.data(), out.data());
+    add_back();
+    mtp_past_ = n_past_ + 1;
+    forced_mtp_.clear();
+    forced_mtp_blocks_.clear();
+}
+
+const std::vector<float> &Qwen4Ref::draft(int32_t next) {
+    if (!mtp_) throw std::runtime_error("the prediction block is off");
+    if (mtp_past_ != n_past_) throw std::runtime_error("the prediction block has seen this position already");
+    mtp_step(next);
+    const Vec h = mix(mtp_res_, d_.mtp_head_mix, nullptr);
+    mtp_logits_.resize(d_.n_vocab);
+    matvec(d_.output, h.data(), mtp_logits_.data());
+    return mtp_logits_;
 }
 
 const std::vector<float> &Qwen4Ref::eval(const int32_t *tokens, int n) {

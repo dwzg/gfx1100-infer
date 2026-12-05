@@ -91,6 +91,7 @@ quantiser), and, for `matvec_q.comp`, `matvec_acc.glsl` and `matvec_formats.glsl
 | `q4_idx_pool.comp` | `q4_idx_pool` | Sparse attention: the indexer's keys into their cache, and the key of each completed block |
 | `q4_idx_query.comp`, `q4_idx_score.comp` | `q4_idx_query`, `q4_idx_score` | Sparse attention: the indexer's query normalised and rotated; the score of every block the query sees, one lane per block, as many workgroups as the context has blocks |
 | `q4_idx_select.comp` | `q4_idx_pick`, `q4_idx_pick_l`; `q4_idx_select` | Sparse attention: chooses the best blocks for a query (a top-k by the scores' bits); `_l`: and writes the positions it attends to as a list; `q4_idx_select`: scores them too, in the one workgroup (`GFX_Q4_IDX_OLD=1`) |
+| `q4_mtp_in.comp` | `q4_mtp_in` | Multi-token-prediction block: its input rows, a token's embedding and the trunk's streams one position back, both normalised |
 | `q4_idx_union.comp`, `q4_attn_plan.comp` | `q4_idx_union`, `q4_attn_plan` | Sparse attention: the list of positions a tile of 16 queries attends to between them (or one query, where the selection did not write it); the sub-batches of the matrix-instruction attention kernels, whose rows are as long as the longest list (`GFX_Q4_NO_GATHER=1`: every position, masked) |
 
 ## Measurement

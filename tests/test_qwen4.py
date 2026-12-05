@@ -124,7 +124,8 @@ N_VOCAB = len(VOCAB)
 EOS = VOCAB.index("<|endoftext|>")
 
 
-def make_model(seed=20261204):
+def make_model(seed=20261204, mtp=False):
+    """mtp: with a multi-token-prediction block, one more (attention) layer and its own tensors, after the trunk's."""
     rng = np.random.default_rng(seed)
     W = {}   # name -> (array, type); arrays shaped as numpy sees them (outermost first)
 
@@ -153,7 +154,8 @@ def make_model(seed=20261204):
     W["per_layer_token_embd.weight"] = (rng.standard_normal((rows, PLE_HD)).astype(np.float16).astype(np.float32), T_F16)
 
     conv_dim = 2 * DN_S * DN_HK + DN_S * DN_HV
-    for il in range(N_LAYER):
+    recurrent = RECURRENT + ([False] if mtp else [])
+    for il in range(len(recurrent)):
         p = f"blk.{il}."
         merged = il % 2 == 0   # the merged tensors in even layers, the separate ones in odd layers
         for blk in ("hc_attn", "hc_ffn"):
@@ -164,7 +166,7 @@ def make_model(seed=20261204):
             else:
                 mat(p + blk + "_down.weight", RANK, hc_dim)
                 mat(p + blk + "_inject.weight", HC, hc_dim)
-        if RECURRENT[il]:
+        if recurrent[il]:
             if merged:
                 mat(p + "attn_qkv_gate.weight", conv_dim + DN_S * DN_HV, N_EMBD)
                 mat(p + "ssm_beta_alpha.weight", 2 * DN_HV, N_EMBD)
@@ -212,12 +214,21 @@ def make_model(seed=20261204):
         mat(p + "ffn_up_shexp.weight", FF_SH, N_EMBD)
         mat(p + "ffn_down_shexp.weight", N_EMBD, FF_SH)
 
+    if mtp:
+        p = f"blk.{N_LAYER}.nextn."
+        mat(p + "eh_proj.weight", N_EMBD, 2 * N_EMBD)
+        vec(p + "enorm.weight", N_EMBD)
+        vec(p + "hnorm.weight", hc_dim)
+        vec(p + "hc_head_norm.weight", hc_dim)
+        mat(p + "hc_head_down.weight", RANK, hc_dim)
+        mat(p + "hc_head_up.weight", hc_dim, RANK)
     mult = [int(x) for x in rng.integers(1 << 40, 1 << 45, size=NGRAM)]
     kv = [
         ("general.architecture", STR, ARCH),
         ("general.name", STR, "tiny-qwen4-test"),
         ("general.alignment", U32, 32),
-        (f"{ARCH}.block_count", U32, N_LAYER),
+        (f"{ARCH}.block_count", U32, len(recurrent)),
+        (f"{ARCH}.nextn_predict_layers", U32, 1 if mtp else 0),
         (f"{ARCH}.context_length", U32, 4096),
         (f"{ARCH}.embedding_length", U32, N_EMBD),
         (f"{ARCH}.attention.head_count", U32, N_HEAD),
@@ -239,7 +250,7 @@ def make_model(seed=20261204):
         (f"{ARCH}.attention.indexer.head_count", U32, IDX_H),
         (f"{ARCH}.attention.indexer.key_length", U32, IDX_D),
         (f"{ARCH}.attention.indexer.top_k", U32, IDX_TOP),
-        (f"{ARCH}.attention.compress_ratios", ARR, (U32, [0 if r else KPOOL for r in RECURRENT])),
+        (f"{ARCH}.attention.compress_ratios", ARR, (U32, [0 if r else KPOOL for r in recurrent])),
         (f"{ARCH}.expert_count", U32, N_EXP),
         (f"{ARCH}.expert_used_count", U32, N_USED),
         (f"{ARCH}.expert_feed_forward_length", U32, FF_EXP),
@@ -482,7 +493,7 @@ def moe(W, h, il):
     return out + shared * sigm(h @ get(W, p + "ffn_gate_inp_shexp.weight"))[:, None]
 
 
-def forward(W, tokens, mult):
+def forward(W, tokens, mult, streams=False):
     T = len(tokens)
     res = np.repeat(get(W, "token_embd.weight")[tokens][:, None, :], HC, axis=1)
     for il in range(N_LAYER):
@@ -492,8 +503,26 @@ def forward(W, tokens, mult):
         res = hc_combine(res, delta_net(W, h, il) if RECURRENT[il] else attention(W, h, il), inj)
         h, inj = hc_mix(W, res, f"blk.{il}.hc_ffn")
         res = hc_combine(res, moe(W, h, il), inj)
+    if streams:
+        return res   # [T, HC, N_EMBD]: what the prediction block reads, one position back
     h, _ = hc_mix(W, res, "output_hc", inject=False)
     return h @ get(W, "output.weight").T   # [T, vocab]
+
+
+def mtp_logits(W, tokens, mult):
+    """The multi-token-prediction block: at each position, its logits for the token after the next."""
+    il, p = N_LAYER, f"blk.{N_LAYER}.nextn."
+    res = forward(W, tokens, mult, streams=True)
+    before = np.concatenate([np.zeros_like(res[:1]), res[:-1]])   # the trunk's streams one position back; nothing at the start
+    e = rms(get(W, "token_embd.weight")[tokens], get(W, p + "enorm.weight"))
+    h = rms(before, get(W, p + "hnorm.weight").reshape(HC, N_EMBD))
+    x = np.concatenate([np.repeat(e[:, None, :], HC, axis=1), h], axis=-1) @ get(W, p + "eh_proj.weight").T
+    h, inj = hc_mix(W, x, f"blk.{il}.hc_attn")
+    x = hc_combine(x, attention(W, h, il), inj)
+    h, inj = hc_mix(W, x, f"blk.{il}.hc_ffn")
+    x = hc_combine(x, moe(W, h, il), inj)
+    h, _ = hc_mix(W, x, p + "hc_head", inject=False)
+    return h @ get(W, "output.weight").T
 
 
 # ---------------------------------------------------------------- the checks
@@ -515,6 +544,8 @@ def check_gpu(gfxi, work):
     configure_gpu()
     W, kv, mult = make_model()
     path = save(W, kv, os.path.join(work, "tiny-qwen4-gpu.gguf"))
+    Wm, kvm, _ = make_model(mtp=True)
+    path_mtp = save(Wm, kvm, os.path.join(work, "tiny-qwen4-gpu-mtp.gguf"))
     text = "The quick brown fox jumps over the lazy dog; it then naps in the warm sun<|endoftext|>and wakes up."
     failed = 0
     runs = {
@@ -532,6 +563,12 @@ def check_gpu(gfxi, work):
         "GPU engine against the reference, 8-bit cache": ["compare", path, "-p", text, "-n", "6", "--tol", "3e-3", "--kv8", "--follow"],
         "GPU engine against the reference, the prompt as guesses": ["compare", path, "-p", text, "-n", "2", "--tol", "1e-3", "--follow", "--guess"],
         "guessed tokens against one token at a time": ["test-guess", path],
+        # the multi-token-prediction block of a model that has one: its logits at every position, after a prompt in batches, and
+        # with the tokens evaluated as guesses, right and wrong in turn
+        "prediction block against the reference, one token at a time": ["test-mtp", path_mtp, "-p", text, "--tol", "1e-3"],
+        "prediction block against the reference, after a prompt in batches": ["test-mtp", path_mtp, "-p", text, "--tol", "1e-3", "--from", "60", "--batch", "16"],
+        "prediction block against the reference, after one large batch": ["test-mtp", path_mtp, "-p", text, "--tol", "1e-3", "--from", "80", "--batch", "128"],
+        "prediction block against the reference, tokens as guesses": ["test-mtp", path_mtp, "-p", text, "--tol", "1e-3", "--guess"],
         "conversation cache (continuing, branching, returning)": ["test-context", path],
     }
     for what, cmd in runs.items():
@@ -585,6 +622,21 @@ def main():
     same = np.array_equal(a, b)
     failed += not same
     print(f"{'ok  ' if same else 'FAIL'} the model split into two parts gives the same logits")
+    # The multi-token-prediction block, in a model that has one: the C++ reference's logits of the block at the last position.
+    Wm, kvm, multm = make_model(mtp=True)
+    with_block = save(Wm, kvm, os.path.join(work, "tiny-qwen4-mtp.gguf"))
+    for what in ("block boundary", "sparse attention, a tail of 3"):
+        path = os.path.join(work, "prompt.txt")
+        with open(path, "w") as f:
+            f.write(texts[what])
+        ids = [int(x) for x in subprocess.run([gfxi, "tokenize", with_block, "@" + path], check=True, capture_output=True, text=True).stdout.split()]
+        out = os.path.join(work, "mtp.bin")
+        subprocess.run([gfxi, "test-mtp", with_block, "-p", "@" + path, "--ref-only", "--logits", out], check=True, capture_output=True)
+        got, want = np.fromfile(out, dtype=np.float32), mtp_logits(Wm, ids[:-1], multm)[-1]
+        err = np.abs(got - want).max() / np.abs(want).max()
+        ok = err < 2e-4 and np.argmax(got) == np.argmax(want)
+        failed += not ok
+        print(f"{'ok  ' if ok else 'FAIL'} prediction block, {what}: {len(ids)} tokens, relative logit error {err:.2e}")
     if gpu:
         failed += check_gpu(gfxi, work)
     print("all passed" if not failed else f"{failed} failed")
