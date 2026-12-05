@@ -66,7 +66,7 @@ class ContextCache {
     bool push_guess(const int32_t *tokens, int n, const std::function<int32_t(const float *)> &next, std::vector<int32_t> &out);
     // The model's own guess at the token after `token`, which is pushed next (GpuModel::draft):
     // its logits, or null where the engine has no prediction block or no room for two tokens.
-    const float *draft(int32_t token);
+    int32_t draft_top(int32_t token);   // the prediction block's guess for the token after `token`, or -1
     int length() const;                  // tokens in the current conversation
     int limit() const;                   // longest conversation the engine can hold
     void clear();                        // forget everything (after an error)

@@ -242,8 +242,7 @@ int cmd_run(int argc, char **argv) {
         }
         bool from_block = false;
         if (n == 1 && drafting && n_gen + 1 <= n_predict && gpu->n_past() + 2 <= gpu->n_ctx()) {
-            const float *dl = gpu->draft(t);
-            group[1] = argmax(dl, nv);
+            group[1] = gpu->draft_top(t);
             if (!tok.is_eog(group[1])) {
                 n = 2;
                 from_block = true;

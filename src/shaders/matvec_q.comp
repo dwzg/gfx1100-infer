@@ -236,6 +236,9 @@ layout(push_constant) uniform PC { uint n_sb; uint stride; uint n_rows; uint row
 #define X4(i) x4[(i) >> 2]
 #define XS(i) xs[i]
 #endif
+#ifdef ROWIDS
+layout(binding = 6) readonly buffer BRI { uint rowids[]; };
+#endif
 #ifdef PAIR
 // The matrix holds a gate and an up projection with their rows interleaved (gate 0, up 0, gate 1,
 // ...). Instead of the rows, the kernel writes the gated activation of each pair and its sums
@@ -409,6 +412,14 @@ void main() {
     uint row = gl_GlobalInvocationID.x * uint(ROWS);   // the first of this lane's rows (the stride is a multiple of 64)
 #elif defined(ESEG)
     uint row = gl_WorkGroupID.x * 64u + (gl_LocalInvocationID.x & 63u);
+#elif defined(ROWIDS)
+    // ROWIDS: lane i computes row rowids[i] (if it is one of this chunk's) and writes y[i]; y_stride
+    // is the number of lanes. For the few rows of a large matrix that are wanted exactly.
+    uint lane = gl_GlobalInvocationID.x;
+    if (lane >= pc.y_stride) return;
+    uint rid = rowids[lane];
+    if (rid < pc.row0 || rid >= pc.row0 + pc.n_rows) return;
+    uint row = rid - pc.row0;
 #else
     uint row = gl_GlobalInvocationID.x;
 #endif
@@ -468,6 +479,10 @@ void main() {
     }
 #ifdef PAIR
     write_pairs(g_tot, pc.row0 >> 1, row);
+    return;
+#endif
+#ifdef ROWIDS
+    y[lane] = g_tot;
     return;
 #endif
 #ifdef HCMIX

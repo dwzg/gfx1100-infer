@@ -18,6 +18,7 @@
 
 #include "core/env.h"
 #include "core/quant.h"
+#include "core/sampler.h"
 #include "core/threads.h"
 #include "gpu_internal.h"
 #include "gpu_model.h"
@@ -492,6 +493,10 @@ GpuModel::GpuModel(Device &dev, const GGUF &g, const Qwen4Desc &desc, int n_ctx,
         }
         draft_logits_ = scratch(D.n_vocab);
         draft_logits_host_ = dev_.alloc_host(4ull * D.n_vocab);
+        const uint32_t n_cand = (D.n_vocab + 255) / 256;
+        draft_cand_ = scratch(n_cand);
+        draft_exact_ = scratch(n_cand);
+        draft_top_host_ = dev_.alloc_host(8ull * n_cand);
     }
 
     q.res = scratch(B * hcn);
@@ -863,7 +868,8 @@ void GpuModel::q4_mtp_input(Pass &pass) {
 
 // The block alone for the token that follows what has been evaluated: its caches at that position
 // (the pass that evaluates the token writes the same there again), and its logits.
-const float *GpuModel::draft(int32_t next) {
+// which: 0 the whole projection, 1 the coarse one, 2 the coarse one with the candidates' rows exactly.
+void GpuModel::run_draft(int32_t next, int which) {
     if (!mtp_) throw std::runtime_error("this model was loaded without a multi-token-prediction block");
     Q4 &q = *q4_;
     const int n_past = seqs_[active_].len;
@@ -871,7 +877,7 @@ const float *GpuModel::draft(int32_t next) {
     take_pages((uint32_t)n_past, 1);
     prep_batch(&next, 1, (uint32_t)n_past);
     const bool dense = q4_dense((uint32_t)n_past, 1);
-    auto &slot = drafts_[dense ? 0 : 1];
+    auto &slot = drafts_[(dense ? 0 : 1) + 2 * which];
     if (!slot) {
         slot = std::make_unique<Program>(dev_);
         Program &p = *slot;
@@ -883,15 +889,49 @@ const float *GpuModel::draft(int32_t next) {
         q4_layer(pass, q.d.n_layer, q.mres, normed, nullptr);
         q4_mix(pass, q.mres, 1, q.mtp_head, act_.h_last, false, false);
         p.label("output");
+        coarse_ = which != 0;
         matmul(p, output_, act_.h_last, draft_logits_, 1);
+        coarse_ = false;
         flush_sums(p);
-        p.copy(draft_logits_, draft_logits_host_);
+        if (which == 2) {
+            const uint32_t nv = (uint32_t)d_.n_vocab, n_cand = (nv + 255) / 256;
+            p.dispatch(dev_.pipeline("q4_topwg"), {R(draft_logits_), W(draft_cand_)}, &nv, sizeof nv, n_cand);
+            const Matrix &m = output_;
+            uint32_t row0 = 0;
+            for (size_t c = 0; c < m.chunks.size(); c++) {
+                PcMatvecQ pc{m.n_in / m.fmt->sb_cols, m.stride(c), m.chunk_rows[c], row0, 0, 0, 0, 0, n_cand};
+                p.dispatch(dev_.pipeline(std::string("rows") + (m.fmt->kernel + 6)),
+                           {R(m.chunks[c]), R(act_.h_last.v), R(act_.h_last.s), W(draft_exact_), R(dummy_), R(dummy_), R(draft_cand_)}, &pc, sizeof pc,
+                           (n_cand + 63) / 64);
+                row0 += m.chunk_rows[c];
+            }
+            p.copy(draft_cand_, draft_top_host_.sub(0, 4ull * n_cand));
+            p.copy(draft_exact_, draft_top_host_.sub(4ull * n_cand, 4ull * n_cand));
+        } else p.copy(draft_logits_, draft_logits_host_);
         seg_ = false;
         p.before_step = nullptr;
         p.finish();
     }
     slot->run();
+}
+
+bool GpuModel::draft_coarse() const { return mtp_ && output_.fmt && output_.fmt->type == T_Q6_K && !env(Env::Q4_DRAFT_EXACT); }
+
+const float *GpuModel::draft(int32_t next, bool coarse) {
+    run_draft(next, coarse ? 1 : 0);
     return (const float *)draft_logits_host_.mapped;
+}
+
+int32_t GpuModel::draft_top(int32_t next) {
+    if (!draft_coarse()) return argmax(draft(next), d_.n_vocab);
+    run_draft(next, 2);
+    const uint32_t n_cand = ((uint32_t)d_.n_vocab + 255) / 256;
+    const uint32_t *cand = (const uint32_t *)draft_top_host_.mapped;
+    const float *exact = (const float *)draft_top_host_.mapped + n_cand;
+    uint32_t best = 0;
+    for (uint32_t i = 1; i < n_cand; i++)
+        if (exact[i] > exact[best] || (exact[i] == exact[best] && cand[i] < cand[best])) best = i;
+    return (int32_t)cand[best];
 }
 
 // One layer on the streams `res`: the n-gram embedding if it is this layer's, the token mixer

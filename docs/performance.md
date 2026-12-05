@@ -90,7 +90,7 @@ b13004, the first that loads the model.
 | Prompt of 30,000 tokens, average | 3,711 (batches of 512), 3,980 (1,024); a 30,663-token text 3,637 and 4,029 | 2,812 (its default, 2,048 with 512 at a time) |
 | Prompt, a batch 30,000 tokens deep | 3,941 | not measured |
 | Generation, rewriting a 70-line file with one name changed (1,200 tokens out, `gfxi run`) | 803 tok/s with lookup (639 before item 28), 169 without (the same text) | not measured |
-| Generation with the model's own guesses (`--mtp`, [item 29](lab-notes.md#item-29)), 400 tokens of code / prose / a rewrite | 225.6 / 215.1 / 236.4 (180 / 180 / 178 without; the same text for the first and the last) | 160.0 / 151.9 / 166.8 with `--spec-type draft-mtp` (126.5 without) |
+| Generation with the model's own guesses (`--mtp`, [item 29](lab-notes.md#item-29)), 400 tokens of code / prose / a rewrite | 231.6 / 222.7 / 238.7 (180 / 180 / 178 without; the same text for the first and the last) | 160.0 / 151.9 / 166.8 with `--spec-type draft-mtp` (126.5 without) |
 | `UD-IQ2_XXS` | | |
 | Generation, start of a context / 30,000 tokens in | 203 / 183.8 | 152.4 / not measured |
 | Prompt, 512 benchmark tokens | 4,465 | 3,575 |

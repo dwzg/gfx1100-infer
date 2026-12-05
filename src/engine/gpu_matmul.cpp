@@ -171,7 +171,9 @@ void GpuModel::matmul(Program &p, const Matrix &m, const Vec &x, const Buffer &y
                 sums_.push_back({part, y.sub(0, 4ull * m.n_out), m.n_out, segs, m.n_out});
             } else {
                 PcMatvecQ pc{m.n_in / m.fmt->sb_cols, stride, rows, row0, flags};
-                p.dispatch(dev_.pipeline(m.fmt->kernel, {}, wave_single()), b, &pc, sizeof pc, groups);
+                const char *kernel = m.fmt->kernel;
+                if (coarse_ && m.fmt->type == T_Q6_K) kernel = "coarse_q6_k";
+                p.dispatch(dev_.pipeline(kernel, {}, wave_single()), b, &pc, sizeof pc, groups);
             }
         } else if (batched) {
             PcMatmat pc{m.n_in, rows, row0, flags, n_tokens, m.n_out};

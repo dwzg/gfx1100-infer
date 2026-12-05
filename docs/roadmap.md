@@ -37,10 +37,10 @@ What is open, roughly in the order it would be taken up.
      takes 3.5; the rest is about 680 steps at 2 to 3 us each. Steps that could be merged:
      the mixer's down projection with its activation, the delta-net's three small steps,
      the router's product with the choice of experts. The output projection is 0.58 ms of
-     every token and of every draft; a draft needs only the largest logit, so a coarser
-     copy of the matrix would do for it.
+     every token; the draft's now goes through the weights' high bits (Q6_K only; the
+     2-bit file's Q5_K has one high bit, too few).
    - The multi-token-prediction block gives one guess per step (`--mtp`,
-     [item 29](lab-notes.md#item-29)): +20 to +33% generation. Open: a second guess from the
+     [item 29](lab-notes.md#item-29)): +24 to +34% generation. Open: a second guess from the
      block's own output where the first is nearly always right; guesses in `gfxi chat`;
      `gfxi plan` with the block; whether it should be on by default where the context that
      is left is enough.

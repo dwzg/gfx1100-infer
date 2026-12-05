@@ -705,13 +705,35 @@ int cmd_test_mtp(int argc, char **argv) {
         }
         p0 += nb;
     }
-    int n = 0, agree = 0, text_right = 0, trunk_right = 0, tops_differ = 0, round = 0, n_drafts = 0;
+    int n = 0, agree = 0, text_right = 0, trunk_right = 0, tops_differ = 0, round = 0, n_drafts = 0, n_coarse = 0, coarse_differ = 0, coarse_text = 0,
+        exact_text = 0, top_wrong = 0;
     double worst = 0, worst_trunk = 0, sum = 0;
     for (size_t p = (size_t)from; p + 1 < ids.size(); p++) {
         std::vector<float> gd;
         if (gpu) {
+            // the guess generation takes: from the projection's high bits
+            const int32_t coarse_top = gpu->draft_top(ids[p]);
+            std::vector<float> cl;
+            if (gpu->draft_coarse()) {
+                const float *c = gpu->draft(ids[p], true);
+                cl.assign(c, c + nv);
+            }
             const float *l = gpu->draft(ids[p]);
             gd.assign(l, l + nv);
+            if (!cl.empty()) {
+                // what draft_top has to give: of the largest coarse logit of every 256, the one whose logit is largest
+                float best = -3e38f;
+                bool is_cand = false;
+                for (size_t g0 = 0; g0 < nv; g0 += 256) {
+                    const size_t c = g0 + (size_t)argmax(cl.data() + g0, (int)std::min<size_t>(256, nv - g0));
+                    best = std::max(best, l[c]);
+                    is_cand |= (int32_t)c == coarse_top;
+                }
+                top_wrong += !is_cand || l[coarse_top] < best - 1e-4f * std::max(1.0f, std::fabs(best));
+            }
+            n_coarse++;
+            coarse_differ += coarse_top != top(l, nv);
+            coarse_text += coarse_top == ids[p + 1], exact_text += top(l, nv) == ids[p + 1];
             std::vector<int> ex, bl;
             gpu->draft_choices(ex, bl);
             ref.force_draft(ex, bl);
@@ -768,7 +790,11 @@ int cmd_test_mtp(int argc, char **argv) {
            "(%.1f%%)\n",
            n, agree, 100.0 * agree / n, text_right, 100.0 * text_right / n, trunk_right, 100.0 * trunk_right / n);
     if (!gpu) return 0;
-    const bool ok = worst <= tol;
+    if (gpu->draft_coarse())
+        printf("the guess through the coarse projection is another token than from the whole at %d of %d positions; it is the text's token at %d, the whole's "
+               "at %d; it is not the best of its candidates at %d\n",
+               coarse_differ, n_coarse, coarse_text, exact_text, top_wrong);
+    const bool ok = worst <= tol && top_wrong == 0;
     printf("%s: the block's logits on the card against the reference at %d positions: worst relative error %.2e, mean %.2e (tolerance %.0e), %d first choices "
            "differ; the trunk's worst %.2e\n",
            ok ? "PASS" : "FAIL", n_drafts, worst, sum / std::max(1, n_drafts), tol, tops_differ, worst_trunk);

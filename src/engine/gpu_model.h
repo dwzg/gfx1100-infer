@@ -119,7 +119,14 @@ class GpuModel {
     // choice}. The block has caches of its own and runs over every position along with the
     // trunk, so this is one layer and the output projection, 0.9 ms.
     bool has_draft() const { return mtp_; }
-    const float *draft(int32_t next);
+    // coarse: the output projection from the two high bits of its weights only (Q6_K): logits to
+    // choose candidates by, at two fifths of the bytes.
+    const float *draft(int32_t next, bool coarse = false);
+    // The block's first choice alone, as generation wants it: the coarse projection, the largest of
+    // every 1,024 of its logits as candidates, and their rows exactly. The same token as from
+    // draft()'s logits unless the largest is not its 1,024's largest in the coarse ones.
+    int32_t draft_top(int32_t next);
+    bool draft_coarse() const;   // whether draft_top goes that way (a Q6_K output matrix), or takes the largest of draft()'s logits
     void draft_choices(std::vector<int> &experts, std::vector<int> &blocks);   // with trace_experts: what the block chose in the last draft()
     int eval_guess(const int32_t *tokens, int n, const std::function<int32_t(const float *logits)> &next, std::vector<int32_t> &out);
 
@@ -287,6 +294,7 @@ class GpuModel {
     void record_qwen4(Program &p, uint32_t N, bool all_logits, uint32_t attn_subs, bool no_logits, bool dense, bool wide);
     // One layer of a Qwen 4 pass on the streams `res` (il = n_layer: the prediction block's).
     void q4_layer(Pass &pass, int il, const Buffer &res, bool &normed, const Q4Mix *after);
+    void run_draft(int32_t next, int which);
     void q4_mtp_input(Pass &pass);   // the prediction block's streams from the tokens' embeddings and the trunk's streams one position back
     uint32_t prep_batch(const int32_t *tokens, int n, uint32_t pos0);   // a batch's host inputs; returns its attention sub-batches
     void q4_guess_replay(Program &p, int kept);   // the n-gram history again for the kept tokens of a guess
@@ -310,8 +318,9 @@ class GpuModel {
     Buffer shadow_;   // GPU copy of the linear-attention state, to take a guess back
     std::unique_ptr<Program> shadow_save_, shadow_load_;
     bool mtp_ = false;   // Qwen 4: the prediction block is loaded and runs with every pass
-    std::unique_ptr<Program> drafts_[2];   // draft(): the block alone for one token, without and with the choice of blocks
-    Buffer draft_logits_, draft_logits_host_;
+    bool coarse_ = false;   // while recording: single-token products of Q5_K and Q6_K matrices read the high bits only
+    std::unique_ptr<Program> drafts_[6];   // draft(): the block alone for one token, without and with the choice of blocks
+    Buffer draft_logits_, draft_logits_host_, draft_cand_, draft_exact_, draft_top_host_;
     std::map<int, std::unique_ptr<Program>> replays_;   // by number of tokens: the state update again, for the kept tokens of a guess
     Program &guess_replay(int kept);
     struct Seq {

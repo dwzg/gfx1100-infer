@@ -27,7 +27,7 @@ import numpy as np
 # ---------------------------------------------------------------- a GGUF writer (numpy only)
 
 U8, I8, U16, I16, U32, I32, F32, BOOL, STR, ARR, U64, I64, F64 = range(13)
-T_F32, T_F16, T_Q8_0 = 0, 1, 8
+T_F32, T_F16, T_Q8_0, T_Q6_K = 0, 1, 8, 14
 
 
 def q8_0(a):
@@ -40,6 +40,33 @@ def q8_0(a):
     raw[:, :2] = d.view(np.uint8).reshape(-1, 2)
     raw[:, 2:] = qs.view(np.uint8)
     return raw.tobytes(), (qs.astype(np.float32) * d.astype(np.float32)[:, None]).reshape(a.shape)
+
+
+class Coded(np.ndarray):
+    """Decoded values that carry the bytes they were decoded from (raw)."""
+
+
+def q6_k(a):
+    """A Q6_K encoding of the rows of a (a multiple of 256 wide): the values it decodes to, with the bytes as .raw.
+    Blocks of 256: 128 bytes of low nibbles, 64 of high bit pairs, 16 scales, one half-precision factor."""
+    w = a.reshape(-1, 16, 16).astype(np.float32)                    # [block][sub-block][16]
+    s = np.abs(w).max(axis=2) / 31                                  # a sub-block's step
+    d = (s.max(axis=1) / 127).astype(np.float16)
+    df = np.maximum(d.astype(np.float32), 1e-30)[:, None]
+    sc = np.clip(np.round(s / df), 1, 127).astype(np.int8)
+    code = (np.clip(np.round(w / (df * sc)[:, :, None]), -32, 31) + 32).astype(np.uint8).reshape(-1, 2, 4, 32)   # [block][half][quarter][l]
+    raw = np.zeros((code.shape[0], 210), dtype=np.uint8)
+    for n in range(2):
+        for q in range(4):
+            c = code[:, n, q, :]
+            lo = slice(64 * n + 32 * (q & 1), 64 * n + 32 * (q & 1) + 32)
+            raw[:, lo] |= (c & 15) << (4 if q >= 2 else 0)
+            raw[:, 128 + 32 * n:128 + 32 * n + 32] |= (c >> 4) << (2 * q)
+    raw[:, 192:208] = sc.view(np.uint8)
+    raw[:, 208:] = d.view(np.uint8).reshape(-1, 2)
+    dec = ((code.reshape(-1, 16, 16).astype(np.float32) - 32) * (d.astype(np.float32)[:, None] * sc)[:, :, None]).reshape(a.shape).view(Coded)
+    dec.raw = raw.tobytes()
+    return dec
 
 
 def _str(s):
@@ -64,7 +91,7 @@ def write_gguf(path, kv, tensors, align=32):
         head += _str(k) + struct.pack("<I", t) + _value(t, v)
     blobs, offset = [], 0
     for name, a, tt in tensors:
-        data = q8_0(a)[0] if tt == T_Q8_0 else np.ascontiguousarray(a, dtype=np.float32 if tt == T_F32 else np.float16).tobytes()
+        data = a.raw if tt == T_Q6_K else q8_0(a)[0] if tt == T_Q8_0 else np.ascontiguousarray(a, dtype=np.float32 if tt == T_F32 else np.float16).tobytes()
         dims = list(reversed(a.shape))
         head += _str(name) + struct.pack("<I", len(dims)) + b"".join(struct.pack("<Q", d) for d in dims) + struct.pack("<IQ", tt, offset)
         pad = (-len(data)) % align
@@ -147,6 +174,9 @@ def make_model(seed=20261204, mtp=False):
     hc_dim = HC * N_EMBD
     W["token_embd.weight"] = (rng.standard_normal((N_VOCAB, N_EMBD)).astype(np.float16).astype(np.float32), T_F16)
     mat("output.weight", N_VOCAB, N_EMBD)
+    if mtp and N_EMBD % 256 == 0:
+        # Q6_K, as the real file's: the engine then takes the block's guess through a coarse projection
+        W["output.weight"] = (q6_k(W["output.weight"][0]), T_Q6_K)
     vec("output_hc_norm.weight", hc_dim)
     mat("output_hc_down.weight", RANK, hc_dim)
     mat("output_hc_up.weight", hc_dim, RANK)

@@ -306,13 +306,13 @@ bool ContextCache::push(int32_t token) {
     return true;
 }
 
-const float *ContextCache::draft(int32_t token) {
-    if (!m_.has_draft()) return nullptr;
+int32_t ContextCache::draft_top(int32_t token) {
+    if (!m_.has_draft()) return -1;
     const int len = (int)cur_->tokens.size();
-    if (len + 2 > m_.n_ctx()) return nullptr;
+    if (len + 2 > m_.n_ctx()) return -1;
     while (m_.pages_needed(cur_->seq, len + 2) > m_.pages_free())
-        if (!evict_one(cur_)) return nullptr;
-    return m_.draft(token);
+        if (!evict_one(cur_)) return -1;
+    return m_.draft_top(token);
 }
 
 bool ContextCache::push_guess(const int32_t *tokens, int n, const std::function<int32_t(const float *)> &next, std::vector<int32_t> &out) {

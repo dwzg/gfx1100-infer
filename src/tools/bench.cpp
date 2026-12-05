@@ -181,6 +181,22 @@ int cmd_bench(int argc, char **argv) {
                 printf("a guess of %d tokens, %s: %.2f ms\n", guess, wrong ? "wrong from the second" : "all right", sum / rounds * 1e3);
             }
         }
+        if (gpu.has_draft()) {
+            // The prediction block's guess for the token after the next, as generation asks for it:
+            // one small pass, and the largest of its logits.
+            const int rounds = 64;
+            for (int whole = 0; whole < 2; whole++) {
+                double sum = 0;
+                for (int r = -8; r < rounds; r++) {
+                    auto t1 = std::chrono::steady_clock::now();
+                    const int32_t tk = toks[(r + 8) % (int)toks.size()];
+                    volatile int32_t best = whole ? argmax(gpu.draft(tk), (int)gpu.logits().size()) : gpu.draft_top(tk);
+                    (void)best;
+                    if (r >= 0) sum += seconds_since(t1);
+                }
+                printf("the block's guess%s: %.2f ms\n", whole ? ", from the whole projection" : "", sum / rounds * 1e3);
+            }
+        }
         if (profile) {
             // Every dispatch as its own submission, timed until it has finished.
             auto run_profile = [&](const char *what, int n_eval, int n_each) {

@@ -67,7 +67,7 @@ Two things to know before relying on it:
 - **Prompts** in batches on the card's matrix instructions, **generation** at the rate the
   card's memory allows, and **speculative decoding by lookup**: where a reply repeats text
   from its context, up to 16 tokens are guessed and checked in one pass. Qwen 4 can guess
-  with its own multi-token-prediction block as well (`--mtp`: 215 to 236 tok/s instead of 180).
+  with its own multi-token-prediction block as well (`--mtp`: 223 to 239 tok/s instead of 180).
 - **Long contexts:** a half-precision or 8-bit attention cache, sized automatically
   (`--ctx max`: over 200,000 tokens for the 27B model with the 8-bit cache), saved to and
   restored from disk, and shared between conversations in the server.

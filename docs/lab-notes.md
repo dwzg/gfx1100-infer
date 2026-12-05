@@ -1212,13 +1212,37 @@ temperature now takes the lower token first, where the order was unspecified).
 |---|---|---|
 | `UD-Q4_K_S`, the pass alone, start of a context / 30,000 tokens in | 173.0 / 153.8 | 186.4 / 165.3 |
 | `gfxi run`, 400 tokens, code / prose / a rewrite | 164.6 / 164.3 / 163.0 | 180 / 180 / 178 (two runs between 172 and 180) |
-| the same with `--mtp` | 208.7 / 193.2 / 219.8 | 225.6 / 215.1 / 236.4 |
+| the same with `--mtp` | 208.7 / 193.2 / 219.8 | 231.6 / 222.7 / 238.7 (225.6 / 215.1 / 236.4 before the draft's coarse projection, below) |
 | a guess of two / of four tokens | 7.0 / 8.1 ms | 6.6 / 7.7 ms |
 | the 70-line rewrite, lookup / plain | 752 / 155 | 803 / 169 |
 | `UD-IQ2_XXS`, the pass alone, start / 30,000 in | 178.1 / 159.6 | 203 / 183.8 |
 | `UD-IQ2_XXS`, `gfxi run`, code / prose, plain | 167.2 / 165.1 | 189.6 / 191.1 |
 | the same with `--mtp` | 213.9 / 204.7 | 231.6 / 223.4 |
 | `UD-IQ2_XXS`, the rewrite, lookup / plain | 725 / 160 | 774 / 178 |
+
+**The draft's projection.** With `--mtp` a step is the block's guess (0.87 ms) and a pass of
+two tokens (6.8 ms with the block's layer in it). Two thirds of the guess is the output
+projection, 417 MB of Q6_K, and all that is wanted of it is the largest logit, which need
+not even be right. Q6_K keeps the two high bits of its weights apart from the low nibbles,
+so `coarse_q6_k` reads the high bits and the scales alone, two fifths of the bytes, with the
+nibble taken as 7 or 8.
+- The largest coarse logit as the guess: 0.49 ms, and too coarse. It is another token than
+  the whole projection's at 29% of the positions of a foreign text, and generation lost
+  more guesses than the time was worth (code: 163 of 236 right and 217 tok/s, against 179
+  of 220 and 224).
+- So the coarse logits only choose candidates: the largest of every 256 (`q4_topwg`), whose
+  970 rows are then computed exactly (`rows_q6_k`: the product kernel with a row number
+  per lane), and the host takes the largest of those. 0.55 ms; another token at 8% of the
+  foreign text's positions, nearly all of them where neither guess is the text's (102
+  against 104 right of 199), and on the model's own output 176 of 223 against 179 of 220.
+  Candidates from every 1,024: 0.52 ms and 15%; from every 64: 0.75 ms and 6%.
+- The 2-bit file's output matrix is Q5_K, with one high bit: there the same scheme cost as
+  many guesses as it saved time (232 against 232 tok/s on code, 219 against 222 on prose),
+  so it keeps the whole projection.
+
+`gfxi test-mtp` checks at every position that the guess is the best of its candidates, from
+the coarse and the whole logits of the same position; the tiny test model's output matrix
+is Q6_K for that. `gfxi bench --mtp` prints the guess's time both ways.
 
 **A text that parted.** The prose task's 400 tokens with `--mtp` are no longer the bytes
 without it. `gfxi run --near 0.02` names the place: at token 196 the two largest logits are

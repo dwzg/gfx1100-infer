@@ -68,7 +68,8 @@ the right thing on the card, or how fast. For that:
 3. **Against itself**: `gfxi test-repeat` (the same batch several times must give the same
    bits, and prints a checksum of the logits), `gfxi test-guess` (with `-p <text> --at N`: the tokens from position N as a batch, as a guess and
    one at a time, from the same state, with the experts each way chose), `gfxi test-context`.
-   Qwen 4's prediction block: `gfxi test-mtp` (the card against the reference at every position of a text, `--guess`: with the tokens as guesses).
+   Qwen 4's prediction block: `gfxi test-mtp` (the card against the reference at every position of a text, `--guess`: with the tokens as guesses;
+   and the guess generation takes, through the coarse projection, against the whole projection's logits). `gfxi bench --mtp` prints the guess's time both ways.
 4. **Speed**: `gfxi bench <model.gguf>`, with `--batch N --each-logits` for the small batches and
    `--profile` for the time per kernel (every step a submission of its own: for large batches) or `--timeline` (the device's clock inside the one submission: for single tokens and small batches, whose steps are short; [item 30](lab-notes.md#item-30)).
    `gfxi run --near X` reports the tokens whose two largest logits are closer than X, where a text can part from another run's.

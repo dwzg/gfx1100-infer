@@ -78,6 +78,9 @@ foreach(fmt Q4_K Q5_K Q6_K Q3_K IQ4_XS IQ4_NL Q4_0 Q8_0 NVFP4 IQ3_S IQ3_XXS IQ2_
   gfx_shader(expertpair4_${fmt_lower} matvec_q.comp FMT_${fmt} EXPERT PAIR ESEG=4)
   gfx_shader(mixup_${fmt_lower} matvec_q.comp FMT_${fmt} HCMIX)
 endforeach()
+gfx_shader(coarse_q6_k matvec_q.comp FMT_Q6_K COARSE)
+gfx_shader(rows_q6_k matvec_q.comp FMT_Q6_K ROWIDS)
+gfx_shader(q4_topwg q4_topwg.comp)
 # Matrix products besides matvec_q.comp
 gfx_shader(blocksum blocksum.comp)
 gfx_shader(psum psum.comp)

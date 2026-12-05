@@ -566,8 +566,9 @@ class Service {
                 // Where lookup has no guess: the model's own, from its prediction block.
                 bool from_block = false;
                 if (n == 1 && opt_.mtp) {
-                    if (const float *dl = cache_.draft(token)) {
-                        group[1] = argmax(dl, (int)cache_.logits().size());
+                    const int32_t guess = cache_.draft_top(token);
+                    if (guess >= 0) {
+                        group[1] = guess;
                         from_block = !tok_.is_eog(group[1]);
                         if (from_block) n = 2;
                     }
