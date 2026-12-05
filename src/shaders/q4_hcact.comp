@@ -1,0 +1,53 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_clustered : require
+// Qwen 4's stream mixer, middle step (see GpuModel::q4_mix): from the low-rank product of the
+// normalised streams, divided by the number of streams, the activation the up projection reads
+// (SiLU of the first r values, with its sums over blocks of 16) and, flags 1, the weights the
+// block's output is added back to the streams with (2 sigmoid of the next hc values). The
+// product comes as `segs` partial results, seg_stride elements apart, and is added up here.
+// One lane per value, one workgroup per 64 values and token.
+#include "common.glsl"
+layout(local_size_x = 64) in;
+layout(binding = 0) readonly buffer BL { float lo[]; };       // [segment][token][lo_stride]
+layout(binding = 1) writeonly buffer BA { float act[]; };     // [token][r]
+layout(binding = 2) writeonly buffer BAS { float acts[]; };   // [token][r / 16]
+layout(binding = 3) writeonly buffer BI { float inj[]; };     // [token][hc]
+layout(push_constant) uniform PC { uint r; uint hc; uint lo_stride; uint flags; uint segs; uint seg_stride; } pc;
+
+// A driver whose subgroups are narrower than 16 lanes (Mesa's CPU driver: 8) cannot sum a cluster
+// of 16; there the sums go through shared memory.
+shared float blk[64];
+float sum16(float v) {
+    if (gl_SubgroupSize >= 16u) return subgroupClusteredAdd(v, 16u);
+    uint l = gl_LocalInvocationID.x;
+    blk[l] = v;
+    barrier();
+    float b = 0.0;
+    for (uint k = 0u; k < 16u; k++) b += blk[(l & ~15u) + k];
+    return b;
+}
+
+void main() {
+    uint j = gl_GlobalInvocationID.x, t = gl_WorkGroupID.y;
+    bool on = j < pc.r + ((pc.flags & 1u) != 0u ? pc.hc : 0u);
+    uint e = t * pc.lo_stride + (on ? j : 0u);
+    // eight segments per step, a loop of known length: its loads are issued together (one at a
+    // time, the 64 segments of a single token's product were 9 us of waiting, 81 times per token)
+    float s = 0.0;
+    for (uint k = 0u; k < pc.segs; k += 8u) {
+        float p8 = 0.0;
+        for (uint j = 0u; j < 8u; j++) { float v = lo[min(k + j, pc.segs - 1u) * pc.seg_stride + e]; p8 += k + j < pc.segs ? v : 0.0; }
+        s += p8;
+    }
+    s /= float(pc.hc);
+    float v = on && j < pc.r ? silu(s) : 0.0;
+    float b = sum16(v);
+    if (!on) return;
+    if (j < pc.r) {
+        act[t * pc.r + j] = v;
+        if ((j & 15u) == 0u) acts[(t * pc.r + j) >> 4] = b;
+    } else inj[t * pc.hc + j - pc.r] = 2.0 * sigmoid(s);
+}

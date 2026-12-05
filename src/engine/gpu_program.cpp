@@ -19,13 +19,15 @@ namespace gfx {
 // The forward pass for N tokens at consecutive positions, recorded once per N and resubmitted.
 // Everything position dependent (first position, rotation tables, dispatch sizes of the
 // position-parallel attention kernels) is read from host buffers at submission time.
-Program &GpuModel::program(int n_tokens, bool all_logits, uint32_t attn_subs, bool no_logits) {
+Program &GpuModel::program(int n_tokens, bool all_logits, uint32_t attn_subs, bool no_logits, bool dense, bool wide) {
     if (ink_) no_logits = false;
-    auto &slot = programs_[n_tokens + (all_logits ? k_all_logits : 0) + (no_logits ? k_no_logits : 0) + (int)attn_subs * k_attn_subs];
+    auto &slot = programs_[n_tokens + (wide ? k_wide : 0) + (dense ? k_dense : 0) + (all_logits ? k_all_logits : 0) + (no_logits ? k_no_logits : 0) +
+                           (int)attn_subs * k_attn_subs];
     if (slot) return *slot;
-    if (ink_) {
+    if (ink_ || q4_) {
         slot = std::make_unique<Program>(dev_);
-        record_inkling(*slot, (uint32_t)n_tokens, all_logits, attn_subs);
+        if (ink_) record_inkling(*slot, (uint32_t)n_tokens, all_logits, attn_subs);
+        else record_qwen4(*slot, (uint32_t)n_tokens, all_logits, attn_subs, no_logits, dense, wide);
         slot->finish();
         return *slot;
     }
@@ -67,8 +69,8 @@ bool GpuModel::record_norm(Pass &pass, const Buffer &xin, const Buffer &add, con
         struct {
             uint32_t n, segs, seg_stride;
             float eps;
-            uint32_t flags;
-        } pc{len, add.valid() ? 1u : 0u, 0, d_.norm_eps, half ? 1u : 0u};
+            uint32_t flags, wgroups;
+        } pc{len, add.valid() ? 1u : 0u, 0, d_.norm_eps, half ? 1u : 0u, 1};
         Buffer addend = add.valid() ? add : dummy_;
         for (size_t i = 0; i < sums_.size(); i++) {
             const PendingSum &ps = sums_[i];
@@ -99,6 +101,7 @@ void GpuModel::record_delta_net(Pass &pass, Layer &l) {
     const uint64_t n16 = pass.n16;
     const int S = d_.dn_head_dim, HK = d_.dn_k_heads, HV = d_.dn_v_heads, C = d_.dn_conv_dim();
     const bool dn_reg = S == 128 && !env(Env::DN_OLD);   // the kernels that keep the state in registers
+    if (dn_sigmoid_ && !dn_reg) throw std::runtime_error("this model's delta-net layers need the kernels for heads of 128 (and no GFX_DN_OLD)");
     // A guess (eval_guess): what this layer feeds its state update goes to buffers of its
     // own instead of the shared scratch, so the update can be done again for fewer tokens.
     const bool keep = all_logits && dn_reg && l.g_qkv.valid();
@@ -147,7 +150,7 @@ void GpuModel::record_delta_net(Pass &pass, Layer &l) {
             uint32_t hv_total;
             float eps;
             uint32_t segs, stride, flags;
-        } pn{(uint32_t)HV, d_.norm_eps, pz.segs, pz.stride, halves ? 1u : 0u};
+        } pn{(uint32_t)HV, d_.norm_eps, pz.segs, pz.stride, (halves ? 1u : 0u) | (dn_sigmoid_ ? 2u : 0u)};
         p.dispatch(dev_.pipeline("dn_norm", {(uint32_t)S}), {R(a.dn_o), R(l.ssm_norm), R(pz.buf), W(a.dn_on.v), W(a.dn_on.s), W(halves ? a.dn_on.h : dummy_)},
                    &pn, sizeof pn, HV, N);
     } else {
@@ -177,8 +180,13 @@ void GpuModel::record_attention(Pass &pass, Layer &l) {
     const Pipeline *p_soft = dev_.pipeline("attn_soft", {}, wq);
     // A single query has kernels of its own, whose weights and query come through the scalar path.
     const std::string one = N == 1 && !env(Env::ATTN_OLD) ? "1" : "", k8 = kv8_ ? "_kv8" : "";
-    const Pipeline *p_score = dev_.pipeline("attn_score" + one + k8, {G}, wq);
-    const Pipeline *p_vsum = dev_.pipeline("attn_vsum" + one + k8, {(uint32_t)(kv8_ ? hd / 4 : hd / 2), G}, wq);
+    // Qwen 4's sparse attention: scores and value sums only for the positions the indexer's
+    // blocks cover, from a list per query, or on the matrix instructions per tile of 16 queries.
+    const bool attn_w = attn_wmma_ && N >= wmma_min_, masked = l.masked && !pass.dense;
+    const bool gather = attn_w && masked && gather_cap_ != 0 && !pass.wide, gather1 = !attn_w && masked && gather_cap1_ != 0;
+    const std::string g1 = gather1 ? "_g" : "";
+    const Pipeline *p_score = dev_.pipeline("attn_score" + one + g1 + k8, {G}, wq);
+    const Pipeline *p_vsum = dev_.pipeline("attn_vsum" + one + g1 + k8, {(uint32_t)(kv8_ ? hd / 4 : hd / 2), G}, wq);
     const Pipeline *p_combine = dev_.pipeline("attn_combine", {(uint32_t)hd});
     const Pipeline *p_prep = dev_.pipeline(kv8_ ? "attn_prep_kv8" : "attn_prep", {(uint32_t)hd});
     p.label("attn.q");
@@ -200,49 +208,115 @@ void GpuModel::record_attention(Pass &pass, Layer &l) {
     p.dispatch(p_prep, {R(a.qfull), R(a.kraw), R(a.vraw), R(l.has_qk_norm ? l.qk_norm : dummy_), R(ctl_), W(a.q), W(a.gate), W(l.kc), W(l.vc), R(pt_)}, &pp,
                sizeof pp, std::max(nh, nkv), N);
     // All keys and values of the batch are in the cache now; each query attends up to its own position.
-    const bool attn_w = attn_wmma_ && N >= wmma_min_;
     if (attn_w) {
         struct {
             uint32_t n, row;
         } pq{(uint32_t)(n16 * nh * hd), 0};
         p.dispatch(dev_.pipeline("to_f16"), {R(a.q), W(a.qh)}, &pq, sizeof pq, (pq.n / 2 + 63) / 64);
     }
-    for (uint32_t sub = 0; attn_w && sub < (attn_subs ? attn_subs : (N + k_attn_tile - 1) / k_attn_tile); sub++) {
+    // The lists' lengths are known on the card only, so the division into sub-batches is made
+    // there too, for as many as the host counted for rows of whole length.
+    const uint32_t n_subs = attn_subs ? attn_subs : (N + k_attn_tile - 1) / k_attn_tile;
+    const Buffer &subs = gather ? gather_sub_ : sub_, &inds = gather ? gather_ind_ : ind2_;
+    if (gather || (gather1 && !pass.lists)) {
+        struct {
+            uint32_t n, per, kp, sel_stride, ucap;
+        } pu{N, gather ? k_attn_tile : 1, mask_kpool_, mask_stride_, gather ? gather_cap_ : gather_cap1_};
+        p.dispatch(dev_.pipeline("q4_idx_union"), {R(ctl_), R(mask_sel_), W(gather_list_), W(gather_cnt_)}, &pu, sizeof pu, (N + pu.per - 1) / pu.per);
+    }
+    if (gather) {
+        struct {
+            uint32_t n, slots, cap_rows, cap_segs, seg, nh, hd, nkv, vsum_x;
+        } pl{N,
+             n_subs,
+             attn_cap_tiles_ * stride_,
+             attn_cap_tiles_ * ((uint32_t)n_ctx_ / page_),
+             page_,
+             (uint32_t)nh,
+             (uint32_t)hd,
+             (uint32_t)nkv,
+             (uint32_t)(nkv * ((G + k_attn_hpw - 1) / k_attn_hpw) * (hd / 64))};
+        p.dispatch(dev_.pipeline("q4_attn_plan"), {R(gather_cnt_), W(gather_sub_), W(gather_ind_)}, &pl, sizeof pl, 1);
+    }
+    for (uint32_t sub = 0; attn_w && sub < n_subs; sub++) {
         // Scores and value sums as matrix products on the matrix instructions. How many
         // queries a sub-batch takes depends on the position (eval_batch fills in sub_ and
         // the workgroup counts): all of them near the start of a context, 16 at its end.
         struct {
-            uint32_t hd, stride, nh, page_shift, sub;
-        } ps{(uint32_t)hd, stride_, (uint32_t)nh, page_shift_, sub};
-        p.dispatch_indirect(dev_.pipeline(kv8_ ? "attn_score_w_kv8" : "attn_score_w", {G}, 32), {R(a.qh), R(l.kc), R(ctl_), W(a.scores), R(pt_), R(sub_)}, &ps,
-                            sizeof ps, ind2_.sub(64ull * sub, 12));
+            uint32_t hd, stride, nh, page_shift, sub, window;
+        } ps{(uint32_t)hd, stride_, (uint32_t)nh, page_shift_, sub, gather_cap_};
+        if (gather)
+            p.dispatch_indirect(dev_.pipeline("attn_score_wg" + k8, {G}, 32),
+                                {R(a.qh), R(l.kc), R(ctl_), W(a.scores), R(pt_), R(subs), R(gather_list_), R(gather_cnt_)}, &ps, sizeof ps,
+                                inds.sub(64ull * sub, 12));
+        else
+            p.dispatch_indirect(dev_.pipeline("attn_score_w" + k8, {G}, 32), {R(a.qh), R(l.kc), R(ctl_), W(a.scores), R(pt_), R(sub_)}, &ps, 20,
+                                ind2_.sub(64ull * sub, 12));
         struct {
             uint32_t nh;
             float scale;
             uint32_t sub;
-        } pf{(uint32_t)nh, 1.0f / std::sqrt((float)hd), sub};
-        p.dispatch_indirect(dev_.pipeline("attn_soft_h"), {R(ctl_), R(a.scores), W(a.zsum), W(a.sh), R(sub_)}, &pf, sizeof pf, ind2_.sub(64ull * sub + 32, 12));
+            uint32_t sel_stride, kpool;   // Qwen 4's sparse attention: only the positions of the blocks the indexer chose
+            uint32_t ucap;
+        } pf{(uint32_t)nh, 1.0f / std::sqrt((float)hd), sub, mask_stride_, mask_kpool_, gather_cap_};
+        if (gather)
+            p.dispatch_indirect(dev_.pipeline("attn_soft_hg"),
+                                {R(ctl_), R(a.scores), W(a.zsum), W(a.sh), R(subs), R(mask_sel_), R(gather_list_), R(gather_cnt_)}, &pf, sizeof pf,
+                                inds.sub(64ull * sub + 32, 12));
+        else if (masked)
+            p.dispatch_indirect(dev_.pipeline("attn_soft_hm"), {R(ctl_), R(a.scores), W(a.zsum), W(a.sh), R(sub_), R(mask_sel_)}, &pf, 20,
+                                ind2_.sub(64ull * sub + 32, 12));
+        else p.dispatch_indirect(dev_.pipeline("attn_soft_h"), {R(ctl_), R(a.scores), W(a.zsum), W(a.sh), R(sub_)}, &pf, 12, ind2_.sub(64ull * sub + 32, 12));
         struct {
-            uint32_t hd, nh, nkv, seg, sub;
-        } pv{(uint32_t)hd, (uint32_t)nh, (uint32_t)nkv, page_, sub};
-        p.dispatch_indirect(dev_.pipeline(kv8_ ? "attn_vsum_w_kv8" : "attn_vsum_w", {G, k_attn_hpw}, 32),
-                            {R(l.vc), R(a.sh), R(ctl_), W(a.part), R(pt_), R(sub_)}, &pv, sizeof pv, ind2_.sub(64ull * sub + 16, 12));
-        PcCombine pcb{(uint32_t)hd, (uint32_t)nh, page_, d_.q_has_gate ? 1u : 0u, 0, sub, 0};
+            uint32_t hd, nh, nkv, seg, sub, window;
+        } pv{(uint32_t)hd, (uint32_t)nh, (uint32_t)nkv, page_, sub, gather_cap_};
+        if (gather)
+            p.dispatch_indirect(dev_.pipeline("attn_vsum_wg" + k8, {G, k_attn_hpw}, 32),
+                                {R(l.vc), R(a.sh), R(ctl_), W(a.part), R(pt_), R(subs), R(gather_list_), R(gather_cnt_)}, &pv, sizeof pv,
+                                inds.sub(64ull * sub + 16, 12));
+        else
+            p.dispatch_indirect(dev_.pipeline("attn_vsum_w" + k8, {G, k_attn_hpw}, 32), {R(l.vc), R(a.sh), R(ctl_), W(a.part), R(pt_), R(sub_)}, &pv, 20,
+                                ind2_.sub(64ull * sub + 16, 12));
+        PcCombine pcb{(uint32_t)hd, (uint32_t)nh, page_, (d_.q_has_gate ? 1u : 0u) | (gather ? 2u : 0u), 0, sub, 0};
         p.dispatch_indirect(dev_.pipeline("attn_combine_h", {(uint32_t)hd}),
-                            {R(a.part), R(a.zsum), R(a.gate), R(ctl_), W(a.mix.v), W(a.mix.s), W(a.mix.h), R(sub_)}, &pcb, sizeof pcb,
-                            ind2_.sub(64ull * sub + 48, 12));
+                            {R(a.part), R(a.zsum), R(a.gate), R(ctl_), W(a.mix.v), W(a.mix.s), W(a.mix.h), R(subs)}, &pcb, sizeof pcb,
+                            inds.sub(64ull * sub + 48, 12));
     }
     for (uint32_t q0 = 0, sub = 0; !attn_w && q0 < N; q0 += q_batch_, sub++) {
         uint32_t nb = std::min<uint32_t>(q_batch_, N - q0);
-        PcScore ps{(uint32_t)hd, stride_, stride_, 1.0f / std::sqrt((float)hd), (uint32_t)nh, q0, page_shift_};
-        p.dispatch_indirect(p_score, {R(a.q), R(l.kc), R(ctl_), W(a.scores), R(pt_)}, &ps, sizeof ps, ind_.sub(32ull * sub, 12));
-        PcSoft pf{stride_, (uint32_t)nh, q0};
-        p.dispatch(p_soft, {R(ctl_), W(a.scores), W(a.zsum)}, &pf, sizeof pf, nh, nb);
+        // With lists: rows of scores and weights as long as a list, the value sums in segments of the list.
+        const uint32_t row = gather1 ? gather_cap1_ : stride_, n_seg = gather1 ? (gather_cap1_ + gather_seg_ - 1) / gather_seg_ : 0;
+        PcScore ps{(uint32_t)hd, stride_, row, 1.0f / std::sqrt((float)hd), (uint32_t)nh, q0, page_shift_};
+        if (gather1) p.dispatch(p_score, {R(a.q), R(l.kc), R(ctl_), W(a.scores), R(pt_), R(gather_list_), R(gather_cnt_)}, &ps, sizeof ps, row / 64, nkv, nb);
+        else p.dispatch_indirect(p_score, {R(a.q), R(l.kc), R(ctl_), W(a.scores), R(pt_)}, &ps, sizeof ps, ind_.sub(32ull * sub, 12));
+        if (gather1) {
+            struct {
+                uint32_t n_ctx, nh, tq0, sel_stride, kpool;
+            } pf{row, (uint32_t)nh, q0, mask_stride_, mask_kpool_};
+            p.dispatch(dev_.pipeline("attn_soft_g", {}, wq), {R(ctl_), W(a.scores), W(a.zsum), R(mask_sel_), R(gather_list_), R(gather_cnt_)}, &pf, sizeof pf,
+                       nh, nb);
+        } else if (masked) {
+            // Qwen 4's sparse attention: only the positions of the blocks the indexer chose (q4_idx_select.comp)
+            struct {
+                uint32_t n_ctx, nh, tq0, sel_stride, kpool;
+            } pf{stride_, (uint32_t)nh, q0, mask_stride_, mask_kpool_};
+            p.dispatch(dev_.pipeline("attn_soft_mask", {}, wq), {R(ctl_), W(a.scores), W(a.zsum), R(mask_sel_)}, &pf, sizeof pf, nh, nb);
+        } else {
+            PcSoft pf{stride_, (uint32_t)nh, q0};
+            p.dispatch(p_soft, {R(ctl_), W(a.scores), W(a.zsum)}, &pf, sizeof pf, nh, nb);
+        }
         PcVsum pv{(uint32_t)hd, (uint32_t)nh, (uint32_t)nkv, stride_, page_, part_stride_, q0};
+        if (gather1) {
+            struct {
+                PcVsum v;
+                uint32_t page_shift;
+            } pg{{(uint32_t)hd, (uint32_t)nh, (uint32_t)nkv, row, gather_seg_, part_stride_, q0}, page_shift_};
+            p.dispatch(p_vsum, {R(l.vc), R(a.scores), R(ctl_), W(a.part), R(pt_), R(gather_list_), R(gather_cnt_)}, &pg, sizeof pg, n_seg, nkv, nb);
+        }
         // Stress aid: GFX_VSUM_REPEAT=n runs this step n times (see the note on scalar loads in attn_vsum.comp).
-        for (int rep = 0, reps = env(Env::VSUM_REPEAT) ? atoi(env(Env::VSUM_REPEAT)) : 1; rep < reps; rep++)
+        for (int rep = 0, reps = gather1 ? 0 : env(Env::VSUM_REPEAT) ? atoi(env(Env::VSUM_REPEAT)) : 1; rep < reps; rep++)
             p.dispatch_indirect(p_vsum, {R(l.vc), R(a.scores), R(ctl_), W(a.part), R(pt_)}, &pv, sizeof pv, ind_.sub(32ull * sub + 16, 12));
-        PcCombine pcb{(uint32_t)hd, (uint32_t)nh, page_, d_.q_has_gate ? 1u : 0u, part_stride_, q0, 0};
+        PcCombine pcb{(uint32_t)hd, (uint32_t)nh, page_, d_.q_has_gate ? 1u : 0u, part_stride_, q0, n_seg};
         p.dispatch(p_combine, {R(a.part), R(a.zsum), R(a.gate), R(ctl_), W(a.mix.v), W(a.mix.s)}, &pcb, sizeof pcb, nh, nb);
     }
     if (halves && !attn_w) to_half(p, a.mix, nh * hd, n16);
@@ -261,6 +335,16 @@ void GpuModel::record_ffn(Pass &pass, Layer &l) {
     const int n = d_.n_embd;
     p.label("norm");
     if (!record_norm(pass, a.x, a.a, l.ffn_norm, Buffer{}, a.h, n, N, halves) && halves) to_half(p, a.h, n, n16);
+    record_swiglu(pass, l);
+}
+
+void GpuModel::record_swiglu(Pass &pass, Layer &l, uint32_t stages, bool split) {
+    Program &p = pass.p;
+    const uint32_t N = pass.N;
+    Act &a = act_;
+    const bool halves = pass.halves;
+    const uint64_t n16 = pass.n16;
+    const bool paired = !l.ffn_gu.chunks.empty(), fused = paired && N == 1 && !split;
     p.label("ffn.gate+up");
     // The activation adds up the products' partial results itself, and writes what the down
     // projection reads: half precision for the matrix-instruction kernels (whole tiles of
@@ -284,29 +368,33 @@ void GpuModel::record_ffn(Pass &pass, Layer &l) {
                    (pc.n / 16 + 63) / 64);
         if (halves && !act_half) to_half(p, a.act, d_.n_ff, n16);
     };
-    if (l.ffn_gu.chunks.empty()) {
-        matmul(p, l.ffn_gate, a.h, a.g, N);
-        matmul(p, l.ffn_up, a.h, a.u, N);
-        activation(a.g, a.u, false);
-    } else if (N == 1) {
-        // Gate, up and the activation in one kernel.
-        const Matrix &m = l.ffn_gu;
-        uint32_t row0 = 0;
-        for (size_t c = 0; c < m.chunks.size(); c++) {
-            Buffer table = dummy_;
-            if (m.fmt->needs_table)
-                for (auto &t : tables_)
-                    if (t.first == m.fmt->type) table = t.second;
-            PcMatvecQ pc{m.n_in / m.fmt->sb_cols, m.stride(c), m.chunk_rows[c], row0, 0};
-            p.dispatch(dev_.pipeline(std::string("pair") + (m.fmt->kernel + 6), {}, wave_single()),
-                       {R(m.chunks[c]), R(a.h.v), R(a.h.s), W(a.act.v), R(dummy_), R(table), R(dummy_), W(a.act.s)}, &pc, sizeof pc,
-                       (m.chunk_rows[c] + 63) / 64);
-            row0 += m.chunk_rows[c];
-        }
-    } else {
-        matmul(p, l.ffn_gu, a.h, a.gu, N);
-        activation(a.gu, dummy_, true);
+    if (stages & 1u) {
+        if (!paired) {
+            matmul(p, l.ffn_gate, a.h, a.g, N);
+            matmul(p, l.ffn_up, a.h, a.u, N);
+        } else if (fused) {
+            // Gate, up and the activation in one kernel.
+            const Matrix &m = l.ffn_gu;
+            uint32_t row0 = 0;
+            for (size_t c = 0; c < m.chunks.size(); c++) {
+                Buffer table = dummy_;
+                if (m.fmt->needs_table)
+                    for (auto &t : tables_)
+                        if (t.first == m.fmt->type) table = t.second;
+                PcMatvecQ pc{m.n_in / m.fmt->sb_cols, m.stride(c), m.chunk_rows[c], row0, 0};
+                p.dispatch(dev_.pipeline(std::string("pair") + (m.fmt->kernel + 6), {}, wave_single()),
+                           {R(m.chunks[c]), R(a.h.v), R(a.h.s), W(a.act.v), R(dummy_), R(table), R(dummy_), W(a.act.s)}, &pc, sizeof pc,
+                           (m.chunk_rows[c] + 63) / 64);
+                row0 += m.chunk_rows[c];
+            }
+        } else matmul(p, l.ffn_gu, a.h, a.gu, N);
     }
+    if ((stages & 2u) && !fused) {
+        p.label("ffn.gate+up");
+        if (paired) activation(a.gu, dummy_, true);
+        else activation(a.g, a.u, false);
+    }
+    if (!(stages & 4u)) return;
     p.label("ffn.down");
     matmul(p, l.ffn_down, a.act, a.a, N);
 }
@@ -339,8 +427,9 @@ void GpuModel::record_output(Pass &pass, bool no_logits) {
     }
 }
 
-size_t GpuModel::dispatches_per_token() const { return programs_.at(1)->n_dispatches(); }
+// The single-token pass recorded at start-up (Qwen 4: the one for a context within the sparse attention's budget).
+size_t GpuModel::dispatches_per_token() const { return programs_.at(programs_.count(1) ? 1 : 1 + k_dense)->n_dispatches(); }
 
-size_t GpuModel::barriers_per_token() const { return programs_.at(1)->n_barriers(); }
+size_t GpuModel::barriers_per_token() const { return programs_.at(programs_.count(1) ? 1 : 1 + k_dense)->n_barriers(); }
 
 }  // namespace gfx

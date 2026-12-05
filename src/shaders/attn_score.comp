@@ -25,6 +25,13 @@ layout(binding = 1) readonly buffer BKC { uint kc[]; };
 layout(binding = 2) readonly buffer BCTL { uint pos; } ctl;
 layout(binding = 3) writeonly buffer BSC { float sc[]; };   // [query head][n_ctx]
 layout(binding = 4) readonly buffer BPT { uint pt[]; };     // page of the cache for each page of positions
+// GATHER (Qwen 4's sparse attention): a lane scores not the position of its number but that
+// entry of the query's list of positions (q4_idx_union.comp, a list per query), and a row of
+// scores has an element per entry; pc.n_ctx is the room of a list.
+#ifdef GATHER
+layout(binding = 5) readonly buffer BL { uint ulist[]; };   // [query][n_ctx]
+layout(binding = 6) readonly buffer BC { uint ucnt[]; };    // [query]
+#endif
 layout(push_constant) uniform PC { uint hd; uint stride; uint n_ctx; float scale; uint nh; uint tq0; uint page_shift; } pc;
 
 void main() {
@@ -32,7 +39,14 @@ void main() {
     // t: position in the token stream; ct: where it is cached. A page is a whole number of
     // workgroups, so the lanes still read adjacent words.
     uint t = gl_GlobalInvocationID.x, kvh = gl_WorkGroupID.y, lq = gl_WorkGroupID.z, tq = pc.tq0 + lq;
+#ifdef GATHER
+    uint e = t;
+    if (e >= ucnt[tq]) return;
+    t = ulist[tq * pc.n_ctx + e];
+#else
     if (t > ctl.pos + tq) return;
+    uint e = t;
+#endif
     uint ct = (pt[t >> pc.page_shift] << pc.page_shift) | (t & ((1u << pc.page_shift) - 1u));
     float s[G];
     for (uint g = 0u; g < G; g++) s[g] = 0.0;
@@ -97,5 +111,5 @@ void main() {
         for (uint g = 0u; g < G; g++) s[g] += dot(kk, q[(qb + g * pc.hd + 2u * w) >> 2]);
     }
 #endif
-    for (uint g = 0u; g < G; g++) sc[(lq * pc.nh + kvh * G + g) * pc.n_ctx + t] = s[g] * pc.scale;
+    for (uint g = 0u; g < G; g++) sc[(lq * pc.nh + kvh * G + g) * pc.n_ctx + e] = s[g] * pc.scale;
 }

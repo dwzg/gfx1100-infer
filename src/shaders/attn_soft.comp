@@ -8,6 +8,12 @@
 // TABLE (with HALF_OUT; Inkling's layers that attend to everything): a bias by the distance
 // between query and position is added to the scaled score, from ink_prep's table, which has the
 // sink's logit subtracted. SINK: a sink with logit zero takes part.
+// MASK (Qwen 4's sparse attention): a query sees only the positions of the blocks
+// q4_idx_select.comp chose for it, and those after its last whole block; the others score -inf
+// (with HALF_OUT their weight is written as zero, and attn_vsum_w.comp multiplies it like any other).
+// GATHER (with MASK): a score row has an element per entry of a list of positions
+// (q4_idx_union.comp), not per position: the list of the query's tile of 16 with HALF_OUT, the
+// query's own otherwise.
 #include "common.glsl"
 #extension GL_KHR_shader_subgroup_basic : require
 #extension GL_KHR_shader_subgroup_arithmetic : require
@@ -22,6 +28,18 @@ layout(binding = 4) readonly buffer BSB { uvec4 subs[]; };   // per sub-batch: f
 layout(binding = 5) readonly buffer BT { float table[]; };    // [token][head][extent + 1]
 layout(push_constant) uniform PC { uint nh; float scale; uint sub; uint extent; } pc;
 #define BIAS(u) table[tb + min(pq - (u), pc.extent)]
+#elif defined(MASK)
+layout(binding = 5) readonly buffer BSEL { uint sel[]; };    // per query: blocks of `kpool` it chose (0: all), then one bit per block
+#ifdef GATHER
+layout(binding = 6) readonly buffer BL { uint ulist[]; };    // [tile][ucap]
+layout(binding = 7) readonly buffer BC { uint ucnt[]; };     // [tile]
+layout(push_constant) uniform PC { uint nh; float scale; uint sub; uint sel_stride; uint kpool; uint ucap; } pc;
+#define UCAP pc.ucap
+#define TILE(q) ((q) / 16u)
+#else
+layout(push_constant) uniform PC { uint nh; float scale; uint sub; uint sel_stride; uint kpool; } pc;
+#endif
+#define BIAS(u) 0.0
 #else
 layout(push_constant) uniform PC { uint nh; float scale; uint sub; } pc;
 #define BIAS(u) 0.0
@@ -30,6 +48,19 @@ layout(push_constant) uniform PC { uint nh; float scale; uint sub; } pc;
 #define TQ0 subs[pc.sub].x
 #define N_Q subs[pc.sub].y
 #define ROW subs[pc.sub].z
+#elif defined(MASK)
+layout(binding = 3) readonly buffer BSEL { uint sel[]; };    // per query: blocks of `kpool` it chose (0: all), then one bit per block
+#ifdef GATHER
+layout(binding = 4) readonly buffer BL { uint ulist[]; };    // [query][n_ctx]
+layout(binding = 5) readonly buffer BC { uint ucnt[]; };     // [query]
+#define UCAP pc.n_ctx
+#define TILE(q) (q)
+#endif
+layout(push_constant) uniform PC { uint n_ctx; uint nh; uint tq0; uint sel_stride; uint kpool; } pc;
+#define BIAS(u) 0.0
+#define SCALE 1.0
+#define TQ0 pc.tq0
+#define ROW pc.n_ctx
 #else
 layout(push_constant) uniform PC { uint n_ctx; uint nh; uint tq0; } pc;
 #define BIAS(u) 0.0
@@ -37,17 +68,46 @@ layout(push_constant) uniform PC { uint n_ctx; uint nh; uint tq0; } pc;
 #define TQ0 pc.tq0
 #define ROW pc.n_ctx
 #endif
-shared float red[2][8];   // per wave: the largest score, the sum
+shared float red[2][32];   // per wave (of at least 8 lanes): the largest score, the sum
+#ifdef MASK
+uint g_sb, g_vis, g_row;   // the query's selection, the positions its whole blocks cover, its row of scores
+#ifdef GATHER
+uint g_ul, g_pos;          // its list, its position
+float score(uint i) {
+    uint p = ulist[g_ul + i - g_row], b = p / pc.kpool;
+    if (p > g_pos) return -3.0e38;   // a later query's position, or padding
+    if (p < g_vis && (sel[g_sb + 1u + (b >> 5)] & (1u << (b & 31u))) == 0u) return -3.0e38;
+    return sc[i];
+#else
+float score(uint i) {
+    uint b = (i - g_row) / pc.kpool;
+    if (i - g_row < g_vis && (sel[g_sb + 1u + (b >> 5)] & (1u << (b & 31u))) == 0u) return -3.0e38;
+    return sc[i];
+#endif
+}
+#define SC(i) score(i)
+#else
+#define SC(i) sc[i]
+#endif
 
 void main() {
     uint h = gl_WorkGroupID.x, lq = gl_WorkGroupID.y, tq = TQ0 + lq, lid = gl_LocalInvocationID.x, sb = (lq * pc.nh + h) * ROW;
 #ifdef RING
     uint n_pos = ROW;                      // every place of the ring (places outside the window score -inf)
+#elif defined(GATHER)
+    uint n_pos = ucnt[TILE(tq)];           // every entry of the list
+    g_ul = TILE(tq) * UCAP;
+    g_pos = ctl.pos + tq;
 #else
     uint n_pos = ctl.pos + tq + 1u;
 #endif
 #ifdef TABLE
     uint pq = ctl.pos + tq, tb = (tq * pc.nh + h) * (pc.extent + 1u);
+#endif
+#ifdef MASK
+    g_sb = tq * pc.sel_stride;
+    g_vis = sel[g_sb] * pc.kpool;
+    g_row = sb;
 #endif
     // A lane takes every 256th position, eight of them per step: the loads of a step are issued
     // together instead of one waiting for the other (at 100,000 positions that is 49 round trips
@@ -55,7 +115,7 @@ void main() {
     float mx = -3.0e38;
     for (uint t = lid; t < n_pos; t += 2048u) {
         float s8[8];
-        for (uint k = 0u; k < 8u; k++) { uint u = min(t + 256u * k, n_pos - 1u); s8[k] = SCALE * sc[sb + u] + BIAS(u); }
+        for (uint k = 0u; k < 8u; k++) { uint u = min(t + 256u * k, n_pos - 1u); s8[k] = SCALE * SC(sb + u) + BIAS(u); }
         mx = max(max(max(mx, s8[0]), max(s8[1], s8[2])), max(max(s8[3], s8[4]), max(max(s8[5], s8[6]), s8[7])));
     }
     // joined per wave, then through shared memory (one lane adding up 256 values costs more than the rest of a short pass)
@@ -68,10 +128,14 @@ void main() {
 #endif
     float sum = 0.0;
 #ifdef HALF_OUT
+#ifdef GATHER
+    uint n_end = (n_pos + 15u) & ~15u;
+#else
     uint n_end = (ctl.pos + TQ0 + N_Q + 15u) & ~15u;
+#endif
     for (uint t = lid; t < n_end; t += 2048u) {
         float s8[8];
-        for (uint k = 0u; k < 8u; k++) { uint u = min(t + 256u * k, n_pos - 1u); s8[k] = SCALE * sc[sb + u] + BIAS(u); }
+        for (uint k = 0u; k < 8u; k++) { uint u = min(t + 256u * k, n_pos - 1u); s8[k] = SCALE * SC(sb + u) + BIAS(u); }
         for (uint k = 0u; k < 8u; k++) {
             uint u = t + 256u * k;
             if (u < n_pos) { float e = exp(s8[k] - mx); sh[sb + u] = float16_t(e); sum += e; }
@@ -81,7 +145,7 @@ void main() {
 #else
     for (uint t = lid; t < n_pos; t += 2048u) {
         float s8[8];
-        for (uint k = 0u; k < 8u; k++) s8[k] = sc[sb + min(t + 256u * k, n_pos - 1u)];
+        for (uint k = 0u; k < 8u; k++) s8[k] = SC(sb + min(t + 256u * k, n_pos - 1u));
         for (uint k = 0u; k < 8u; k++) {
             uint u = t + 256u * k;
             if (u < n_pos) { float e = exp(s8[k] - mx); sc[sb + u] = e; sum += e; }

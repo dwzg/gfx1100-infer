@@ -32,8 +32,10 @@ void GpuModel::skip_to(int n) {
         dev_.fill_zero(c.first);
         dev_.fill_zero(c.second);
     }
+    for (auto &c : row_caches_) dev_.fill_zero(c.first);
     if (n > 0) take_pages(0, (uint32_t)n);
     seqs_[active_].len = n;
+    if (q4_) seqs_[active_].toks.assign(n, -1);   // unknown tokens: the n-gram window is cut there
 }
 
 // ---- Sequences and cache pages ----
@@ -47,10 +49,10 @@ void GpuModel::write_page_table() {
 int GpuModel::seq_create() {
     for (size_t i = 0; i < seqs_.size(); i++)
         if (!seqs_[i].live) {
-            seqs_[i] = Seq{true, 0, {}};
+            seqs_[i] = Seq{true, 0, {}, {}};
             return (int)i;
         }
-    seqs_.push_back(Seq{true, 0, {}});
+    seqs_.push_back(Seq{true, 0, {}, {}});
     return (int)seqs_.size() - 1;
 }
 
@@ -78,6 +80,7 @@ int GpuModel::seq_fork(int src, int n) {
     s.pages.assign(from.pages.begin(), from.pages.begin() + ((size_t)n + page_ - 1) / page_);
     for (uint32_t pg : s.pages) page_ref_[pg]++;
     s.len = n;
+    s.toks.assign(from.toks.begin(), from.toks.begin() + std::min<size_t>(n, from.toks.size()));
     return id;
 }
 
@@ -92,6 +95,7 @@ void GpuModel::seq_truncate(int n) {
     if (n < 0 || n > s.len) throw std::runtime_error("internal: truncating beyond the sequence");
     release_pages(s, ((size_t)n + page_ - 1) / page_);
     s.len = n;
+    if (s.toks.size() > (size_t)n) s.toks.resize(n);
 }
 
 int GpuModel::pages_needed(int id, int upto) const {
@@ -138,6 +142,7 @@ void GpuModel::copy_page(uint32_t from, uint32_t to) {
         p.copy_many(c.first, c.first, rk);
         p.copy_many(c.second, c.second, {{from * pb * planes, to * pb * planes, pb * planes}});
     }
+    for (const auto &c : row_caches_) p.copy_many(c.first, c.first, {{from * page_ * c.second, to * page_ * c.second, page_ * c.second}});
     p.run();
 }
 
@@ -151,9 +156,10 @@ GpuModel::Regions GpuModel::key_regions(const Seq &s, int n) const {
     return r;
 }
 
-GpuModel::Regions GpuModel::value_regions(const Seq &s, int n) const {
+GpuModel::Regions GpuModel::value_regions(const Seq &s, int n) const { return row_regions(s, n, 4ull * d_.n_head_kv * kv_words_); }
+
+GpuModel::Regions GpuModel::row_regions(const Seq &s, int n, uint64_t row) const {
     Regions r;
-    const uint64_t row = 4ull * d_.n_head_kv * kv_words_;
     for (uint64_t pi = 0; pi * page_ < (uint64_t)n; pi++) r.emplace_back((uint64_t)s.pages[pi] * page_ * row, row * std::min<uint64_t>(page_, n - pi * page_));
     return r;
 }
@@ -267,7 +273,7 @@ void GpuModel::save_state(const std::string &path, const std::vector<int32_t> &t
     h.version = 2;
     h.kv8 = kv8_;
     h.n_layer = d_.n_layer;
-    h.n_attn = d_.n_attn_layers();
+    h.n_attn = d_.n_attn_layers() + (mtp_ ? 1 : 0);   // with Qwen 4's prediction block: its cache too
     h.head_dim = d_.head_dim;
     h.n_head_kv = d_.n_head_kv;
     h.kv_words = kv_words_;
@@ -292,6 +298,10 @@ void GpuModel::save_state(const std::string &path, const std::vector<int32_t> &t
         read_regions(c.second, vr, buf);
         f.write(buf.data(), buf.size());
     }
+    for (const auto &c : row_caches_) {
+        read_regions(c.first, row_regions(sq, sq.len, c.second), buf);
+        f.write(buf.data(), buf.size());
+    }
 }
 
 std::vector<int32_t> GpuModel::saved_tokens(const std::string &path) const {
@@ -301,7 +311,8 @@ std::vector<int32_t> GpuModel::saved_tokens(const std::string &path) const {
     std::vector<int32_t> tokens;
     const bool ok = fread(&h, 1, sizeof h, f) == sizeof h && !memcmp(h.magic, k_state_magic, 8) && h.version == 2 && h.model_bytes == g_.file_size &&
                     h.n_layer == (uint32_t)d_.n_layer && h.head_dim == (uint32_t)d_.head_dim && h.n_embd == (uint32_t)d_.n_embd &&
-                    h.n_vocab == (uint32_t)d_.n_vocab && h.kv8 == (uint32_t)kv8_ && h.kv_words == kv_words_ && (int)h.n_past < n_ctx_ && h.n_tokens == h.n_past;
+                    h.n_vocab == (uint32_t)d_.n_vocab && h.kv8 == (uint32_t)kv8_ && h.kv_words == kv_words_ && (int)h.n_past < n_ctx_ &&
+                    h.n_tokens == h.n_past && h.n_attn == (uint32_t)(d_.n_attn_layers() + (mtp_ ? 1 : 0));
     if (ok) {
         tokens.resize(h.n_tokens);
         if (fread(tokens.data(), 4, tokens.size(), f) != tokens.size()) tokens.clear();
@@ -318,6 +329,9 @@ std::vector<int32_t> GpuModel::load_state(const std::string &path) {
     if (h.model_bytes != g_.file_size || h.n_layer != (uint32_t)d_.n_layer || h.head_dim != (uint32_t)d_.head_dim || h.n_head_kv != (uint32_t)d_.n_head_kv ||
         h.n_embd != (uint32_t)d_.n_embd || h.n_vocab != (uint32_t)d_.n_vocab)
         throw std::runtime_error("the saved context was made with a different model");
+    if (h.n_attn != (uint32_t)(d_.n_attn_layers() + (mtp_ ? 1 : 0)))
+        throw std::runtime_error("the saved context was made with the model's prediction block " + std::string(mtp_ ? "off" : "on") +
+                                 " (--mtp); run the same way");
     if (h.kv8 != (uint32_t)kv8_ || h.kv_words != kv_words_)
         throw std::runtime_error(std::string("the saved context uses the ") + (h.kv8 ? "8-bit" : "half-precision") + " cache; run with the same cache type");
     if ((int)h.n_past >= n_ctx_) throw std::runtime_error("the saved context (" + std::to_string(h.n_past) + " tokens) does not fit the current context size");
@@ -341,7 +355,12 @@ std::vector<int32_t> GpuModel::load_state(const std::string &path) {
         restore(c.first, kr);
         restore(c.second, vr);
     }
+    for (const auto &c : row_caches_) restore(c.first, row_regions(sq, (int)h.n_past, c.second));
     sq.len = (int)h.n_past;
+    if (q4_) {
+        sq.toks = tokens;
+        sq.toks.resize(h.n_past, -1);
+    }
     return tokens;
 }
 

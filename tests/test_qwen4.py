@@ -1,0 +1,647 @@
+#!/usr/bin/env python3
+"""Qwen 4 without a model file: a tiny random model, checked against an independent forward pass.
+
+usage: test_qwen4.py <path to gfxi> [work directory] [--gpu]
+
+Writes a small Qwen 4 ("qwen4exp") model with random weights as a GGUF file, in the layout
+llama.cpp's converter gives the real one (tensor names, keys, the folded norm weights), once whole
+and once split into two parts. Then it compares the logits of `gfxi run --device cpu` (the C++
+reference, one token at a time) with a forward pass written here in NumPy, over the whole sequence
+at once, following the graph llama.cpp builds (src/models/qwen4exp.cpp at the commit that added
+Qwen 4, 74e7f44, and the cache's choice of blocks in llama-memory-hybrid-idx.cpp).
+
+The model is small but keeps every part of the real one: four residual streams, delta-net and
+attention layers, sparse attention (with a budget of two blocks of four, so prompts of a few dozen
+tokens already choose), the n-gram embedding with its end-of-text cut, experts with a shared
+expert, and each of the merged tensors llama.cpp may write in some layers and not in others.
+Needs only numpy.
+
+With --gpu it also writes a second tiny model, with the sizes the GPU kernels need (heads of 64,
+delta-net heads of 128, widths that are multiples of 64, Q8_0 experts), and checks the GPU engine
+against the C++ reference on it with `gfxi compare` (on any Vulkan device; GFX_DEVICE picks one),
+in batches, one token at a time and with the 8-bit cache.
+"""
+import os, struct, subprocess, sys, tempfile
+import numpy as np
+
+# ---------------------------------------------------------------- a GGUF writer (numpy only)
+
+U8, I8, U16, I16, U32, I32, F32, BOOL, STR, ARR, U64, I64, F64 = range(13)
+T_F32, T_F16, T_Q8_0 = 0, 1, 8
+
+
+def q8_0(a):
+    """The Q8_0 encoding of the rows of a (a multiple of 32 wide): bytes, and the values they decode to."""
+    blocks = a.reshape(-1, 32).astype(np.float32)
+    d = (np.abs(blocks).max(axis=1) / 127).astype(np.float16)
+    inv = np.where(d.astype(np.float32) > 0, 1 / np.maximum(d.astype(np.float32), 1e-30), 0)
+    qs = np.clip(np.round(blocks * inv[:, None]), -127, 127).astype(np.int8)
+    raw = np.empty((blocks.shape[0], 34), dtype=np.uint8)
+    raw[:, :2] = d.view(np.uint8).reshape(-1, 2)
+    raw[:, 2:] = qs.view(np.uint8)
+    return raw.tobytes(), (qs.astype(np.float32) * d.astype(np.float32)[:, None]).reshape(a.shape)
+
+
+def _str(s):
+    b = s.encode()
+    return struct.pack("<Q", len(b)) + b
+
+
+def _value(t, v):
+    fmt = {U8: "B", I8: "b", U16: "H", I16: "h", U32: "I", I32: "i", F32: "f", BOOL: "?", U64: "Q", I64: "q", F64: "d"}
+    if t == STR:
+        return _str(v)
+    if t == ARR:
+        et, items = v
+        return struct.pack("<IQ", et, len(items)) + b"".join(_value(et, x) for x in items)
+    return struct.pack("<" + fmt[t], v)
+
+
+def write_gguf(path, kv, tensors, align=32):
+    """kv: list of (key, type, value); tensors: list of (name, numpy array in GGUF order reversed, type)."""
+    head = b"GGUF" + struct.pack("<IQQ", 3, len(tensors), len(kv))
+    for k, t, v in kv:
+        head += _str(k) + struct.pack("<I", t) + _value(t, v)
+    blobs, offset = [], 0
+    for name, a, tt in tensors:
+        data = q8_0(a)[0] if tt == T_Q8_0 else np.ascontiguousarray(a, dtype=np.float32 if tt == T_F32 else np.float16).tobytes()
+        dims = list(reversed(a.shape))
+        head += _str(name) + struct.pack("<I", len(dims)) + b"".join(struct.pack("<Q", d) for d in dims) + struct.pack("<IQ", tt, offset)
+        pad = (-len(data)) % align
+        blobs.append(data + b"\0" * pad)
+        offset += len(data) + pad
+    head += b"\0" * ((-len(head)) % align)
+    with open(path, "wb") as f:
+        f.write(head)
+        for b in blobs:
+            f.write(b)
+
+
+# ---------------------------------------------------------------- the tiny model
+
+ARCH = "qwen4exp"
+N_EMBD, N_LAYER, N_HEAD, N_HEAD_KV, HEAD_DIM, ROPE_DIM, ROPE_BASE = 64, 8, 4, 2, 32, 8, 10000.0
+DN_S, DN_HK, DN_HV, DN_CONV = 16, 2, 4, 4
+HC, RANK = 4, 8
+IDX_H, IDX_D, IDX_TOP, KPOOL = 2, 16, 8, 4
+N_EXP, N_USED, FF_EXP, FF_SH = 8, 2, 32, 32
+PLE_LAYER, NGRAM, PER_NGRAM, PLE_CONV = 1, 3, 2, 4
+PLE_HEADS = (NGRAM - 1) * PER_NGRAM
+PLE_HD = N_EMBD // PLE_HEADS
+PLE_VOCAB = [97, 89, 83, 79]
+PLE_OFFSET = [0, 97, 186, 269]
+EPS = 1e-6
+RECURRENT = [(i + 1) % 4 != 0 for i in range(N_LAYER)]
+EXPERT_TYPE = T_F16
+
+
+def configure_gpu():
+    """The sizes of the model for the GPU check (see the head of the file)."""
+    global N_EMBD, HEAD_DIM, ROPE_DIM, DN_S, RANK, IDX_H, IDX_D, N_EXP, N_USED, FF_EXP, FF_SH, PLE_HD, EXPERT_TYPE
+    N_EMBD, HEAD_DIM, ROPE_DIM, DN_S, RANK = 256, 64, 16, 128, 16
+    IDX_H, IDX_D = 4, 64
+    N_EXP, N_USED, FF_EXP, FF_SH = 16, 4, 64, 64
+    PLE_HD = N_EMBD // PLE_HEADS
+    EXPERT_TYPE = T_Q8_0
+
+SPECIALS = ["<|endoftext|>", "<|im_start|>", "<|im_end|>"]
+
+
+def byte_alphabet():
+    """GPT-2's printable stand-ins for the 256 byte values."""
+    bs = list(range(33, 127)) + list(range(161, 173)) + list(range(174, 256))
+    cs, n = bs[:], 0
+    for b in range(256):
+        if b not in bs:
+            bs.append(b)
+            cs.append(256 + n)
+            n += 1
+    return [chr(c) for _, c in sorted(zip(bs, cs))]
+
+
+VOCAB = byte_alphabet() + SPECIALS
+N_VOCAB = len(VOCAB)
+EOS = VOCAB.index("<|endoftext|>")
+
+
+def make_model(seed=20261204, mtp=False):
+    """mtp: with a multi-token-prediction block, one more (attention) layer and its own tensors, after the trunk's."""
+    rng = np.random.default_rng(seed)
+    W = {}   # name -> (array, type); arrays shaped as numpy sees them (outermost first)
+
+    def mat(name, n_out, n_in, t=T_F16, scale=1.0):
+        a = (rng.standard_normal((n_out, n_in)) * scale / np.sqrt(n_in)).astype(np.float32)
+        if t == T_F16:
+            a = a.astype(np.float16).astype(np.float32)
+        W[name] = (a, t)
+
+    def experts(name, *shape, scale):
+        a = rng.standard_normal(shape).astype(np.float16).astype(np.float32) / scale
+        if EXPERT_TYPE == T_Q8_0:
+            a = q8_0(a)[1]
+        W[name] = (a, EXPERT_TYPE)
+
+    def vec(name, n, base=1.0, scale=0.1):
+        W[name] = ((base + scale * rng.standard_normal(n)).astype(np.float32), T_F32)
+
+    hc_dim = HC * N_EMBD
+    W["token_embd.weight"] = (rng.standard_normal((N_VOCAB, N_EMBD)).astype(np.float16).astype(np.float32), T_F16)
+    mat("output.weight", N_VOCAB, N_EMBD)
+    vec("output_hc_norm.weight", hc_dim)
+    mat("output_hc_down.weight", RANK, hc_dim)
+    mat("output_hc_up.weight", hc_dim, RANK)
+    rows = PLE_OFFSET[-1] + PLE_VOCAB[-1] + 5   # the converter may pad the table
+    W["per_layer_token_embd.weight"] = (rng.standard_normal((rows, PLE_HD)).astype(np.float16).astype(np.float32), T_F16)
+
+    conv_dim = 2 * DN_S * DN_HK + DN_S * DN_HV
+    recurrent = RECURRENT + ([False] if mtp else [])
+    for il in range(len(recurrent)):
+        p = f"blk.{il}."
+        merged = il % 2 == 0   # the merged tensors in even layers, the separate ones in odd layers
+        for blk in ("hc_attn", "hc_ffn"):
+            vec(p + blk + "_norm.weight", hc_dim)
+            mat(p + blk + "_up.weight", hc_dim, RANK)
+            if merged:
+                mat(p + blk + "_down_inject.weight", RANK + HC, hc_dim)
+            else:
+                mat(p + blk + "_down.weight", RANK, hc_dim)
+                mat(p + blk + "_inject.weight", HC, hc_dim)
+        if recurrent[il]:
+            if merged:
+                mat(p + "attn_qkv_gate.weight", conv_dim + DN_S * DN_HV, N_EMBD)
+                mat(p + "ssm_beta_alpha.weight", 2 * DN_HV, N_EMBD)
+            else:
+                mat(p + "attn_qkv.weight", conv_dim, N_EMBD)
+                mat(p + "attn_gate.weight", DN_S * DN_HV, N_EMBD)
+                mat(p + "ssm_beta.weight", DN_HV, N_EMBD)
+                mat(p + "ssm_alpha.weight", DN_HV, N_EMBD)
+            W[p + "ssm_conv1d.weight"] = ((0.5 * rng.standard_normal((conv_dim, DN_CONV))).astype(np.float32), T_F32)
+            vec(p + "ssm_dt.bias", DN_HV, 0.0, 0.5)
+            W[p + "ssm_a"] = ((-np.exp(0.5 * rng.standard_normal(DN_HV))).astype(np.float32), T_F32)
+            vec(p + "ssm_norm.weight", DN_S)
+            mat(p + "ssm_out.weight", N_EMBD, DN_S * DN_HV)
+        else:
+            q_out, kv_out = N_HEAD * HEAD_DIM * 2, N_HEAD_KV * HEAD_DIM
+            if il == 3:
+                mat(p + "attn_qkv.weight", q_out + 2 * kv_out, N_EMBD)
+            else:
+                mat(p + "attn_q.weight", q_out, N_EMBD)
+                mat(p + "attn_k.weight", kv_out, N_EMBD)
+                mat(p + "attn_v.weight", kv_out, N_EMBD)
+            mat(p + "attn_output.weight", N_EMBD, N_HEAD * HEAD_DIM)
+            vec(p + "attn_q_norm.weight", HEAD_DIM)
+            vec(p + "attn_k_norm.weight", HEAD_DIM)
+            mat(p + "indexer.q_proj.weight", IDX_H * IDX_D, N_EMBD, scale=3.0)
+            mat(p + "indexer.k_proj.weight", IDX_D, N_EMBD, scale=3.0)
+            vec(p + "indexer.q_norm.weight", IDX_D)
+            vec(p + "indexer.k_norm.weight", IDX_D)
+        if il == PLE_LAYER:
+            mat(p + "ple_key.weight", hc_dim, N_EMBD)
+            mat(p + "ple_value.weight", N_EMBD, N_EMBD)
+            vec(p + "ple_norm_key.weight", hc_dim)
+            vec(p + "ple_norm_query.weight", hc_dim)
+            vec(p + "ple_norm_conv.weight", hc_dim)
+            W[p + "ple_conv1d.weight"] = ((0.5 * rng.standard_normal((hc_dim, PLE_CONV))).astype(np.float32), T_F32)
+        mat(p + "ffn_gate_inp.weight", N_EXP, N_EMBD, T_F32, scale=3.0)
+        if merged:
+            experts(p + "ffn_gate_up_exps.weight", N_EXP, 2 * FF_EXP, N_EMBD, scale=8)
+        else:
+            experts(p + "ffn_gate_exps.weight", N_EXP, FF_EXP, N_EMBD, scale=8)
+            experts(p + "ffn_up_exps.weight", N_EXP, FF_EXP, N_EMBD, scale=8)
+        experts(p + "ffn_down_exps.weight", N_EXP, N_EMBD, FF_EXP, scale=6)
+        vec(p + "ffn_gate_inp_shexp.weight", N_EMBD, 0.0, 0.3)
+        mat(p + "ffn_gate_shexp.weight", FF_SH, N_EMBD)
+        mat(p + "ffn_up_shexp.weight", FF_SH, N_EMBD)
+        mat(p + "ffn_down_shexp.weight", N_EMBD, FF_SH)
+
+    if mtp:
+        p = f"blk.{N_LAYER}.nextn."
+        mat(p + "eh_proj.weight", N_EMBD, 2 * N_EMBD)
+        vec(p + "enorm.weight", N_EMBD)
+        vec(p + "hnorm.weight", hc_dim)
+        vec(p + "hc_head_norm.weight", hc_dim)
+        mat(p + "hc_head_down.weight", RANK, hc_dim)
+        mat(p + "hc_head_up.weight", hc_dim, RANK)
+    mult = [int(x) for x in rng.integers(1 << 40, 1 << 45, size=NGRAM)]
+    kv = [
+        ("general.architecture", STR, ARCH),
+        ("general.name", STR, "tiny-qwen4-test"),
+        ("general.alignment", U32, 32),
+        (f"{ARCH}.block_count", U32, len(recurrent)),
+        (f"{ARCH}.nextn_predict_layers", U32, 1 if mtp else 0),
+        (f"{ARCH}.context_length", U32, 4096),
+        (f"{ARCH}.embedding_length", U32, N_EMBD),
+        (f"{ARCH}.attention.head_count", U32, N_HEAD),
+        (f"{ARCH}.attention.head_count_kv", U32, N_HEAD_KV),
+        (f"{ARCH}.attention.key_length", U32, HEAD_DIM),
+        (f"{ARCH}.attention.value_length", U32, HEAD_DIM),
+        (f"{ARCH}.attention.layer_norm_rms_epsilon", F32, EPS),
+        (f"{ARCH}.rope.freq_base", F32, ROPE_BASE),
+        (f"{ARCH}.rope.dimension_count", U32, ROPE_DIM),
+        (f"{ARCH}.rope.dimension_sections", ARR, (I32, [2, 1, 1, 0])),
+        (f"{ARCH}.full_attention_interval", U32, 4),
+        (f"{ARCH}.ssm.conv_kernel", U32, DN_CONV),
+        (f"{ARCH}.ssm.state_size", U32, DN_S),
+        (f"{ARCH}.ssm.group_count", U32, DN_HK),
+        (f"{ARCH}.ssm.time_step_rank", U32, DN_HV),
+        (f"{ARCH}.ssm.inner_size", U32, DN_S * DN_HV),
+        (f"{ARCH}.hyper_connection.count", U32, HC),
+        (f"{ARCH}.hyper_connection.low_rank", U32, RANK),
+        (f"{ARCH}.attention.indexer.head_count", U32, IDX_H),
+        (f"{ARCH}.attention.indexer.key_length", U32, IDX_D),
+        (f"{ARCH}.attention.indexer.top_k", U32, IDX_TOP),
+        (f"{ARCH}.attention.compress_ratios", ARR, (U32, [0 if r else KPOOL for r in recurrent])),
+        (f"{ARCH}.expert_count", U32, N_EXP),
+        (f"{ARCH}.expert_used_count", U32, N_USED),
+        (f"{ARCH}.expert_feed_forward_length", U32, FF_EXP),
+        (f"{ARCH}.expert_shared_feed_forward_length", U32, FF_SH),
+        (f"{ARCH}.ple.layers", ARR, (U32, [PLE_LAYER])),
+        (f"{ARCH}.ple.ngram_size", U32, NGRAM),
+        (f"{ARCH}.ple.heads_per_ngram", U32, PER_NGRAM),
+        (f"{ARCH}.ple.conv_kernel", U32, PLE_CONV),
+        (f"{ARCH}.ple.eos_token_id", U32, EOS),
+        (f"{ARCH}.ple.layer_multipliers", ARR, (U64, mult)),
+        (f"{ARCH}.ple.head_offsets", ARR, (U64, PLE_OFFSET)),
+        (f"{ARCH}.ple.head_vocab_sizes", ARR, (U64, PLE_VOCAB)),
+        (f"{ARCH}.embedding_length_per_layer_input", U32, PLE_HD),
+        ("tokenizer.ggml.model", STR, "gpt2"),
+        ("tokenizer.ggml.pre", STR, "qwen4"),
+        ("tokenizer.ggml.tokens", ARR, (STR, VOCAB)),
+        ("tokenizer.ggml.token_type", ARR, (I32, [1] * 256 + [3] * len(SPECIALS))),
+        ("tokenizer.ggml.merges", ARR, (STR, [])),
+        ("tokenizer.ggml.eos_token_id", U32, VOCAB.index("<|im_end|>")),
+    ]
+    return W, kv, mult
+
+
+def save(W, kv, path, parts=1):
+    tensors = [(k, a, t) for k, (a, t) in W.items()]
+    if parts == 1:
+        write_gguf(path, kv, tensors)
+        return path
+    # as llama.cpp's gguf-split: the metadata in the first part, the tensors spread over the parts
+    base = path[:-5]
+    cut = len(tensors) // 2
+    names = []
+    for i, chunk in enumerate([tensors[:cut], tensors[cut:]]):
+        split = [("split.no", U16, i), ("split.count", U16, 2), ("split.tensors.count", I32, len(tensors))]
+        name = f"{base}-{i + 1:05d}-of-00002.gguf"
+        write_gguf(name, (kv if i == 0 else []) + split, chunk)
+        names.append(name)
+    return names[0]
+
+
+# ---------------------------------------------------------------- the forward pass, after llama.cpp's graph
+
+def rms(x, w=None):
+    y = x / np.sqrt(np.mean(x * x, axis=-1, keepdims=True) + EPS)
+    return y if w is None else y * w
+
+
+silu = lambda x: x / (1 + np.exp(-x))
+sigm = lambda x: 1 / (1 + np.exp(-x))
+
+
+def rope(x, pos):
+    """x [..., T, heads, dim] with pos [T]: neox pairs (i, i + ROPE_DIM/2) of the leading ROPE_DIM dimensions."""
+    half = ROPE_DIM // 2
+    theta = np.asarray(pos, dtype=np.float64)[:, None] * ROPE_BASE ** (-2.0 * np.arange(half) / ROPE_DIM)
+    c, s = np.cos(theta)[:, None, :], np.sin(theta)[:, None, :]
+    y = x.copy()
+    x0, x1 = x[..., :half], x[..., half:ROPE_DIM]
+    y[..., :half] = x0 * c - x1 * s
+    y[..., half:ROPE_DIM] = x0 * s + x1 * c
+    return y
+
+
+def get(W, name):
+    return W[name][0].astype(np.float64) if name in W else None
+
+
+def hc_mix(W, res, prefix, inject=True):
+    T = res.shape[0]
+    xn = rms(res, get(W, prefix + "_norm.weight").reshape(HC, N_EMBD)).reshape(T, HC * N_EMBD)
+    if prefix + "_down_inject.weight" in W:
+        lo_inj = xn @ get(W, prefix + "_down_inject.weight").T / HC
+        lo, inj = lo_inj[:, :RANK], lo_inj[:, RANK:]
+    else:
+        lo = xn @ get(W, prefix + "_down.weight").T / HC
+        inj = xn @ get(W, prefix + "_inject.weight").T / HC if inject else None
+    gate = silu(lo) @ get(W, prefix + "_up.weight").T
+    mixed = (xn * sigm(gate)).reshape(T, HC, N_EMBD).mean(axis=1)
+    return mixed, inj
+
+
+def hc_combine(res, out, inj):
+    return res + out[:, None, :] * (2 * sigm(inj))[:, :, None]
+
+
+def ngram_rows(tokens, mult):
+    rows = []
+    for i, tok in enumerate(tokens):
+        ctx, cut = [tok], False
+        for s in range(1, NGRAM):
+            t = tokens[i - s] if i - s >= 0 and not cut else -1
+            cut = cut or t < 0 or t == EOS
+            ctx.append(EOS if cut else t)
+        r = []
+        for n in range(2, NGRAM + 1):
+            mixed = (ctx[0] * mult[0]) & 0xFFFFFFFFFFFFFFFF
+            for j in range(1, n):
+                mixed ^= (ctx[j] * mult[j]) & 0xFFFFFFFFFFFFFFFF
+            for g in range(PER_NGRAM):
+                h = (n - 2) * PER_NGRAM + g
+                r.append(mixed % PLE_VOCAB[h] + PLE_OFFSET[h])
+        rows.append(r)
+    return np.array(rows)
+
+
+def ple(W, res, tokens, mult, il):
+    p = f"blk.{il}."
+    T = len(tokens)
+    emb = get(W, "per_layer_token_embd.weight")[ngram_rows(tokens, mult)].reshape(T, PLE_HEADS * PLE_HD)
+    key = rms((emb @ get(W, p + "ple_key.weight").T).reshape(T, HC, N_EMBD), get(W, p + "ple_norm_key.weight").reshape(HC, N_EMBD))
+    value = emb @ get(W, p + "ple_value.weight").T
+    query = rms(res, get(W, p + "ple_norm_query.weight").reshape(HC, N_EMBD))
+    s = (key * query).sum(-1) / np.sqrt(N_EMBD)
+    gate = sigm(np.sign(s) * np.sqrt(np.clip(np.abs(s), 1e-6, None)))
+    gated = value[:, None, :] * gate[:, :, None]
+    normed = rms(gated, get(W, p + "ple_norm_conv.weight").reshape(HC, N_EMBD)).reshape(T, HC * N_EMBD)
+    # out[c, t] = sum_k w[k, c] * x[c, t - (K-1-k) * dilation], zeros before the start
+    w = get(W, p + "ple_conv1d.weight")   # [channel, K]
+    out = np.zeros_like(normed)
+    for k in range(PLE_CONV):
+        shift = (PLE_CONV - 1 - k) * NGRAM
+        if shift < T:
+            out[shift:] += normed[: T - shift] * w[:, k]
+    return res + gated + silu(out).reshape(T, HC, N_EMBD)
+
+
+def delta_net(W, h, il):
+    p = f"blk.{il}."
+    T = h.shape[0]
+    conv_dim, vdim = 2 * DN_S * DN_HK, DN_S * DN_HV
+    conv_dim += vdim
+    if p + "attn_qkv_gate.weight" in W:
+        qkvz = h @ get(W, p + "attn_qkv_gate.weight").T
+        mixed, z = qkvz[:, :conv_dim], qkvz[:, conv_dim:]
+    else:
+        mixed, z = h @ get(W, p + "attn_qkv.weight").T, h @ get(W, p + "attn_gate.weight").T
+    if p + "ssm_beta_alpha.weight" in W:
+        ba = h @ get(W, p + "ssm_beta_alpha.weight").T
+        beta, alpha = ba[:, :DN_HV], ba[:, DN_HV:]
+    else:
+        beta, alpha = h @ get(W, p + "ssm_beta.weight").T, h @ get(W, p + "ssm_alpha.weight").T
+    beta = sigm(beta)
+    g = np.log1p(np.exp(alpha + get(W, p + "ssm_dt.bias"))) * get(W, p + "ssm_a")
+    w = get(W, p + "ssm_conv1d.weight")
+    conv = np.zeros_like(mixed)
+    for k in range(DN_CONV):
+        shift = DN_CONV - 1 - k
+        if shift < T:
+            conv[shift:] += mixed[: T - shift] * w[:, k]
+    conv = silu(conv)
+    kd = DN_S * DN_HK
+    q = conv[:, :kd].reshape(T, DN_HK, DN_S)
+    k = conv[:, kd : 2 * kd].reshape(T, DN_HK, DN_S)
+    v = conv[:, 2 * kd :].reshape(T, DN_HV, DN_S)
+    q = q / np.sqrt((q * q).sum(-1, keepdims=True) + EPS)
+    k = k / np.sqrt((k * k).sum(-1, keepdims=True) + EPS)
+    S = np.zeros((DN_HV, DN_S, DN_S))   # S[h][i][j]: key dimension i, value dimension j
+    out = np.zeros((T, DN_HV, DN_S))
+    for t in range(T):
+        for hv in range(DN_HV):
+            qh, kh = q[t, hv % DN_HK], k[t, hv % DN_HK]   # ggml repeats the key heads, it does not interleave them
+            S[hv] *= np.exp(g[t, hv])
+            delta = (v[t, hv] - kh @ S[hv]) * beta[t, hv]
+            S[hv] += np.outer(kh, delta)
+            out[t, hv] = (qh @ S[hv]) / np.sqrt(DN_S)
+    out = rms(out, get(W, p + "ssm_norm.weight")) * sigm(z.reshape(T, DN_HV, DN_S))
+    return out.reshape(T, vdim) @ get(W, p + "ssm_out.weight").T
+
+
+def qsa_mask(W, h, il):
+    """The positions each query attends to: llama.cpp's build_qsa_sel with the cache's block layout."""
+    p = f"blk.{il}."
+    T = h.shape[0]
+    pos = np.arange(T)
+    k_raw = h @ get(W, p + "indexer.k_proj.weight").T
+    n_pool = T // KPOOL
+    pooled = rms(k_raw[: n_pool * KPOOL].reshape(n_pool, KPOOL, IDX_D).mean(axis=1), get(W, p + "indexer.k_norm.weight"))
+    pooled = rope(pooled[:, None, :], pos[: n_pool * KPOOL : KPOOL])[:, 0, :]   # rotated to the block's first position
+    q = rms((h @ get(W, p + "indexer.q_proj.weight").T).reshape(T, IDX_H, IDX_D), get(W, p + "indexer.q_norm.weight"))
+    q = rope(q, pos)
+    score = np.maximum(np.einsum("thd,bd->thb", q, pooled), 0).sum(1) / np.sqrt(IDX_D)
+    n_top = min(n_pool, IDX_TOP // KPOOL)
+    mask = np.full((T, T), -np.inf)
+    for t in range(T):
+        visible = (t + 1) // KPOOL   # blocks that end at or before the token
+        s = np.where(np.arange(n_pool) < visible, score[t], -np.inf)
+        for b in np.argsort(-s, kind="stable")[:n_top]:
+            if np.isfinite(s[b]):
+                mask[t, b * KPOOL : (b + 1) * KPOOL] = 0
+        for k in range((t + 1) % KPOOL):   # the token's unfinished block
+            mask[t, t - k] = 0
+    return mask
+
+
+def attention(W, h, il):
+    p = f"blk.{il}."
+    T = h.shape[0]
+    pos = np.arange(T)
+    q_out, kv_out = N_HEAD * HEAD_DIM * 2, N_HEAD_KV * HEAD_DIM
+    if p + "attn_qkv.weight" in W:
+        qkv = h @ get(W, p + "attn_qkv.weight").T
+        qf, k, v = qkv[:, :q_out], qkv[:, q_out : q_out + kv_out], qkv[:, q_out + kv_out :]
+    else:
+        qf, k, v = h @ get(W, p + "attn_q.weight").T, h @ get(W, p + "attn_k.weight").T, h @ get(W, p + "attn_v.weight").T
+    qf = qf.reshape(T, N_HEAD, 2 * HEAD_DIM)
+    q, gate = qf[..., :HEAD_DIM], qf[..., HEAD_DIM:]
+    q = rope(rms(q, get(W, p + "attn_q_norm.weight")), pos)
+    k = rope(rms(k.reshape(T, N_HEAD_KV, HEAD_DIM), get(W, p + "attn_k_norm.weight")), pos)
+    v = v.reshape(T, N_HEAD_KV, HEAD_DIM)
+    mask = qsa_mask(W, h, il)
+    out = np.zeros((T, N_HEAD, HEAD_DIM))
+    for hh in range(N_HEAD):
+        kv = hh // (N_HEAD // N_HEAD_KV)
+        a = q[:, hh] @ k[:, kv].T / np.sqrt(HEAD_DIM) + mask
+        a = np.exp(a - a.max(-1, keepdims=True))
+        out[:, hh] = (a / a.sum(-1, keepdims=True)) @ v[:, kv]
+    out = out * sigm(gate)
+    return out.reshape(T, N_HEAD * HEAD_DIM) @ get(W, p + "attn_output.weight").T
+
+
+def moe(W, h, il):
+    p = f"blk.{il}."
+    T = h.shape[0]
+    logits = h @ get(W, p + "ffn_gate_inp.weight").T
+    probs = np.exp(logits - logits.max(-1, keepdims=True))
+    probs /= probs.sum(-1, keepdims=True)
+    out = np.zeros((T, N_EMBD))
+    down = get(W, p + "ffn_down_exps.weight")
+    if p + "ffn_gate_up_exps.weight" in W:
+        gu = get(W, p + "ffn_gate_up_exps.weight")
+        gate, up = gu[:, :FF_EXP], gu[:, FF_EXP:]
+    else:
+        gate, up = get(W, p + "ffn_gate_exps.weight"), get(W, p + "ffn_up_exps.weight")
+    for t in range(T):
+        sel = np.argsort(-probs[t], kind="stable")[:N_USED]
+        w = probs[t, sel] / max(probs[t, sel].sum(), 6.103515625e-5)
+        for e, we in zip(sel, w):
+            out[t] += we * (down[e] @ (silu(gate[e] @ h[t]) * (up[e] @ h[t])))
+    shared = (silu(h @ get(W, p + "ffn_gate_shexp.weight").T) * (h @ get(W, p + "ffn_up_shexp.weight").T)) @ get(W, p + "ffn_down_shexp.weight").T
+    return out + shared * sigm(h @ get(W, p + "ffn_gate_inp_shexp.weight"))[:, None]
+
+
+def forward(W, tokens, mult, streams=False):
+    T = len(tokens)
+    res = np.repeat(get(W, "token_embd.weight")[tokens][:, None, :], HC, axis=1)
+    for il in range(N_LAYER):
+        if il == PLE_LAYER:
+            res = ple(W, res, tokens, mult, il)
+        h, inj = hc_mix(W, res, f"blk.{il}.hc_attn")
+        res = hc_combine(res, delta_net(W, h, il) if RECURRENT[il] else attention(W, h, il), inj)
+        h, inj = hc_mix(W, res, f"blk.{il}.hc_ffn")
+        res = hc_combine(res, moe(W, h, il), inj)
+    if streams:
+        return res   # [T, HC, N_EMBD]: what the prediction block reads, one position back
+    h, _ = hc_mix(W, res, "output_hc", inject=False)
+    return h @ get(W, "output.weight").T   # [T, vocab]
+
+
+def mtp_logits(W, tokens, mult):
+    """The multi-token-prediction block: at each position, its logits for the token after the next."""
+    il, p = N_LAYER, f"blk.{N_LAYER}.nextn."
+    res = forward(W, tokens, mult, streams=True)
+    before = np.concatenate([np.zeros_like(res[:1]), res[:-1]])   # the trunk's streams one position back; nothing at the start
+    e = rms(get(W, "token_embd.weight")[tokens], get(W, p + "enorm.weight"))
+    h = rms(before, get(W, p + "hnorm.weight").reshape(HC, N_EMBD))
+    x = np.concatenate([np.repeat(e[:, None, :], HC, axis=1), h], axis=-1) @ get(W, p + "eh_proj.weight").T
+    h, inj = hc_mix(W, x, f"blk.{il}.hc_attn")
+    x = hc_combine(x, attention(W, h, il), inj)
+    h, inj = hc_mix(W, x, f"blk.{il}.hc_ffn")
+    x = hc_combine(x, moe(W, h, il), inj)
+    h, _ = hc_mix(W, x, p + "hc_head", inject=False)
+    return h @ get(W, "output.weight").T
+
+
+# ---------------------------------------------------------------- the checks
+
+def gfxi_logits(gfxi, model, text, work):
+    path = os.path.join(work, "prompt.txt")
+    with open(path, "w") as f:
+        f.write(text)
+    ids = [int(x) for x in subprocess.run([gfxi, "tokenize", model, "@" + path], check=True, capture_output=True, text=True).stdout.split()]
+    out = os.path.join(work, "logits.bin")
+    # the one token it generates is a random byte: the output is not text
+    subprocess.run([gfxi, "run", model, "--device", "cpu", "-p", "@" + path, "-n", "1", "--temp", "0", "--logits", out, "--threads", "2"],
+                   check=True, capture_output=True)
+    return ids, np.fromfile(out, dtype=np.float32)
+
+
+def check_gpu(gfxi, work):
+    """The GPU engine against the C++ reference, on a model of the sizes its kernels take."""
+    configure_gpu()
+    W, kv, mult = make_model()
+    path = save(W, kv, os.path.join(work, "tiny-qwen4-gpu.gguf"))
+    Wm, kvm, _ = make_model(mtp=True)
+    path_mtp = save(Wm, kvm, os.path.join(work, "tiny-qwen4-gpu-mtp.gguf"))
+    text = "The quick brown fox jumps over the lazy dog; it then naps in the warm sun<|endoftext|>and wakes up."
+    failed = 0
+    runs = {
+        # --follow: the reference takes the device's choices of experts and of attention blocks. The
+        # random weights leave some of them near a tie (a block chosen by a margin of 2e-4), and
+        # which way such a tie falls depends on the kernels' rounding.
+        "GPU engine against the reference, in batches": ["compare", path, "-p", text, "-n", "6", "--tol", "1e-3", "--batch", "16", "--follow"],
+        # one batch of the whole prompt: on a card with the matrix instructions, their kernels (the weights', the experts', and the
+        # attention's, which score the positions a tile of queries chose between them); then with the attention scoring every position
+        # and masking, as it does on the real model while a context is no longer than three times the indexer's budget
+        "GPU engine against the reference, one large batch": ["compare", path, "-p", text, "-n", "6", "--tol", "1e-3", "--batch", "128", "--follow"],
+        "GPU engine against the reference, one large batch, every position scored": (
+            ["compare", path, "-p", text, "-n", "6", "--tol", "1e-3", "--batch", "128", "--follow"], {"GFX_Q4_NO_GATHER": "1"}),
+        "GPU engine against the reference, one token at a time": ["compare", path, "-p", text, "-n", "6", "--tol", "1e-3", "--batch", "1", "--follow"],
+        "GPU engine against the reference, 8-bit cache": ["compare", path, "-p", text, "-n", "6", "--tol", "3e-3", "--kv8", "--follow"],
+        "GPU engine against the reference, the prompt as guesses": ["compare", path, "-p", text, "-n", "2", "--tol", "1e-3", "--follow", "--guess"],
+        "guessed tokens against one token at a time": ["test-guess", path],
+        # the multi-token-prediction block of a model that has one: its logits at every position, after a prompt in batches, and
+        # with the tokens evaluated as guesses, right and wrong in turn
+        "prediction block against the reference, one token at a time": ["test-mtp", path_mtp, "-p", text, "--tol", "1e-3"],
+        "prediction block against the reference, after a prompt in batches": ["test-mtp", path_mtp, "-p", text, "--tol", "1e-3", "--from", "60", "--batch", "16"],
+        "prediction block against the reference, after one large batch": ["test-mtp", path_mtp, "-p", text, "--tol", "1e-3", "--from", "80", "--batch", "128"],
+        "prediction block against the reference, tokens as guesses": ["test-mtp", path_mtp, "-p", text, "--tol", "1e-3", "--guess"],
+        "conversation cache (continuing, branching, returning)": ["test-context", path],
+    }
+    for what, cmd in runs.items():
+        cmd, env = cmd if isinstance(cmd, tuple) else (cmd, {})
+        r = subprocess.run([gfxi] + cmd, capture_output=True, text=True, env={**os.environ, **env})
+        ok = r.returncode == 0
+        failed += not ok
+        print(f"{'ok  ' if ok else 'FAIL'} {what}: {(r.stdout.strip().splitlines() or [r.stderr.strip()])[-1]}")
+        if not ok:
+            print(r.stdout + r.stderr)
+    return failed
+
+
+def main():
+    gpu = "--gpu" in sys.argv
+    args = [a for a in sys.argv[1:] if a != "--gpu"]
+    gfxi = args[0]
+    work = args[1] if len(args) > 1 else tempfile.mkdtemp(prefix="gfxi-qwen4-")
+    os.makedirs(work, exist_ok=True)
+    W, kv, mult = make_model()
+    whole = save(W, kv, os.path.join(work, "tiny-qwen4.gguf"))
+    split = save(W, kv, os.path.join(work, "tiny-qwen4-split.gguf"), parts=2)
+    # For tests/compare_llamacpp.py: llama.cpp (at 74e7f44) loads a fused attn_qkv but its graph
+    # reads only attn_q, attn_k and attn_v, so this copy has them separate.
+    W2 = dict(W)
+    for name in [n for n in W if n.endswith("attn_qkv.weight") and n.replace("attn_qkv", "attn_output") in W]:
+        a, t = W2.pop(name)
+        q_out, kv_out = N_HEAD * HEAD_DIM * 2, N_HEAD_KV * HEAD_DIM
+        p = name[: -len("attn_qkv.weight")]
+        W2[p + "attn_q.weight"], W2[p + "attn_k.weight"], W2[p + "attn_v.weight"] = (a[:q_out], t), (a[q_out:q_out + kv_out], t), (a[q_out + kv_out:], t)
+    save(W2, kv, os.path.join(work, "tiny-qwen4-llamacpp.gguf"))
+
+    texts = {
+        "short (dense attention)": "Hello, world.",
+        "block boundary": "The quick brown fox jumps over the lazy dog!",
+        "sparse attention, a tail of 3": "The quick brown fox jumps over the lazy dog; it then naps in the warm sun.",
+        "end-of-text in the n-gram window": "first part<|endoftext|>second part, and a little more text to choose from.",
+    }
+    failed = 0
+    for what, text in texts.items():
+        ids, got = gfxi_logits(gfxi, whole, text, work)
+        if what.startswith("end-of-text"):
+            assert EOS in ids, "the prompt should hold an end-of-text token"
+        want = forward(W, ids, mult)[-1]
+        err = np.abs(got - want).max() / np.abs(want).max()
+        ok = err < 2e-4 and np.argmax(got) == np.argmax(want)
+        failed += not ok
+        print(f"{'ok  ' if ok else 'FAIL'} {what}: {len(ids)} tokens, relative logit error {err:.2e}")
+    _, a = gfxi_logits(gfxi, whole, texts["block boundary"], work)
+    _, b = gfxi_logits(gfxi, split, texts["block boundary"], work)
+    same = np.array_equal(a, b)
+    failed += not same
+    print(f"{'ok  ' if same else 'FAIL'} the model split into two parts gives the same logits")
+    # The multi-token-prediction block, in a model that has one: the C++ reference's logits of the block at the last position.
+    Wm, kvm, multm = make_model(mtp=True)
+    with_block = save(Wm, kvm, os.path.join(work, "tiny-qwen4-mtp.gguf"))
+    for what in ("block boundary", "sparse attention, a tail of 3"):
+        path = os.path.join(work, "prompt.txt")
+        with open(path, "w") as f:
+            f.write(texts[what])
+        ids = [int(x) for x in subprocess.run([gfxi, "tokenize", with_block, "@" + path], check=True, capture_output=True, text=True).stdout.split()]
+        out = os.path.join(work, "mtp.bin")
+        subprocess.run([gfxi, "test-mtp", with_block, "-p", "@" + path, "--ref-only", "--logits", out], check=True, capture_output=True)
+        got, want = np.fromfile(out, dtype=np.float32), mtp_logits(Wm, ids[:-1], multm)[-1]
+        err = np.abs(got - want).max() / np.abs(want).max()
+        ok = err < 2e-4 and np.argmax(got) == np.argmax(want)
+        failed += not ok
+        print(f"{'ok  ' if ok else 'FAIL'} prediction block, {what}: {len(ids)} tokens, relative logit error {err:.2e}")
+    if gpu:
+        failed += check_gpu(gfxi, work)
+    print("all passed" if not failed else f"{failed} failed")
+    return 1 if failed else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

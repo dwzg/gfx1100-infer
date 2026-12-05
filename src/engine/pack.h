@@ -24,6 +24,9 @@ struct PackFormat {
 
 // Native layout for a tensor type, or nullptr if it has none (such tensors are stored as fp16).
 const PackFormat *pack_format(uint32_t type);
+// The same for F16 and BF16 tensors: half-precision rows in the layout of the quantised formats,
+// for the models whose engine asks for it (the others keep such matrices as plain rows).
+const PackFormat *pack_format_half(uint32_t type);
 
 // Codebook a format's kernel needs as a buffer of `count` words, or nullptr.
 const uint32_t *pack_table(const PackFormat &f, uint32_t *count);

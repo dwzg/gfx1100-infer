@@ -23,7 +23,7 @@ layout(binding = 2) writeonly buffer BZ { float z[]; };
 layout(binding = 3) writeonly buffer BSH { float16_t sh[]; }; // [query][head][ring]
 layout(binding = 4) readonly buffer BT { float table[]; };    // [token][head][extent + 1]
 layout(push_constant) uniform PC { uint ring; uint nh; uint tq0; float scale; uint extent; uint window; uint n_batch; } pc;   // window + 64 <= ring, window <= 4032
-shared float red[2][8];
+shared float red[2][32];   // per wave (of at least 8 lanes)
 void main() {
     uint h = gl_WorkGroupID.x, lq = gl_WorkGroupID.y, tq = pc.tq0 + lq, lid = gl_LocalInvocationID.x;
     uint sb = (lq * pc.nh + h) * pc.ring, tb = (tq * pc.nh + h) * (pc.extent + 1u), pq = ctl.pos + tq;

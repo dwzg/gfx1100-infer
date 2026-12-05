@@ -4,7 +4,7 @@
 
 ```
 src/core/      no GPU needed: GGUF reader, weight decoders, tokenizer, JSON, model descriptions,
-               the CPU references (ref.cpp, inkling.cpp), sampler, lookup of guesses,
+               the CPU references (ref.cpp, inkling.cpp, qwen4.cpp), sampler, lookup of guesses,
                env.h (the table of GFX_* switches)
 src/vk/        Vulkan: device, memory, pipelines, recorded programs
 src/engine/    the GPU engine
@@ -14,13 +14,15 @@ src/engine/    the GPU engine
                  gpu_matmul.cpp    matrix products and the deferred sums of their column segments
                  gpu_program.cpp   the recorded pass of the Qwen-style and Llama-style models
                  gpu_inkling.cpp   the Inkling engine: weights, cache, the recorded pass
+                 gpu_qwen4.cpp     the Qwen 4 engine: streams, n-gram embedding, indexer, experts
                  gpu_cache.cpp     sequences, cache pages, saved state
                  context.cpp       conversations sharing the cache (the server's)
 src/shaders/   the compute kernels (GLSL); CMakeLists.txt lists the variants built from each
 src/server/    Messages API server: prompt formatting, reply parsing, HTTP
 src/tools/     gfxi: main.cpp is the command table, the commands are in inspect.cpp,
                generate.cpp, verify.cpp and bench.cpp
-tests/         unit.cpp (CTest), the Python tests, fuzz targets, the sample generator
+tests/         unit.cpp (CTest), the Python tests, fuzz targets, the sample generator;
+               llamacpp/llama_logits.cpp (built against llama.cpp) for compare_llamacpp.py
 ```
 
 A forward pass is recorded once per batch size as a `Program` (a list of dispatches with their
@@ -58,12 +60,20 @@ the right thing on the card, or how fast. For that:
    instructions) against the scalar decoder on the model's own weights.
 2. **A model against the CPU reference**: `gfxi compare <model.gguf>`, with `--batch N`, `--kv8`,
    `--skip N`; for Inkling with `--follow`, because a mixture of experts cannot be compared
-   otherwise ([lab notes, item 20](lab-notes.md#item-20)).
+   otherwise ([lab notes, item 20](lab-notes.md#item-20)), and so for Qwen 4, whose reference then
+   also takes the device's choice of attention blocks ([item 25](lab-notes.md#item-25)). `--follow --guess`
+   feeds the prompt as guesses, every other one wrong somewhere; `--limit N` cuts it to N tokens, and `--ctx N` gives the
+   engine a context of at least N, to repeat the start of a long comparison with its buffers.
+   Qwen 4's CPU reference is compared with llama.cpp by `tests/compare_llamacpp.py`.
 3. **Against itself**: `gfxi test-repeat` (the same batch several times must give the same
-   bits, and prints a checksum of the logits), `gfxi test-guess`, `gfxi test-context`.
+   bits, and prints a checksum of the logits), `gfxi test-guess` (with `-p <text> --at N`: the tokens from position N as a batch, as a guess and
+   one at a time, from the same state, with the experts each way chose), `gfxi test-context`.
+   Qwen 4's prediction block: `gfxi test-mtp` (the card against the reference at every position of a text, `--guess`: with the tokens as guesses).
 4. **Speed**: `gfxi bench <model.gguf>`, with `--batch N --each-logits` for the small batches and
    `--profile` for the time per kernel. The first measurement after a pause reads low: the card
-   raises its clocks under sustained load only.
+   raises its clocks under sustained load only. So does the first after the model file has left
+   the page cache (another model's file pushes it out): the token embeddings, and Qwen 4's
+   n-gram rows, are read from the mapped file during the prompt ([item 25](lab-notes.md#item-25)).
 
 A change that is not meant to change any result (a refactoring) is checked by the checksums
 `test-repeat` prints: they must be the same before and after, for every batch size and both

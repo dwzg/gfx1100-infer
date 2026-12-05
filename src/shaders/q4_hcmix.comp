@@ -1,0 +1,48 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_clustered : require
+// Qwen 4's stream mixer, last step: a block's input is the mean over the four streams of each
+// normalised stream gated by the sigmoid of its row of the up projection,
+//   out[i] = 1/4 * sum_s xn[s][i] * sigmoid(gate[i][s]),
+// with its sums over blocks of 16. The up projection's rows are stored by (element, stream), so
+// an element's four gates are one load. The gates come as `segs` partial results of the product,
+// seg_stride elements apart, and are added up here (matvec_q.comp splits the columns).
+// One lane per element, one workgroup per 64 elements and token.
+// (The first version was one workgroup per token whose 64 lanes walked the elements: 119 us per
+// call for 256 tokens on a 7900 XTX, and 19 us for a single token.)
+#include "common.glsl"
+layout(local_size_x = 64) in;
+layout(binding = 0) readonly buffer BX { float xn[]; };       // [token][4][n]
+layout(binding = 1) readonly buffer BG { vec4 gate[]; };      // [segment][token][n]: the four streams' gates
+layout(binding = 2) writeonly buffer BO { float o[]; };       // [token][n]
+layout(binding = 3) writeonly buffer BOS { float os[]; };     // [token][n / 16]
+layout(push_constant) uniform PC { uint n; uint segs; uint seg_stride; } pc;   // seg_stride in elements of gate (floats / 4)
+
+// A driver whose subgroups are narrower than 16 lanes (Mesa's CPU driver: 8) cannot sum a cluster
+// of 16; there the sums go through shared memory.
+shared float blk[64];
+float sum16(float v) {
+    if (gl_SubgroupSize >= 16u) return subgroupClusteredAdd(v, 16u);
+    uint l = gl_LocalInvocationID.x;
+    blk[l] = v;
+    barrier();
+    float b = 0.0;
+    for (uint k = 0u; k < 16u; k++) b += blk[(l & ~15u) + k];
+    return b;
+}
+
+void main() {
+    uint i = gl_GlobalInvocationID.x, t = gl_WorkGroupID.y;
+    bool on = i < pc.n;
+    uint e = t * pc.n + (on ? i : 0u), xb = 4u * t * pc.n + (on ? i : 0u);
+    vec4 g = gate[e];
+    for (uint s = 1u; s < pc.segs; s++) g += gate[s * pc.seg_stride + e];
+    vec4 x = vec4(xn[xb], xn[xb + pc.n], xn[xb + 2u * pc.n], xn[xb + 3u * pc.n]);
+    float v = on ? 0.25 * dot(x, 1.0 / (1.0 + exp(-g))) : 0.0;
+    float b = sum16(v);
+    if (!on) return;
+    o[e] = v;
+    if ((i & 15u) == 0u) os[e >> 4] = b;
+}

@@ -59,6 +59,29 @@ ink_model=; for g in "${big[@]}"; do case "$(basename "$g")" in Inkling*) ink_mo
 [ -n "$ink_model" ] && run "$GFXI" test-context "$ink_model"
 [ -n "$ink_model" ] && "$PY" -c "import jinja2" 2>/dev/null && run "$PY" "$(dirname "$0")/test_chat.py" "$GFXI" "$ink_model"
 
+# 6c. Qwen 4 (by its first part, if split): prompt formatting and reply parsing, the GPU engine
+#     against its CPU reference and the conversation cache, and with LLAMA_LOGITS set
+#     (tests/llamacpp/llama_logits.cpp, built) the CPU reference against llama.cpp.
+q4_model=; for g in "${big[@]}"; do case "$(basename "$g")" in Qwen4*-0000[2-9]-of-*) ;; Qwen4*) q4_model=$g;; esac; done
+[ -n "$q4_model" ] && "$PY" -c "import jinja2" 2>/dev/null && run "$PY" "$(dirname "$0")/test_chat.py" "$GFXI" "$q4_model"
+[ -n "$q4_model" ] && run "$PY" "$(dirname "$0")/test_reply.py" "$GFXI" --qwen4 "$q4_model"
+[ -n "$q4_model" ] && run "$GFXI" compare "$q4_model" -p "<|im_start|>user
+Name a prime.<|im_end|>
+<|im_start|>assistant
+<think>" -n 2 --batch 8 --tol 0.02
+# Guessed tokens against one token at a time. Over 40 tokens; over thousands an expert chosen by
+# a hair falls the other way somewhere, and the two are then different computations.
+[ -n "$q4_model" ] && run "$GFXI" test-guess "$q4_model"
+# The 2-bit file is sensitive to rounding: over a few hundred tokens, splitting a prompt differently
+# moves its logits by 1e-3, and over 950 by several percent; the tiny model in CI holds 2e-3.
+[ -n "$q4_model" ] && run "$GFXI" test-context "$q4_model" --ctx 256 --tol 0.02
+[ -n "$q4_model" ] && [ -n "${LLAMA_LOGITS:-}" ] && "$PY" -c "import numpy" 2>/dev/null &&
+  run "$PY" "$(dirname "$0")/compare_llamacpp.py" "$GFXI" "$LLAMA_LOGITS" "$q4_model" \
+    "<|im_start|>user
+Write a haiku.<|im_end|>
+<|im_start|>assistant
+<think>" "The capital of France is"
+
 # 7. Server end to end through the Anthropic SDK (optional: needs `pip install anthropic`).
 if [ -n "$xml_model" ] && "$PY" -c "import anthropic" 2>/dev/null; then
   port=${GFX_TEST_PORT:-18181}

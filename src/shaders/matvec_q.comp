@@ -53,6 +53,11 @@
 //     loads a tile in 8-byte pieces, and the pass got slower (0.66 against 0.60 ms).
 #include "common.glsl"
 #extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#ifdef HCMIX
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_clustered : require
+#endif
 // XW (with WMMA): one of many matrices in the buffer, an expert of a mixture-of-experts layer,
 // for a group of up to eight tiles of 16 of the batch's (token, expert) pairs that chose it
 // (ink_group.comp): workgroup (x, y) has 32 rows of the expert of group y. Inputs and results
@@ -250,6 +255,28 @@ void write_pairs(float v, uint out0, uint row) {
 }
 #endif
 
+#ifdef HCMIX
+// The up projection of Qwen 4's stream mixer for one token, with the mixing applied (q4_hcmix.comp
+// as a step of its own was one more that the block had to wait for): the rows are stored by
+// (element, stream), four streams, and instead of them the kernel writes
+//   out[i] = 1/4 * sum_s xn[s][i] * sigmoid(row 4 i + s)
+// and, a workgroup's 64 rows being 16 elements, their sum.
+layout(binding = 6) readonly buffer BXN { float xn[]; };   // the normalised streams, [4][n]
+layout(binding = 7) writeonly buffer BYS { float ysum[]; };
+shared float red[8];
+void write_mix(float v, uint row) {
+    bool on = row < pc.n_rows;
+    uint i = row >> 2, n = pc.n_rows >> 2;
+    float m = on ? 0.25 * xn[(row & 3u) * n + i] * sigmoid(v) : 0.0;
+    float c = subgroupClusteredAdd(m, 4u), tot = subgroupAdd(m);
+    if (gl_SubgroupInvocationID == 0u) red[gl_SubgroupID] = tot;
+    barrier();
+    if (!on) return;
+    if ((row & 3u) == 0u) y[i] = c;
+    if (gl_LocalInvocationID.x == 0u) { float t = 0.0; for (uint k = 0u; k < gl_NumSubgroups; k++) t += red[k]; ysum[i >> 4] = t; }
+}
+#endif
+
 #define M4 0x0F0F0F0Fu
 #define BYTE(v, i) (((v) >> (8u * (i))) & 0xFFu)
 // The decoders below are written for a word and a scale per row of the lane: WT, IT and SCT are
@@ -421,6 +448,10 @@ void main() {
     }
 #ifdef PAIR
     write_pairs(g_tot, pc.row0 >> 1, row);
+    return;
+#endif
+#ifdef HCMIX
+    write_mix(g_tot, row);
     return;
 #endif
 #if defined(BATCH) && defined(ROWS)

@@ -1,0 +1,30 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+// Qwen 4's sparse attention on the matrix instructions: how a batch's queries are divided into
+// sub-batches. For the dense kernels the host does this from the position (GpuModel::eval_batch);
+// here a score row is as long as the longest list of positions a tile attends to
+// (q4_idx_union.comp), which only the card knows. Written for `slots` sub-batches, as many as
+// the pass was recorded with (enough for lists of the greatest possible length): the entry of
+// `subs` and the workgroup counts of the four kernels, zero for the slots that are not needed.
+#include "common.glsl"
+layout(local_size_x = 1) in;
+layout(binding = 0) readonly buffer BC { uint ucnt[]; };       // [tile]: entries in the tile's list
+layout(binding = 1) writeonly buffer BSB { uvec4 subs[]; };    // per sub-batch: first query, queries, length of a score row, size of a query's partial sums
+layout(binding = 2) writeonly buffer BI { uint ind[]; };       // per sub-batch: (x, y, z, -) of attn_score_w, attn_vsum_w, attn_soft, attn_combine
+layout(push_constant) uniform PC { uint n; uint slots; uint cap_rows; uint cap_segs; uint seg; uint nh; uint hd; uint nkv; uint vsum_x; } pc;
+
+void main() {
+    uint tiles = (pc.n + 15u) / 16u, row = 32u;
+    for (uint t = 0u; t < tiles; t++) row = max(row, (ucnt[t] + 31u) & ~31u);
+    uint segs = (row + pc.seg - 1u) / pc.seg;
+    uint per = max(1u, min(pc.cap_rows / row, pc.cap_segs / segs)) * 16u;   // queries per sub-batch
+    for (uint s = 0u; s < pc.slots; s++) {
+        uint tq0 = s * per, nq = tq0 < pc.n ? min(per, pc.n - tq0) : 0u, tl = (nq + 15u) / 16u;
+        subs[s] = uvec4(tq0, nq, row, segs * pc.nh * pc.hd);
+        uint o = 16u * s, on = nq != 0u ? 1u : 0u;
+        ind[o] = on * (row / 32u); ind[o + 1u] = pc.nkv; ind[o + 2u] = tl; ind[o + 3u] = 0u;
+        ind[o + 4u] = on * pc.vsum_x; ind[o + 5u] = segs; ind[o + 6u] = tl; ind[o + 7u] = 0u;
+        ind[o + 8u] = on * pc.nh; ind[o + 9u] = nq; ind[o + 10u] = 1u; ind[o + 11u] = 0u;
+        ind[o + 12u] = on * pc.nh; ind[o + 13u] = nq; ind[o + 14u] = 1u; ind[o + 15u] = 0u;
+    }
+}

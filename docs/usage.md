@@ -13,10 +13,11 @@ build/gfxi run   model.gguf --chat -p "Why is the sky blue?" -n 200
 build/gfxi chat  model.gguf --kv8 --ctx max                 # interactive, context kept between turns (Qwen-style and Inkling models)
 build/gfxi serve model.gguf --kv8 --ctx max                 # Messages API server, e.g. for Claude Code
 build/gfxi run   model.gguf --chat -p @edit_request.txt -n 2000 --lookup 8   # guess from the context (the server does by default)
+build/gfxi serve qwen4.gguf --mtp                           # Qwen 4: guesses from the model's own prediction block as well
 build/gfxi run   model.gguf --kv8 --ctx max -p @long_prompt.txt --save-state doc.ctx   # process once
 build/gfxi run   model.gguf --kv8 --load-state doc.ctx --chat -p "Summarise it."         # reuse
 build/gfxi bench                            # kernel throughput on random data, dispatch cost
-build/gfxi bench model.gguf                 # prompt and generation tokens per second (--profile: time per kernel)
+build/gfxi bench model.gguf                 # prompt and generation tokens per second (--profile: time per kernel; --text file: its tokens)
 build/gfxi compare model.gguf               # GPU engine vs. CPU reference, logit by logit
 build/gfxi test-matvec 12 model.gguf        # the matrix kernels of a weight format (12 = Q4_K) on the model's own weights
 build/gfxi kernels matvec_q4_k --code       # the machine code the driver generated for a kernel
@@ -127,6 +128,28 @@ token of context costs, and how much the desktop is already using.
 
 So `UD-Q4_K_S` with `--kv8` reaches the model's full 262,144 tokens on a card that also drives a
 desktop. Going past 262,144 would need YaRN position scaling, which is not implemented.
+
+Qwen4-35B-A3B keeps a context-length cache in 10 of its 40 layers (26.2 KiB per token at half
+precision, 16.9 KiB at 8 bits, the sparse attention's indexer keys included) and its 10.7 GiB
+n-gram table in main memory, so the weights on the card decide. `gfxi plan` for 24 GB with
+0.75 GiB left for the desktop (computed from the files' tensor lists; the model was trained for
+1,048,576 tokens):
+
+| File | Weights on GPU | Context, half-precision cache | Context, 8-bit cache |
+|---|---|---|---|
+| `UD-IQ3_S` | 16.36 GiB | 258,828 | 402,622 |
+| `UD-Q3_K_XL` | 17.40 GiB | 217,378 | 338,144 |
+| `UD-IQ4_XS` | 18.22 GiB | 184,435 | 286,899 |
+| `UD-Q4_K_S` (loaded on the card: 20.32 GiB) | 20.27 GiB | 102,534 (measured with `--ctx max`, the desktop running and 0.25 GiB reserved: 98,304 with batches of 256, 90,112 with the default 512, 75,776 with 1,024) | 159,498 |
+| `UD-Q4_K_M` | 21.16 GiB | 66,892 | 104,055 |
+| `UD-Q4_K_XL` | 22.24 GiB | 23,891 | 37,164 |
+
+The working buffers grow with the prompt batch (`--batch`), which is why the measured column
+falls with it; the plan assumes batches of 256. The n-gram table is read row by row from the
+mapped file: the first prompt after a cold start gets its rows from the disk and runs at well
+under half the speed of the next. The engine reads the table into the page cache in the
+background after loading (`GFX_Q4_TABLE_LAZY=1`: not), which needs its 10.7 GiB of free memory
+to stay there.
 
 Inkling 2 Mini (`UD-Q4_K_M`, 15.0 GiB of weights on the GPU) keeps a context-length cache in only
 8 of its 48 cache slots; the other 40 keep a 1,024-token sliding window. Its cache therefore costs

@@ -31,6 +31,7 @@ add_library(gfxcore STATIC
   src/core/json.cpp
   src/core/model.cpp
   src/core/quant.cpp
+  src/core/qwen4.cpp
   src/core/ref.cpp
   src/core/regex.cpp
   src/core/sampler.cpp
@@ -54,7 +55,7 @@ foreach(fmt Q4_K Q5_K Q6_K Q8_0 IQ4_XS)
   gfx_shader(matmat6_r2_${fmt_lower} matvec_q.comp FMT_${fmt} BATCH TILEN=6u ROWS=2)
   gfx_shader(matmat7_r2_${fmt_lower} matvec_q.comp FMT_${fmt} BATCH TILEN=7u TODD ROWS=2)
 endforeach()
-foreach(fmt Q4_K Q5_K Q6_K Q3_K IQ4_XS IQ4_NL Q4_0 Q8_0 NVFP4 IQ3_S IQ3_XXS IQ2_S IQ2_XS IQ2_XXS)
+foreach(fmt Q4_K Q5_K Q6_K Q3_K IQ4_XS IQ4_NL Q4_0 Q8_0 NVFP4 IQ3_S IQ3_XXS IQ2_S IQ2_XS IQ2_XXS FP16)
   string(TOLOWER ${fmt} fmt_lower)
   gfx_shader(matvec_${fmt_lower} matvec_q.comp FMT_${fmt})
   gfx_shader(matmat_${fmt_lower} matvec_q.comp FMT_${fmt} BATCH)
@@ -74,6 +75,7 @@ foreach(fmt Q4_K Q5_K Q6_K Q3_K IQ4_XS IQ4_NL Q4_0 Q8_0 NVFP4 IQ3_S IQ3_XXS IQ2_
   gfx_shader(xtile4_${fmt_lower} matvec_q.comp FMT_${fmt} XTILE XT4)
   gfx_shader(pair_${fmt_lower} matvec_q.comp FMT_${fmt} PAIR)
   gfx_shader(expertpair_${fmt_lower} matvec_q.comp FMT_${fmt} EXPERT PAIR)
+  gfx_shader(mixup_${fmt_lower} matvec_q.comp FMT_${fmt} HCMIX)
 endforeach()
 # Matrix products besides matvec_q.comp
 gfx_shader(blocksum blocksum.comp)
@@ -120,6 +122,41 @@ gfx_shader(dn_step dn_step.comp)
 gfx_shader(dn_norm dn_norm.comp)
 gfx_shader(dn_hist dn_hist.comp)
 
+# Qwen 4
+gfx_shader(q4_hcact q4_hcact.comp)
+gfx_shader(q4_mtp_in q4_mtp_in.comp)
+gfx_shader(q4_hcmix q4_hcmix.comp)
+gfx_shader(q4_combine q4_combine.comp)
+gfx_shader(q4_resnorm q4_resnorm.comp)
+gfx_shader(q4_route q4_route.comp)
+gfx_shader(q4_route_pick q4_route_pick.comp)
+gfx_shader(q4_ple_gate q4_ple_gate.comp)
+gfx_shader(q4_ple_conv q4_ple_conv.comp)
+gfx_shader(q4_idx_pool q4_idx_pool.comp)
+gfx_shader(q4_idx_select q4_idx_select.comp)
+gfx_shader(q4_idx_pick q4_idx_select.comp SCORED)
+gfx_shader(q4_idx_pick_l q4_idx_select.comp SCORED LIST)
+gfx_shader(q4_idx_union q4_idx_union.comp)
+gfx_shader(q4_attn_plan q4_attn_plan.comp)
+gfx_shader(attn_score_wg attn_score_w.comp GATHER)
+gfx_shader(attn_vsum_wg attn_vsum_w.comp GATHER)
+gfx_shader(attn_soft_hg attn_soft.comp HALF_OUT MASK GATHER)
+gfx_shader(attn_score_wg_kv8 attn_score_w.comp KV8 GATHER)
+gfx_shader(attn_vsum_wg_kv8 attn_vsum_w.comp KV8 GATHER)
+gfx_shader(attn_score_g attn_score.comp GATHER)
+gfx_shader(attn_score_g_kv8 attn_score.comp KV8 GATHER)
+gfx_shader(attn_score1_g attn_score.comp SCALAR_Q GATHER)
+gfx_shader(attn_score1_g_kv8 attn_score.comp KV8 SCALAR_Q GATHER)
+gfx_shader(attn_vsum_g attn_vsum.comp GATHER)
+gfx_shader(attn_vsum_g_kv8 attn_vsum.comp KV8 GATHER)
+gfx_shader(attn_vsum1_g attn_vsum.comp SCALAR_W NP8 GATHER)
+gfx_shader(attn_vsum1_g_kv8 attn_vsum.comp KV8 SCALAR_W NP16 GATHER)
+gfx_shader(attn_soft_g attn_soft.comp MASK GATHER)
+gfx_shader(q4_idx_query q4_idx_query.comp)
+gfx_shader(q4_idx_score q4_idx_score.comp)
+gfx_shader(attn_soft_mask attn_soft.comp MASK)
+gfx_shader(attn_soft_hm attn_soft.comp HALF_OUT MASK)
+
 # Inkling
 gfx_shader(ink_wsoft_h ink_wsoft_h.comp)
 gfx_shader(ink_mix ink_mix.comp)
@@ -154,7 +191,7 @@ gfx_shaders_finish()
 
 add_library(gfxgpu STATIC
   src/engine/gpu_model.cpp src/engine/gpu_cache.cpp src/engine/gpu_weights.cpp src/engine/gpu_matmul.cpp
-  src/engine/gpu_program.cpp src/engine/gpu_inkling.cpp src/engine/context.cpp
+  src/engine/gpu_program.cpp src/engine/gpu_inkling.cpp src/engine/gpu_qwen4.cpp src/engine/context.cpp
   src/engine/pack.cpp
   src/vk/vk.cpp
   src/vk/shaders.cpp)

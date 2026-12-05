@@ -1,0 +1,46 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+// Qwen 4: a block's output added back to each residual stream with that stream's weight,
+//   res[s][i] += inj[s] * out[i].
+// out is `a` (flags 0), or for a mixture of experts (flags 1) the experts' results weighted by
+// the router, plus (flags 2) the shared expert's result in `a`, scaled (flags 4) by
+// sigmoid(wg . h). The experts' results are rows by (token, slot), or (flags 8, a batch whose
+// pairs were sorted by expert, ink_group.comp) by the place `qof` gives for the pair.
+// One workgroup per token.
+#include "common.glsl"
+layout(local_size_x = 256) in;
+layout(binding = 0) buffer BR { float res[]; };               // [token][hc][n]
+layout(binding = 1) readonly buffer BA { float a[]; };        // [token][n]
+layout(binding = 2) readonly buffer BI { float inj[]; };      // [token][hc]
+layout(binding = 3) readonly buffer BD { float dn[]; };       // [token][used][n]
+layout(binding = 4) readonly buffer BW { float wts[]; };      // [token][used]
+layout(binding = 5) readonly buffer BH { float h[]; };        // [token][n]: the block's input
+layout(binding = 6) readonly buffer BG { float wg[]; };       // [n]
+layout(binding = 7) readonly buffer BQ { uint qof[]; };       // [token][used]: the pair's row of dn
+layout(push_constant) uniform PC { uint n; uint hc; uint used; uint flags; } pc;
+shared float red[32];
+
+void main() {
+    uint t = gl_WorkGroupID.x, lid = gl_LocalInvocationID.x;
+    float g = 1.0;
+    if ((pc.flags & 4u) != 0u) {
+        float s = 0.0;
+        for (uint i = lid; i < pc.n; i += 256u) s += wg[i] * h[t * pc.n + i];
+        s = subgroupAdd(s);
+        if (gl_SubgroupInvocationID == 0u) red[gl_SubgroupID] = s;
+        barrier();
+        s = 0.0;
+        for (uint k = 0u; k < gl_NumSubgroups; k++) s += red[k];
+        g = sigmoid(s);
+    }
+    for (uint i = lid; i < pc.n; i += 256u) {
+        float o = 0.0;
+        if ((pc.flags & 1u) != 0u) {
+            for (uint u = 0u; u < pc.used; u++) { uint pr = t * pc.used + u, row = (pc.flags & 8u) != 0u ? qof[pr] : pr; o += wts[pr] * dn[row * pc.n + i]; }
+            if ((pc.flags & 2u) != 0u) o += g * a[t * pc.n + i];
+        } else o = a[t * pc.n + i];
+        for (uint s = 0u; s < pc.hc; s++) res[(t * pc.hc + s) * pc.n + i] += inj[t * pc.hc + s] * o;
+    }
+}

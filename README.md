@@ -14,8 +14,9 @@ It includes a server that speaks the Anthropic Messages API, so
 It runs on the card and matches its CPU reference. The engine was first written in a
 container without a GPU, then brought up, corrected and tuned on an RX 7900 XTX (RADV from
 Mesa 26.3.1, Linux 7.3). Against llama.cpp's Vulkan backend on the same machine and files it
-is ahead in generation and at every prompt batch size measured, for both models it was tuned
-on:
+is ahead in generation and at every prompt batch size measured for the two models it was tuned
+on. For Qwen 4, which came to the card last, it is ahead in generation, on text and on long
+prompts, and level at batches of 2 to 8 tokens:
 
 | Card at stock settings, tokens per second | gfxi | llama.cpp (Vulkan) |
 |---|---|---|
@@ -34,8 +35,15 @@ on:
 | Generation, 30,000 tokens in | 76.8 | 62.8 |
 | Generation where the reply copies from the context | 149 with lookup, 81 without | not measured |
 | Load, file in the page cache | 3.2 s | 4.0 s |
+| **Qwen 4 35B-A3B** (`UD-Q4_K_S`, 20.3 GiB of weights) | | |
+| Generation | 173 | 127 |
+| Generation, 30,000 tokens in | 154 | 116 |
+| Prompt, a 5,476-token text, batches of 512 (the default of both) | 3,884 | 3,444 |
+| The same, each engine at its best batch size | 4,278 (batches of 1,024) | 4,194 (batches of 2,048) |
+| Prompt of 30,000 tokens | 3,711 | 2,812 |
+| Generation where the reply copies from the context (rewriting a file) | 752 with lookup, 155 without, the same text | not measured |
 
-llama.cpp is build b12930, except the load of the first model (b11541). All rows, how they were measured, and the ones at other batch sizes and depths are
+llama.cpp is build b12930 (b13004 for Qwen 4, which older builds do not load), except the load of the first model (b11541). All rows, how they were measured, and the ones at other batch sizes and depths are
 in [Performance](docs/performance.md).
 
 Two things to know before relying on it:
@@ -52,12 +60,14 @@ Two things to know before relying on it:
 ## What it does
 
 - **Models:** Qwen 3.5 / 3.6 / 3.8 (gated delta-net layers and gated attention), Llama-style
-  models (`llama`, `qwen2`, `qwen3`), and Inkling 2 Mini (a looped mixture of experts).
+  models (`llama`, `qwen2`, `qwen3`), Inkling 2 Mini (a looped mixture of experts), and Qwen 4
+  (Qwen4-35B-A3B: sparse attention, four residual streams, 8 of 256 experts).
 - **Weights:** fourteen quantised GGUF formats in a native GPU layout (Q3_K to Q8_0, the IQ2,
   IQ3 and IQ4 families, Q4_0, NVFP4); the others as half precision.
 - **Prompts** in batches on the card's matrix instructions, **generation** at the rate the
   card's memory allows, and **speculative decoding by lookup**: where a reply repeats text
-  from its context, up to 16 tokens are guessed and checked in one pass.
+  from its context, up to 16 tokens are guessed and checked in one pass. Qwen 4 can guess
+  with its own multi-token-prediction block as well (`--mtp`: 190 to 220 tok/s instead of 164).
 - **Long contexts:** a half-precision or 8-bit attention cache, sized automatically
   (`--ctx max`: over 200,000 tokens for the 27B model with the 8-bit cache), saved to and
   restored from disk, and shared between conversations in the server.

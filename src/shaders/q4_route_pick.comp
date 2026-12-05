@@ -1,0 +1,49 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+// Qwen 4's expert routing, second step, one workgroup per token and a lane per expert: the
+// router's logits from their SEGS partial sums (q4_route.comp), the `used` experts with the
+// largest (the lower index first among equals), and their softmax probabilities, normalised to
+// sum to `scale`, as the experts' weights. Every lane finds its own place in the order by
+// counting the experts ahead of it.
+#include "common.glsl"
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#define SEGS 16u
+layout(local_size_x = 256) in;
+layout(binding = 0) readonly buffer BP { float part[]; };     // [token][SEGS][256]
+layout(binding = 1) writeonly buffer BI { uint ids[]; };      // [token][used]
+layout(binding = 2) writeonly buffer BW { float wts[]; };     // [token][used]
+layout(push_constant) uniform PC { uint n_expert; uint used; float scale; } pc;
+shared vec4 pick[64];
+shared float red[32];   // a partial sum per subgroup: 32 of them where a subgroup is 8 lanes (Mesa's CPU driver)
+shared float top;
+void main() {
+    uint e = gl_LocalInvocationID.x, t = gl_WorkGroupID.x, b = t * SEGS * 256u + e;
+    float s = 0.0;
+    for (uint k = 0u; k < SEGS; k++) s += part[b + k * 256u];
+    bool mine = e < pc.n_expert;
+    if (!mine) s = -3.0e38;
+    pick[e >> 2][e & 3u] = s;
+    barrier();
+    // four logits per load (one at a time, the 256 loads of every lane were most of this step's 18 us)
+    uint place = 0u;
+    for (uint j = 0u; j < 64u; j++) {
+        vec4 o = pick[j];
+        bvec4 before = lessThan(uvec4(4u * j, 4u * j + 1u, 4u * j + 2u, 4u * j + 3u), uvec4(e));
+        ivec4 ahead = ivec4(greaterThan(o, vec4(s))) + ivec4(equal(o, vec4(s))) * ivec4(before);
+        place += uint(ahead.x + ahead.y + ahead.z + ahead.w);
+    }
+    bool taken = mine && place < pc.used;
+    // the largest logit is the first chosen one's; the softmax's denominator cancels in the normalisation
+    if (mine && place == 0u) top = s;
+    barrier();
+    float pr = taken ? exp(s - top) : 0.0;
+    float ws = subgroupAdd(pr);
+    if (gl_SubgroupInvocationID == 0u) red[gl_SubgroupID] = ws;
+    barrier();
+    if (!taken) return;
+    float sum = 0.0;
+    for (uint k = 0u; k < gl_NumSubgroups; k++) sum += red[k];
+    ids[t * pc.used + place] = e;
+    wts[t * pc.used + place] = pr / (sum + 1.0e-20) * pc.scale;
+}

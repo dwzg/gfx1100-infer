@@ -5,7 +5,8 @@
 // of a wave, one expert each, read adjacent words, four columns per load): each lane takes a
 // segment of the columns for one expert, and the segments are joined through shared memory. Then the `used` experts with the
 // largest sigmoid(logit) + selection bias are chosen (lower index first among equals), and their
-// probabilities, normalised to sum to `scale`, become the experts' weights. Every expert's lane
+// probabilities, normalised to sum to `scale`, become the experts' weights (flags 2, Qwen 4: the
+// largest logits instead, their softmax probabilities so normalised, no bias). Every expert's lane
 // finds its own place in that order by counting the experts ahead of it.
 // (The first version gave an expert's whole row to one lane and left the choosing to lane 0:
 // 120 us per call on a 7900 XTX; see ink_ctl.comp for what that cost was.)
@@ -21,6 +22,7 @@ shared float pp[1024];
 shared float prob[256];
 shared float pick[256];
 shared float sel[256];
+shared float top;
 void main() {
     // lanes: [column segment][expert], with room for 128 or 256 experts
     uint t = gl_WorkGroupID.x, lid = gl_LocalInvocationID.x;
@@ -43,7 +45,7 @@ void main() {
     if (mine) {
         float s = 0.0;
         for (uint k = 0u; k < n_sg; k++) s += pp[(k << sh) + e];
-        pr = sigmoid(s);
+        pr = (pc.flags & 2u) != 0u ? s : sigmoid(s);
         pk = pr + ((pc.flags & 1u) != 0u ? bias[e] : 0.0);
         prob[e] = pr; pick[e] = pk;
     }
@@ -51,6 +53,12 @@ void main() {
     uint place = 0u;
     if (mine) for (uint j = 0u; j < pc.n_expert; j++) { float o = pick[j]; if (o > pk || (o == pk && j < e)) place++; }
     bool taken = mine && place < pc.used;
+    if ((pc.flags & 2u) != 0u) {
+        // softmax: the largest logit is the first chosen one's; the denominator cancels in the normalisation
+        if (mine && place == 0u) top = pr;
+        barrier();
+        if (mine) pr = exp(pr - top);
+    }
     if (mine) sel[e] = taken ? pr : 0.0;
     barrier();
     if (!taken) return;

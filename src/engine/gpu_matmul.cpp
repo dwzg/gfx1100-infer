@@ -256,6 +256,8 @@ void GpuModel::verify_wmma() {
     all.push_back(&output_);
     if (ink_)
         for (const Matrix *m : ink_matrices()) all.push_back(m);
+    if (q4_)
+        for (const Matrix *m : q4_matrices()) all.push_back(m);
     std::vector<uint32_t> seen;
     std::string ok_names, bad_names;
     const uint32_t N = k_wmma_tile;

@@ -73,6 +73,65 @@ small-batch kernels of [item 15](lab-notes.md#item-15) and at 110 mV: 140 tok/s 
 Where this engine started on the card, the evening before: 31.5 tok/s
 generation and 29 tok/s prompts.
 
+## Qwen 4
+
+Qwen4-35B-A3B, `UD-Q4_K_S` (20.3 GiB of weights on the card; its 10.7 GiB n-gram table stays
+in main memory) and `UD-IQ2_XXS` (10.6 GiB), card at stock, 2026-12-05. llama.cpp is build
+b13004, the first that loads the model.
+
+| `UD-Q4_K_S` | gfxi | llama.cpp, Vulkan (b13004) |
+|---|---|---|
+| Generation, start of a context | 173.0 tok/s (5.78 ms per token) | 126.9 |
+| Generation, 30,000 tokens in | 153.8 tok/s (6.50 ms; over an all-zero cache, `--skip`) | 115.6 (8.65 ms; from a 30,000-token prompt with and without 256 generated tokens) |
+| Prompt, batches of 2 / 4 / 8, logits after each | 296.6 / 499.6 / 787.1 (240.3 / 425.4 / 587.5 before [item 28](lab-notes.md#item-28)) | 241.5 / 418.3 / 579.2 |
+| Prompt, batches of 16 / 32 / 64 | 1,103 / 1,551 / 2,074 (763.5 / 1,348 / 2,070 before) | 655.5 / 1,025 / 1,518 |
+| Prompt, batches of 128 / 256 / 512 | 2,848 / 3,698 / 4,445 | 2,234 / 2,962 / 3,867 |
+| Prompt, a 5,476-token text, batches of 256 / 512 / 1,024 / 2,048 | 3,240 / 3,884 / 4,278 / 3,829 | not measured / 3,444 / 4,006 / 4,194 |
+| Prompt of 30,000 tokens, average | 3,711 (batches of 512), 3,980 (1,024); a 30,663-token text 3,637 and 4,029 | 2,812 (its default, 2,048 with 512 at a time) |
+| Prompt, a batch 30,000 tokens deep | 3,941 | not measured |
+| Generation, rewriting a 70-line file with one name changed (1,200 tokens out, `gfxi run`) | 752 tok/s with lookup (639 before item 28), 155 without (the same text) | not measured |
+| Generation with the model's own guesses (`--mtp`, [item 29](lab-notes.md#item-29)), 400 tokens of code / prose / a rewrite | 208.7 / 193.2 / 219.8 (164.6 / 164.3 / 163.0 without, the same text) | 160.0 / 151.9 / 166.8 with `--spec-type draft-mtp` (126.5 without) |
+| `UD-IQ2_XXS` | | |
+| Generation, start of a context / 30,000 tokens in | 178.1 / 159.6 | 152.4 / not measured |
+| Prompt, 512 benchmark tokens | 4,465 | 3,575 |
+| Prompt, the 5,476-token text, batches of 256 / 512 / 1,024 / 2,048 | 3,279 / 3,911 / 4,312 / 4,416 | not measured / 3,173 / 3,711 / 3,901 |
+| Prompt of 30,000 tokens, batches of 512 | 3,733 | not measured |
+| The rewrite | 725 with lookup (584 before item 28), 160 without (the same text) | not measured |
+
+The rows without the word text feed both engines arbitrary tokens (`gfxi bench`,
+`llama-bench -p 512 -n 0 -b <batch>`); the text rows are `gfxi run` and `llama-completion` on
+the same file, the logits after the last token only. Generation is 36% ahead on the 4-bit
+file and 17% on the 2-bit one; with 30,000 tokens of context, 33%. Prompts are level at
+batches of 2 to 8 (2 is 0.5% behind), 16% ahead at 16, 25 to 36% from 32 to 256 and 15% at 512. On
+text: 13% and 23% ahead at 512, and with each engine at its best batch size 2% (4,278
+against 4,194) and 13% (4,416 against 3,901). A 30,000-token prompt: 32% ahead in batches
+of 512, 42% in batches of 1,024.
+
+What to know about these numbers:
+
+- **A token is steps, not memory.** One token reads 8 of 256 experts per layer, a few hundred
+  MB, in 1,006 dispatches of which 744 wait for the one before
+  ([item 25](lab-notes.md#item-25)).
+- **Batches of 2,048 are slower than 1,024 on the 4-bit file and faster on the 2-bit one.**
+  With 20.3 GiB of weights the card is nearly full; the cause was not looked for further.
+  The default is 512 for both, because the working buffers of a larger batch come out of
+  the context ([usage](usage.md)).
+- **llama-bench's default run** (`-p 512 -n 128`) gives 1,421 to 1,644 tok/s for the prompt
+  on the 4-bit file, and 3,867 with `-n 0`. The table has the higher figure.
+- **The n-gram table and the page cache.** Every token needs 16 rows from anywhere in the
+  table. Out of the page cache each is a read from the disk: the first prompt after the file
+  has left the cache runs at 1,776 tok/s instead of 4,460 (398 before the rows were fetched
+  by several threads), which is what the disk gives. A thread reads the table into the cache
+  in the background, 25 s from this disk, so that only the texts of that first half minute
+  pay ([item 27](lab-notes.md#item-27)). The measurements here are second runs.
+- **Depth costs little.** The indexer chooses 2,048 positions per query once a context is
+  longer than that, and scores and value sums are computed for those only: from a list per
+  query for single tokens, and for prompt batches, once a context is longer than 6,144
+  tokens, from a list of what the 16 queries of a tile chose between them, about a quarter
+  of a 30,000-token context ([item 26](lab-notes.md#item-26)). At 30,000 a token costs
+  0.72 ms more than at the start, most of it the choice of blocks, and a prompt batch 13%
+  more (it was 2.0 ms and 72%). `GFX_Q4_NO_GATHER=1` scores every position and masks.
+
 ## Where the limits are
 
 Generation cannot be much faster on this card with any engine: every token reads all 16.5 GB of

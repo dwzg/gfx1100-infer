@@ -10,8 +10,13 @@ class GGUF;
 struct ChatFormat {
     bool supported = false;   // only ChatML-style templates (<|im_start|>role ... <|im_end|>) so far
     bool think_tag = false;   // the template opens the reply with <think> (reasoning models)
+    bool effort = false;      // Qwen 4: a first system turn sets the reasoning effort; <think> without newlines
     std::string name;
 
+    // What opens a conversation: the reasoning effort, if the format has one, then the system
+    // prompt, if there is one. effort is xhigh, high, low or off; empty means high. With thinking
+    // off it is always off.
+    std::string start(const std::string &system, bool thinking, const std::string &effort = "") const;
     // One complete message.
     std::string message(const std::string &role, const std::string &content) const;
     // What follows the last message to make the model answer. With thinking off, reasoning models
@@ -22,5 +27,9 @@ struct ChatFormat {
 };
 
 ChatFormat detect_chat_format(const GGUF &g);
+ChatFormat detect_chat_format(const std::string &chat_template);   // from the template's text
+
+// The reasoning effort levels the Qwen 4 format knows; throws for any other.
+void check_effort(const std::string &effort);
 
 }  // namespace gfx

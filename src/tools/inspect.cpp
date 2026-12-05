@@ -19,6 +19,7 @@
 #include "core/chat.h"
 #include "core/gguf.h"
 #include "core/inkling.h"
+#include "core/qwen4.h"
 #include "core/lookup.h"
 #include "core/model.h"
 #include "core/quant.h"
@@ -132,6 +133,101 @@ static int plan_inkling(const GGUF &g, double vram, double reserve) {
     return 0;
 }
 
+// Qwen 4: every matrix of the forward pass is on the GPU except the embedding table and the
+// n-gram table, which stay on the CPU (rows of both are decoded there for each token).
+static int plan_qwen4(const GGUF &g, double vram, double reserve) {
+    Qwen4Desc d = describe_qwen4(g);
+    const double GiB = 1073741824.0;
+    uint64_t weights = 0, fallback = 0, state = 0;
+    auto add = [&](const TensorInfo *t) {
+        if (!t) return;
+        const uint64_t rows = t->nelems / t->dim(0);
+        const PackFormat *pf = pack_format(t->type);
+        if (t->dims.size() < 2 || rows == 1) weights += t->nelems * 4;
+        else if (pf && t->dim(0) % pf->sb_cols == 0)
+            weights += (t->dim(0) / pf->sb_cols) * pf->sb_words * 4 * ((t->dim(1) + 63) / 64 * 64) * (rows / t->dim(1));
+        else {
+            weights += t->nelems * 2;
+            fallback += t->nelems * 2;
+        }
+    };
+    auto mixer = [&](const Qwen4Mixer &m) {
+        for (const TensorInfo *t : {m.norm, m.down, m.inject, m.down_inject, m.up}) add(t);
+    };
+    for (const Qwen4Layer &l : d.layers) {
+        mixer(l.attn_mix);
+        mixer(l.ffn_mix);
+        for (const TensorInfo *t : {l.wq,
+                                    l.wk,
+                                    l.wv,
+                                    l.wqkv,
+                                    l.wo,
+                                    l.q_norm,
+                                    l.k_norm,
+                                    l.idx_q,
+                                    l.idx_k,
+                                    l.idx_q_norm,
+                                    l.idx_k_norm,
+                                    l.dn_qkv,
+                                    l.dn_z,
+                                    l.dn_qkvz,
+                                    l.conv,
+                                    l.dt_bias,
+                                    l.ssm_a,
+                                    l.dn_beta,
+                                    l.dn_alpha,
+                                    l.dn_beta_alpha,
+                                    l.ssm_norm,
+                                    l.ssm_out,
+                                    l.ple_key,
+                                    l.ple_value,
+                                    l.ple_norm_key,
+                                    l.ple_norm_query,
+                                    l.ple_norm_conv,
+                                    l.ple_conv,
+                                    l.router,
+                                    l.gate_exps,
+                                    l.up_exps,
+                                    l.gate_up_exps,
+                                    l.down_exps,
+                                    l.shexp_gate_inp,
+                                    l.shexp_gate,
+                                    l.shexp_up,
+                                    l.shexp_down,
+                                    l.ffn_gate,
+                                    l.ffn_up,
+                                    l.ffn_down})
+            add(t);
+    }
+    mixer(d.head_mix);
+    add(d.output);
+    for (const Qwen4Layer &l : d.layers)
+        if (l.recurrent) state += 4ull * d.dn_v_heads * d.dn_head_dim * d.dn_head_dim + 4ull * d.dn_conv_dim() * (d.dn_conv - 1);
+    if (d.ple_layer >= 0) state += 4ull * (d.ple_conv - 1) * d.ple_ngram * d.n_embd * d.n_stream;
+    const uint64_t kv16 = GpuModel::bytes_per_token(d, false), kv8 = GpuModel::bytes_per_token(d, true);
+    printf("model            %s (%s), %d layers, %d with a context-length cache (%d sparse)\n", d.name.c_str(), g.architecture.c_str(), d.n_layer,
+           d.n_attn_layers(), (int)std::count_if(d.layers.begin(), d.layers.end(), [](const Qwen4Layer &l) { return !l.recurrent && l.compress > 0; }));
+    printf("weights on GPU   %.2f GiB  (%d experts per layer, %d used per token; half-precision fallback %.2f)\n", weights / GiB, d.n_expert, d.n_expert_used,
+           fallback / GiB);
+    printf("stays on the CPU embedding table %.2f GiB, n-gram table %.2f GiB (in the file)\n", d.tok_embd->nbytes / GiB,
+           d.ple_table ? d.ple_table->nbytes / GiB : 0.0);
+    printf("fixed state      %.2f GiB  (linear-attention layers and the n-gram history, independent of context)\n", state / GiB);
+    printf("cache per token  %.1f KiB half precision, %.1f KiB 8-bit (with the sparse attention's indexer keys)\n", kv16 / 1024.0, kv8 / 1024.0);
+    printf("budget           %.1f GiB GPU memory, %.2f GiB kept free for the desktop and driver\n", vram, reserve);
+    const double base = (vram - reserve) * GiB - (double)weights - (double)state - 0.35 * GiB;   // 0.35 GiB working buffers
+    if (base <= 0) {
+        printf("does not fit: weights alone exceed the budget by %.2f GiB\n", -base / GiB);
+        return 1;
+    }
+    auto capped = [&](uint64_t per) {
+        long v = (long)(base / per);
+        return d.n_ctx_train > 0 && v > d.n_ctx_train ? (long)d.n_ctx_train : v;
+    };
+    printf("context that fits  %ld tokens (half-precision cache), %ld tokens (8-bit cache); the model was trained for %d\n", capped(kv16), capped(kv8),
+           d.n_ctx_train);
+    return 0;
+}
+
 int cmd_plan(int argc, char **argv) {
     if (argc < 1) {
         fprintf(stderr, "usage: gfxi plan <model.gguf> [--vram GiB] [--reserve GiB] [--ctx N]\n");
@@ -153,6 +249,7 @@ int cmd_plan(int argc, char **argv) {
     GGUF g;
     g.open(argv[0], true);
     if (is_inkling(g)) return plan_inkling(g, vram, reserve);
+    if (is_qwen4(g)) return plan_qwen4(g, vram, reserve);
     ModelDesc d = describe_model(g);
     const double GiB = 1073741824.0;
     // Weights that live on the GPU: every matrix the forward pass multiplies by, in its native layout

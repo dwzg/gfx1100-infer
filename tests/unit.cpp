@@ -6,6 +6,7 @@
 #include <string>
 #include <vector>
 
+#include "core/chat.h"
 #include "core/env.h"
 #include "core/json.h"
 #include "core/lookup.h"
@@ -126,9 +127,29 @@ void test_quant_types() {
     CHECK(type_info(9999) == nullptr);
 }
 
+// The chat format is told from the template's text. Qwen 3.8's and Qwen 4's templates both speak
+// of a "Reasoning effort": the first as sentences inside its system message, the second as a
+// system turn of its own with the level as a variable, and only the second is the Qwen 4 format.
+void test_chat_format() {
+    auto detect = [](const std::string &tmpl) { return detect_chat_format(tmpl); };
+    const ChatFormat q38 = detect("{%- if enable_thinking %}{%- set reasoning_instructions = 'Reasoning effort is set to xhigh. Please think carefully.' %}"
+                                  "{%- endif %}{{- '<|im_start|>assistant\\n' }}{{- '<think>\\n' }}");
+    CHECK(q38.supported && q38.name == "chatml" && q38.think_tag && !q38.effort);
+    CHECK(q38.start("", false).empty() && q38.start("S", true) == "<|im_start|>system\nS<|im_end|>\n");
+    CHECK(q38.reply_start(true) == "<|im_start|>assistant\n<think>\n" && q38.reply_start(false) == "<|im_start|>assistant\n<think>\n\n</think>\n\n");
+    const ChatFormat q4 =
+        detect("{{- '<|im_start|>system\\n' + 'Reasoning effort is set to ' + effort + '.' -}}{{- '<|im_start|>assistant\\n' -}}{{- '<think>' -}}");
+    CHECK(q4.supported && q4.name == "qwen4" && q4.effort);
+    CHECK(q4.start("", false) == "<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n");
+    CHECK(q4.start("", true, "low") == "<|im_start|>system\nReasoning effort is set to low.<|im_end|>\n");
+    CHECK(q4.reply_start(true) == "<|im_start|>assistant\n<think>" && q4.reply_start(false) == "<|im_start|>assistant\n<think></think>");
+    CHECK(!detect("{{ bos_token }}{% for m in messages %}[INST]{% endfor %}").supported);
+}
+
 }  // namespace
 
 int main() {
+    test_chat_format();
     test_json();
     test_lookup();
     test_env();

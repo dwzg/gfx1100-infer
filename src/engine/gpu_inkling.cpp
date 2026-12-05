@@ -368,6 +368,59 @@ GpuModel::GpuModel(Device &dev, const GGUF &g, const InklingDesc &desc, int n_ct
 // the other matrices' are (verify_wmma): for one layer of each weight format, the product of a
 // loaded expert with 16 random inputs by the portable tile kernel and by the matrix-instruction
 // kernel, which is only used for the format if the two agree.
+// One such check: expert `expert` of the matrices in `w` (n_in columns, `rows` rows each) with
+// their scales in `scale`. Returns whether the two kernels agree; `diff`: their relative difference.
+bool GpuModel::xw_check(const PackFormat *fmt, const Buffer &w, const Buffer &scale, uint32_t n_in, uint32_t rows, uint32_t expert, uint32_t used,
+                        uint32_t seed, double *diff) {
+    const uint32_t stride = (rows + 63) / 64 * 64, T = 16;
+    *diff = -1.0;
+    if (n_in % 64 || n_in % fmt->sb_cols || rows % 32) return false;
+    try {
+        std::vector<float> x((size_t)T * n_in), xs((size_t)T * n_in / 16), y1((size_t)T * rows), y2((size_t)T * rows);
+        for (auto &v : x) {
+            seed = seed * 1664525u + 1013904223u;
+            v = ((seed >> 8) & 0xFFFF) / 32768.0f - 1.0f;
+        }
+        for (size_t b = 0; b < xs.size(); b++) {
+            float t = 0;
+            for (int i = 0; i < 16; i++) t += x[16 * b + i];
+            xs[b] = t;
+        }
+        Vec tx{dev_.alloc(x.size() * 4), dev_.alloc(xs.size() * 4), dev_.alloc(x.size() * 2 + 2ull * k_hpad * T + 64), 0};
+        Buffer ta = dev_.alloc(y1.size() * 4), tb = dev_.alloc(y2.size() * 4), tl = dev_.alloc(32 * 4), wl = dev_.alloc(16);
+        dev_.upload(tx.v, x.data(), x.size() * 4);
+        dev_.upload(tx.s, xs.data(), xs.size() * 4);
+        dev_.fill_zero(ta);
+        dev_.fill_zero(tb);
+        dev_.fill_zero(tx.h);
+        uint32_t rec[32] = {expert, T, 0, 0}, grp[4] = {expert, 1, 0, 0};
+        for (uint32_t i = 0; i < T; i++) rec[4 + i] = i;
+        dev_.upload(tl, rec, sizeof rec);
+        dev_.upload(wl, grp, sizeof grp);
+        const Buffer table = table_for(fmt);
+        Program p(dev_);
+        to_half(p, tx, n_in, T);
+        PcExpert pe{n_in / fmt->sb_cols, stride, rows, 0, 2u, used, n_in, n_in / 16, 0, 0};
+        p.dispatch(dev_.pipeline(std::string("xtile") + (fmt->kernel + 6)), {R(w), R(tx.v), R(tx.s), W(ta), R(scale), R(table), R(tl)}, &pe, sizeof pe,
+                   stride / 64, 1);
+        PcXw pw{n_in / fmt->sb_cols, stride, rows, 0, 0, 0, n_in + k_hpad, 0, rows};
+        p.dispatch(dev_.pipeline(std::string("xw") + (fmt->kernel + 6), {}, 32), {R(w), R(tx.h), R(dummy_), W(tb), R(scale), R(table), R(wl)}, &pw, sizeof pw,
+                   (rows + 31) / 32, 1);
+        p.finish();
+        p.run();
+        dev_.download(ta, y1.data(), y1.size() * 4);
+        dev_.download(tb, y2.data(), y2.size() * 4);
+        double num = 0, den = 0;
+        for (size_t i = 0; i < y1.size(); i++) {
+            double d = (double)y2[i] - y1[i];
+            num += d * d;
+            den += (double)y1[i] * y1[i];
+        }
+        if (den > 0) *diff = std::sqrt(num / den);
+        return den > 0 && std::isfinite(num) && std::sqrt(num / den) < 5e-3;
+    } catch (const std::exception &) { return false; }
+}
+
 void GpuModel::verify_xw() {
     Ink &k = *ink_;
     const InklingDesc &D = k.d;
@@ -380,56 +433,12 @@ void GpuModel::verify_xw() {
             const uint32_t key = 2 * fmt->type + down;
             if (std::find(seen.begin(), seen.end(), key) != seen.end()) continue;
             seen.push_back(key);
-            const uint32_t n_in = down ? D.n_ff : D.n_embd, rows = down ? D.n_embd : 2 * D.n_ff, stride = (rows + 63) / 64 * 64, T = 16;
+            const uint32_t n_in = down ? D.n_ff : D.n_embd, rows = down ? D.n_embd : 2 * D.n_ff;
             const std::string name = std::string(type_info(fmt->type)->name) + (down ? " (down)" : " (gate, up)");
-            bool ok = false;
-            if (n_in % 64 == 0 && n_in % fmt->sb_cols == 0 && rows % 32 == 0 && !fmt->needs_table) try {
-                    std::vector<float> x((size_t)T * n_in), xs((size_t)T * n_in / 16), y1((size_t)T * rows), y2((size_t)T * rows);
-                    uint32_t seed = 777 + key;
-                    for (auto &v : x) {
-                        seed = seed * 1664525u + 1013904223u;
-                        v = ((seed >> 8) & 0xFFFF) / 32768.0f - 1.0f;
-                    }
-                    for (size_t b = 0; b < xs.size(); b++) {
-                        float t = 0;
-                        for (int i = 0; i < 16; i++) t += x[16 * b + i];
-                        xs[b] = t;
-                    }
-                    Vec tx{dev_.alloc(x.size() * 4), dev_.alloc(xs.size() * 4), dev_.alloc(x.size() * 2 + 2ull * k_hpad * T + 64), 0};
-                    Buffer ta = dev_.alloc(y1.size() * 4), tb = dev_.alloc(y2.size() * 4), tl = dev_.alloc(32 * 4), wl = dev_.alloc(16);
-                    dev_.upload(tx.v, x.data(), x.size() * 4);
-                    dev_.upload(tx.s, xs.data(), xs.size() * 4);
-                    dev_.fill_zero(ta);
-                    dev_.fill_zero(tb);
-                    dev_.fill_zero(tx.h);
-                    uint32_t rec[32] = {l.probe_expert, T, 0, 0}, grp[4] = {l.probe_expert, 1, 0, 0};
-                    for (uint32_t i = 0; i < T; i++) rec[4 + i] = i;
-                    dev_.upload(tl, rec, sizeof rec);
-                    dev_.upload(wl, grp, sizeof grp);
-                    const Buffer &w = down ? l.down : l.gate_up, &scale = down ? l.down_scale : l.gate_up_scale;
-                    Program p(dev_);
-                    to_half(p, tx, n_in, T);
-                    PcExpert pe{n_in / fmt->sb_cols, stride, rows, 0, 2u, (uint32_t)D.n_expert_used, n_in, n_in / 16, 0, 0};
-                    p.dispatch(dev_.pipeline(std::string("xtile") + (fmt->kernel + 6)), {R(w), R(tx.v), R(tx.s), W(ta), R(scale), R(dummy_), R(tl)}, &pe,
-                               sizeof pe, stride / 64, 1);
-                    PcXw pw{n_in / fmt->sb_cols, stride, rows, 0, 0, 0, n_in + k_hpad, 0, rows};
-                    p.dispatch(dev_.pipeline(std::string("xw") + (fmt->kernel + 6), {}, 32), {R(w), R(tx.h), R(dummy_), W(tb), R(scale), R(dummy_), R(wl)}, &pw,
-                               sizeof pw, (rows + 31) / 32, 1);
-                    p.finish();
-                    p.run();
-                    dev_.download(ta, y1.data(), y1.size() * 4);
-                    dev_.download(tb, y2.data(), y2.size() * 4);
-                    double num = 0, den = 0;
-                    for (size_t i = 0; i < y1.size(); i++) {
-                        double d = (double)y2[i] - y1[i];
-                        num += d * d;
-                        den += (double)y1[i] * y1[i];
-                    }
-                    ok = den > 0 && std::isfinite(num) && std::sqrt(num / den) < 5e-3;
-                    if (env(Env::XW_TRACE))
-                        fprintf(stderr, "[experts on the matrix instructions, %s: relative difference %.2e]\n", name.c_str(),
-                                den > 0 ? std::sqrt(num / den) : -1.0);
-                } catch (const std::exception &) {}
+            double diff;
+            const bool ok = !fmt->needs_table && xw_check(fmt, down ? l.down : l.gate_up, down ? l.down_scale : l.gate_up_scale, n_in, rows, l.probe_expert,
+                                                          (uint32_t)D.n_expert_used, 777 + key, &diff);
+            if (env(Env::XW_TRACE)) fprintf(stderr, "[experts on the matrix instructions, %s: relative difference %.2e]\n", name.c_str(), diff);
             if (ok) {
                 k.xw_ok.push_back(key);
                 ok_names += std::string(ok_names.empty() ? "" : ", ") + name;
@@ -442,14 +451,16 @@ void GpuModel::verify_xw() {
 std::vector<std::vector<int>> GpuModel::last_experts() { return {}; }
 
 void GpuModel::trace_experts(bool on) {
-    if (!ink_) throw std::runtime_error("trace_experts is for Inkling models");
     programs_.clear();   // the recorded passes copy the experts out, or do not
+    if (q4_) return q4_trace_experts(on);
+    if (!ink_) throw std::runtime_error("trace_experts is for Inkling and Qwen 4 models");
     Ink &k = *ink_;
     k.trace = on;
     k.trace_stride = (uint64_t)batch_cap_ * k.d.n_expert_used;
     if (on && !k.ids_host.valid()) k.ids_host = dev_.alloc_host(4ull * k.d.n_slots() * k.trace_stride);
 }
 std::vector<std::vector<int>> GpuModel::experts_of(int token) {
+    if (q4_) return q4_experts_of(token);
     Ink &k = *ink_;
     if (!k.trace) throw std::runtime_error("experts_of needs trace_experts");
     const uint32_t *ids = (const uint32_t *)k.ids_host.mapped;
