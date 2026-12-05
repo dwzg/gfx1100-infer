@@ -44,14 +44,14 @@ using namespace gfx;
 int cmd_compare(int argc, char **argv) {
     if (argc < 1) {
         fprintf(stderr, "usage: gfxi compare <model.gguf> [-p prompt] [-n extra tokens] [--device name] [--tol T] [--kv8] [--skip N] [--batch N] "
-                        "[--all-experts] [--follow [--guess]]\n");
+                        "[--all-experts] [--follow [--guess]] [--limit N]\n");
         return 2;
     }
     std::string prompt = "The quick brown fox jumps over the lazy dog. In 1969, humans first", device;
     int n_extra = 8;
     double tol = 0.05;
     bool fp16 = false, kv8 = false, all_experts = false, follow = false, guess = false;
-    int skip = 0, batch = GpuModel::k_default_batch;
+    int skip = 0, limit = 0, batch = GpuModel::k_default_batch;
     for (int i = 1; i < argc; i++) {
         std::string a = argv[i];
         auto next = [&]() -> const char * {
@@ -65,6 +65,7 @@ int cmd_compare(int argc, char **argv) {
         else if (a == "--fp16") fp16 = true;
         else if (a == "--kv8") kv8 = true;
         else if (a == "--skip") skip = atoi(next());   // start at this position, over an all-zero cache
+        else if (a == "--limit") limit = atoi(next());   // only the first N tokens of the prompt
         else if (a == "--batch") batch = atoi(next());
         else if (a == "--all-experts") all_experts = true;   // Inkling: upload every expert, not only those the reference picked
         else if (a == "--follow") follow = true;             // Inkling, Qwen 4: the reference takes the experts the device chose
@@ -79,6 +80,7 @@ int cmd_compare(int argc, char **argv) {
         InklingDesc idesc = describe_inkling(g);
         Tokenizer tok(g);
         std::vector<int32_t> ids = tok.encode(prompt, false, true);
+        if (limit > 0 && ids.size() > (size_t)limit) ids.resize(limit);
         const int n_ctx = skip + (int)ids.size() + n_extra + 1;
         InklingRef ref(g, idesc, n_ctx, (int)std::thread::hardware_concurrency());
         if (skip > 0) ref.skip_to(skip);
@@ -246,6 +248,7 @@ int cmd_compare(int argc, char **argv) {
     } else desc = describe_model(g);
     Tokenizer tok(g);
     std::vector<int32_t> ids = tok.encode(prompt, true, true);
+    if (limit > 0 && ids.size() > (size_t)limit) ids.resize(limit);
     int n_ctx = skip + (int)ids.size() + n_extra + 1;
     Device dev(device);
     std::unique_ptr<GpuModel> gpu_ptr = qwen4 ? std::make_unique<GpuModel>(dev, g, qdesc, n_ctx, kv8, 256ull << 20, batch)
@@ -300,21 +303,57 @@ int cmd_compare(int argc, char **argv) {
             int32_t ar = (int32_t)(std::max_element(lr.begin(), lr.end()) - lr.begin()), ag = (int32_t)(std::max_element(lg.begin(), lg.end()) - lg.begin());
             double rel = std::sqrt(num / std::max(den, 1e-30));
             int gl;
-            const float gp = qref->take_closest_gap(&gl);
-            if (!quiet || rel > worst || ar != ag)
-                printf("  step %2d: relative error %.2e, max abs diff %.4f, top token %s; the reference's narrowest expert choice %.1e (layer %d)\n", steps,
-                       rel, maxd, ar == ag ? "same" : "DIFFERENT", gp, gl);
+            const float gp = qref->take_closest_gap(&gl), bg = qref->take_closest_block_gap();
+            if (!quiet || rel > worst || ar != ag) {
+                printf("  step %2d: relative error %.2e, max abs diff %.4f, top token %s; the reference's narrowest expert choice %.1e (layer %d)", steps, rel,
+                       maxd, ar == ag ? "same" : "DIFFERENT", gp, gl);
+                if (bg < 1e29f) printf(", block choice %.1e", bg);
+                printf("\n");
+            }
             worst = std::max(worst, rel);
             mismatches += ar != ag;
             steps++;
             return ar;
         };
         const std::vector<float> *lr = nullptr;
-        for (size_t done = 0; done < ids.size();) {
+        if (guess) {
+            // The prompt as guesses of 2 tokens up to as many as the engine takes; every other one
+            // has a wrong token somewhere, is cut there and taken back. The reference follows the
+            // kept tokens; judged after each group (what the engine is left with: the logits
+            // after the last kept token, and a state that the next group builds on).
+            if (gpu.guess_max() < 2) throw std::runtime_error("this engine takes no guesses");
+            const int32_t nv = (int32_t)gpu.logits().size();
+            for (size_t done = 0, k = 0; done < ids.size(); k++) {
+                const int n = (int)std::min<size_t>(2 + k % (gpu.guess_max() - 1), ids.size() - done), bad = k % 2 ? 1 + (int)(k / 2) % std::max(1, n - 1) : n;
+                std::vector<int32_t> group(ids.begin() + done, ids.begin() + done + n), out;
+                if (bad < n) group[bad] = (group[bad] + 1) % nv;
+                size_t at = done;
+                const int kept = gpu.eval_guess(
+                    group.data(), n,
+                    [&](const float *) {
+                        ++at;
+                        return at < ids.size() ? ids[at] : (int32_t)-1;
+                    },
+                    out);
+                if (kept != std::min(bad, n)) {
+                    printf("FAIL: a guess of %d tokens wrong at %d kept %d\n", n, bad, kept);
+                    return 1;
+                }
+                for (int i = 0; i < kept; i++) {
+                    qref->force_experts(gpu.experts_of(i));
+                    qref->force_blocks(gpu.blocks_of(i));
+                    lr = &qref->eval(&ids[done + i], 1);
+                }
+                done += kept;
+                t = judge(*lr, gpu.logits(), done < ids.size());
+            }
+        }
+        for (size_t done = guess ? ids.size() : 0; done < ids.size();) {
             const int take = (int)std::min<size_t>(gpu.batch_limit((int)done), ids.size() - done);
             const std::vector<float> lg = gpu.eval(ids.data() + done, take);
             for (int i = 0; i < take; i++) {
                 qref->force_experts(gpu.experts_of(i));
+                qref->force_blocks(gpu.blocks_of(i));
                 lr = &qref->eval(&ids[done + i], 1);
             }
             done += take;
@@ -323,6 +362,7 @@ int cmd_compare(int argc, char **argv) {
         for (int i = 0; i < n_extra; i++) {
             const std::vector<float> lg = gpu.eval(&t, 1);
             qref->force_experts(gpu.experts_of(0));
+            qref->force_blocks(gpu.blocks_of(0));
             t = judge(qref->eval(&t, 1), lg);
         }
     } else {
@@ -596,23 +636,101 @@ int cmd_test_context(int argc, char **argv) {
 // that follow), must agree.
 int cmd_test_guess(int argc, char **argv) {
     if (argc < 1) {
-        fprintf(stderr, "usage: gfxi test-guess <model.gguf> [--kv8] [--device name]\n");
+        fprintf(stderr, "usage: gfxi test-guess <model.gguf> [--kv8] [--device name] [--tokens N]\n"
+                        "       gfxi test-guess <model.gguf> -p <text | @file> --at N [--group n]   the n tokens from position N of a text, three ways\n");
         return 2;
     }
-    std::string device;
+    std::string device, text;
     bool kv8 = false;
+    int n_tok = 40, at_pos = -1, group_n = 15;
     for (int i = 1; i < argc; i++) {
         std::string a = argv[i];
         if (a == "--kv8") kv8 = true;
         else if (a == "--device" && i + 1 < argc) device = argv[++i];
+        else if (a == "--tokens" && i + 1 < argc) n_tok = std::max(2, atoi(argv[++i]));   // deeper: e.g. past where Qwen 4 starts choosing blocks
+        else if (a == "-p" && i + 1 < argc) text = read_arg_text(argv[++i]);
+        else if (a == "--at" && i + 1 < argc) at_pos = atoi(argv[++i]);
+        else if (a == "--group" && i + 1 < argc) group_n = atoi(argv[++i]);
         else throw std::runtime_error("unknown option " + a);
     }
     GGUF g;
     g.open(argv[0]);
     Device dev(device);
-    std::unique_ptr<GpuModel> engine = make_engine(dev, g, 256, kv8, 0.25, 128);
+    if (at_pos >= 0) {
+        // One place in a text, looked at closely: the tokens before it go in as a prompt, and the
+        // group_n tokens from there on are evaluated from that same state as a batch, as a guess
+        // one token longer whose last token is wrong, and one at a time. For a mixture of
+        // experts the choices of the three are compared too: where they differ, so do the logits,
+        // and that is the model, not the engine (lab notes, item 21).
+        Tokenizer tok(g);
+        const std::vector<int32_t> ids = tok.encode(text, true, true);
+        if (group_n < 1 || (size_t)at_pos + group_n + 1 > ids.size()) throw std::runtime_error("the text is too short for --at and --group");
+        std::unique_ptr<GpuModel> engine = make_engine(dev, g, (at_pos + group_n + 257) / 256 * 256, kv8, 0.25, 0);
+        GpuModel &gpu = *engine;
+        if (group_n + 1 > gpu.guess_max()) throw std::runtime_error("--group is at most one less than the engine's longest guess");
+        bool moe = true;
+        try {
+            gpu.trace_experts(true);
+        } catch (const std::exception &) { moe = false; }
+        typedef std::vector<std::vector<int>> Chosen;   // by layer
+        auto sorted = [](Chosen c) {
+            for (auto &l : c) std::sort(l.begin(), l.end());
+            return c;
+        };
+        const int32_t nv = (int32_t)gpu.logits().size();
+        std::vector<float> lg[3];
+        std::vector<Chosen> ex[3];
+        const char *names[3] = {"a batch", "a guess with a wrong last token", "one at a time"};
+        for (int way = 0; way < 3; way++) {
+            gpu.reset();
+            if (at_pos > 0) gpu.eval(ids.data(), at_pos);
+            if (way == 0) {
+                lg[way] = gpu.eval(&ids[at_pos], group_n);
+                for (int i = 0; moe && i < group_n; i++) ex[way].push_back(sorted(gpu.experts_of(i)));
+            } else if (way == 1) {
+                std::vector<int32_t> group(ids.begin() + at_pos, ids.begin() + at_pos + group_n + 1), out;
+                group[group_n] = (group[group_n] + 1) % nv;
+                int at = at_pos;
+                const int kept = gpu.eval_guess(group.data(), group_n + 1, [&](const float *) { return ids[++at]; }, out);
+                if (kept != group_n) throw std::runtime_error("the guess kept " + std::to_string(kept) + " tokens");
+                lg[way] = gpu.logits();
+                for (int i = 0; moe && i < group_n; i++) ex[way].push_back(sorted(gpu.experts_of(i)));
+            } else {
+                for (int i = 0; i < group_n; i++) {
+                    lg[way] = gpu.eval(&ids[at_pos + i], 1);
+                    if (moe) ex[way].push_back(sorted(gpu.experts_of(0)));
+                }
+            }
+        }
+        auto rel = [&](const std::vector<float> &a, const std::vector<float> &b) {
+            double e = 0, n = 0;
+            for (int i = 0; i < nv; i++) {
+                const double d = (double)a[i] - b[i];
+                e += d * d;
+                n += (double)b[i] * b[i];
+            }
+            return std::sqrt(e / std::max(n, 1e-30));
+        };
+        printf("tokens %d to %d of %zu, the logits after the last:\n", at_pos, at_pos + group_n - 1, ids.size());
+        for (int a = 0; a < 3; a++)
+            for (int b = a + 1; b < 3; b++) {
+                int differ = 0, first = -1;
+                for (int i = 0; moe && i < group_n; i++)
+                    for (size_t l = 0; l < ex[a][i].size(); l++)
+                        if (ex[a][i][l] != ex[b][i][l]) {
+                            differ++;
+                            if (first < 0) first = i;
+                        }
+                printf("  %s against %s: relative difference %.2e", names[a], names[b], rel(lg[a], lg[b]));
+                if (moe && differ) printf(", %d (token, layer) places with another choice of experts, the first at token %d", differ, first);
+                else if (moe) printf(", the same experts everywhere");
+                printf("\n");
+            }
+        return 0;
+    }
+    std::unique_ptr<GpuModel> engine = make_engine(dev, g, std::max(256, (n_tok + 256) / 256 * 256), kv8, 0.25, 128);
     GpuModel &gpu = *engine;
-    const int nv = (int)gpu.logits().size(), n_tok = 40;
+    const int nv = (int)gpu.logits().size();
     if (gpu.guess_max() < 2) {
         printf("this model's engine takes no guesses\n");
         return 0;

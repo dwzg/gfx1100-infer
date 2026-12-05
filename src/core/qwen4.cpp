@@ -569,9 +569,15 @@ void Qwen4Ref::attention(int il, int slot, const float *h, float *out) {
             });
             std::vector<int> order(n_visible);
             std::iota(order.begin(), order.end(), 0);
-            std::partial_sort(order.begin(), order.begin() + n_top, order.end(),
+            std::partial_sort(order.begin(), order.begin() + n_top + 1, order.end(),
                               [&](int a, int b) { return score[a] > score[b] || (score[a] == score[b] && a < b); });
+            block_gap_ = std::min(block_gap_, score[order[n_top - 1]] - score[order[n_top]]);
             order.resize(n_top);
+            if ((size_t)il < forced_blocks_.size() && !forced_blocks_[il].empty()) {
+                order = forced_blocks_[il];
+                for (int b : order)
+                    if (b < 0 || b >= n_visible) throw std::runtime_error("force_blocks: a block the query cannot see");
+            }
             std::sort(order.begin(), order.end());
             for (int b : order)
                 for (int m = 0; m < kp; m++) sel.push_back(b * kp + m);
@@ -750,6 +756,7 @@ void Qwen4Ref::eval_one(int32_t token) {
     tokens_.push_back(token);
     n_past_++;
     forced_.clear();
+    forced_blocks_.clear();
 }
 
 const std::vector<float> &Qwen4Ref::eval(const int32_t *tokens, int n) {

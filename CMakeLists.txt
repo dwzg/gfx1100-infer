@@ -134,6 +134,7 @@ gfx_shader(q4_ple_conv q4_ple_conv.comp)
 gfx_shader(q4_idx_pool q4_idx_pool.comp)
 gfx_shader(q4_idx_select q4_idx_select.comp)
 gfx_shader(attn_soft_mask attn_soft.comp MASK)
+gfx_shader(attn_soft_hm attn_soft.comp HALF_OUT MASK)
 
 # Inkling
 gfx_shader(ink_wsoft_h ink_wsoft_h.comp)

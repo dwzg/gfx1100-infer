@@ -518,9 +518,16 @@ def check_gpu(gfxi, work):
     text = "The quick brown fox jumps over the lazy dog; it then naps in the warm sun<|endoftext|>and wakes up."
     failed = 0
     runs = {
-        "GPU engine against the reference, in batches": ["compare", path, "-p", text, "-n", "6", "--tol", "1e-3", "--batch", "16"],
-        "GPU engine against the reference, one token at a time": ["compare", path, "-p", text, "-n", "6", "--tol", "1e-3", "--batch", "1"],
-        "GPU engine against the reference, 8-bit cache": ["compare", path, "-p", text, "-n", "6", "--tol", "3e-3", "--kv8"],
+        # --follow: the reference takes the device's choices of experts and of attention blocks. The
+        # random weights leave some of them near a tie (a block chosen by a margin of 2e-4), and
+        # which way such a tie falls depends on the kernels' rounding.
+        "GPU engine against the reference, in batches": ["compare", path, "-p", text, "-n", "6", "--tol", "1e-3", "--batch", "16", "--follow"],
+        # one batch of the whole prompt: on a card with the matrix instructions, their kernels (the weights', the experts', the attention's with its mask)
+        "GPU engine against the reference, one large batch": ["compare", path, "-p", text, "-n", "6", "--tol", "1e-3", "--batch", "128", "--follow"],
+        "GPU engine against the reference, one token at a time": ["compare", path, "-p", text, "-n", "6", "--tol", "1e-3", "--batch", "1", "--follow"],
+        "GPU engine against the reference, 8-bit cache": ["compare", path, "-p", text, "-n", "6", "--tol", "3e-3", "--kv8", "--follow"],
+        "GPU engine against the reference, the prompt as guesses": ["compare", path, "-p", text, "-n", "2", "--tol", "1e-3", "--follow", "--guess"],
+        "guessed tokens against one token at a time": ["test-guess", path],
         "conversation cache (continuing, branching, returning)": ["test-context", path],
     }
     for what, cmd in runs.items():

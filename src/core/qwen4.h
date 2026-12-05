@@ -123,6 +123,16 @@ class Qwen4Ref {
     // the router weights them): for comparing with an engine whose choice near a tie came out
     // the other way, after which the two would no longer compute the same thing.
     void force_experts(std::vector<std::vector<int>> per_layer) { forced_ = std::move(per_layer); }
+    // The same for the sparse attention's choice of blocks: the next token attends to these
+    // blocks in each layer that chooses (an empty list: the layer chooses itself).
+    void force_blocks(std::vector<std::vector<int>> per_layer) { forced_blocks_ = std::move(per_layer); }
+    // The smallest margin by which a block was chosen over the best one left out (in the
+    // indexer's score), since the last call.
+    float take_closest_block_gap() {
+        const float g = block_gap_;
+        block_gap_ = 1e30f;
+        return g;
+    }
     // The smallest margin by which an expert was chosen over the best one left out (in the
     // router's probability), since the last call, and the layer it was in.
     float take_closest_gap(int *layer) {
@@ -157,6 +167,8 @@ class Qwen4Ref {
     Vec ple_hist_;                                          // [(ple_conv - 1) * ple_ngram][n_embd * n_stream], oldest first
     std::vector<int32_t> tokens_;                           // the text so far
     std::vector<std::vector<int>> experts_, forced_;
+    std::vector<std::vector<int>> forced_blocks_;
+    float block_gap_ = 1e30f;
     float gap_ = 1e30f;
     int gap_layer_ = -1;
     Vec res_, logits_;                                      // res_: [n_stream][n_embd]

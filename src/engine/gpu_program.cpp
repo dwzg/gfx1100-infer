@@ -26,7 +26,7 @@ Program &GpuModel::program(int n_tokens, bool all_logits, uint32_t attn_subs, bo
     if (ink_ || q4_) {
         slot = std::make_unique<Program>(dev_);
         if (ink_) record_inkling(*slot, (uint32_t)n_tokens, all_logits, attn_subs);
-        else record_qwen4(*slot, (uint32_t)n_tokens, no_logits);
+        else record_qwen4(*slot, (uint32_t)n_tokens, all_logits, attn_subs, no_logits);
         slot->finish();
         return *slot;
     }
@@ -202,7 +202,7 @@ void GpuModel::record_attention(Pass &pass, Layer &l) {
     p.dispatch(p_prep, {R(a.qfull), R(a.kraw), R(a.vraw), R(l.has_qk_norm ? l.qk_norm : dummy_), R(ctl_), W(a.q), W(a.gate), W(l.kc), W(l.vc), R(pt_)}, &pp,
                sizeof pp, std::max(nh, nkv), N);
     // All keys and values of the batch are in the cache now; each query attends up to its own position.
-    const bool attn_w = attn_wmma_ && N >= wmma_min_ && !l.masked;
+    const bool attn_w = attn_wmma_ && N >= wmma_min_;
     if (attn_w) {
         struct {
             uint32_t n, row;
@@ -222,8 +222,12 @@ void GpuModel::record_attention(Pass &pass, Layer &l) {
             uint32_t nh;
             float scale;
             uint32_t sub;
-        } pf{(uint32_t)nh, 1.0f / std::sqrt((float)hd), sub};
-        p.dispatch_indirect(dev_.pipeline("attn_soft_h"), {R(ctl_), R(a.scores), W(a.zsum), W(a.sh), R(sub_)}, &pf, sizeof pf, ind2_.sub(64ull * sub + 32, 12));
+            uint32_t sel_stride, kpool;   // Qwen 4's sparse attention: only the positions of the blocks the indexer chose
+        } pf{(uint32_t)nh, 1.0f / std::sqrt((float)hd), sub, mask_stride_, mask_kpool_};
+        if (l.masked)
+            p.dispatch_indirect(dev_.pipeline("attn_soft_hm"), {R(ctl_), R(a.scores), W(a.zsum), W(a.sh), R(sub_), R(mask_sel_)}, &pf, sizeof pf,
+                                ind2_.sub(64ull * sub + 32, 12));
+        else p.dispatch_indirect(dev_.pipeline("attn_soft_h"), {R(ctl_), R(a.scores), W(a.zsum), W(a.sh), R(sub_)}, &pf, 12, ind2_.sub(64ull * sub + 32, 12));
         struct {
             uint32_t hd, nh, nkv, seg, sub;
         } pv{(uint32_t)hd, (uint32_t)nh, (uint32_t)nkv, page_, sub};

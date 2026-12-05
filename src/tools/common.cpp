@@ -45,7 +45,8 @@ using namespace gfx;
 // The GPU engine for whichever architecture the file holds.
 std::unique_ptr<GpuModel> make_engine(Device &dev, const GGUF &g, int n_ctx, bool kv8, double reserve_gib, int batch, bool wmma) {
     const uint64_t reserve = (uint64_t)(reserve_gib * 1073741824.0);
-    if (batch <= 0) batch = is_inkling(g) ? GpuModel::k_default_batch_ink : GpuModel::k_default_batch;   // not given
+    if (batch <= 0)
+        batch = is_inkling(g) ? GpuModel::k_default_batch_ink : is_qwen4(g) ? GpuModel::k_default_batch_q4 : GpuModel::k_default_batch;   // not given
     if (is_inkling(g)) return std::make_unique<GpuModel>(dev, g, describe_inkling(g), n_ctx, kv8, reserve, batch, wmma);
     if (is_qwen4(g)) return std::make_unique<GpuModel>(dev, g, describe_qwen4(g), n_ctx, kv8, reserve, batch, wmma);
     return std::make_unique<GpuModel>(dev, g, describe_model(g), n_ctx, false, kv8, reserve, batch, wmma);

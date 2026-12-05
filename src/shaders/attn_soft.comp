@@ -8,8 +8,9 @@
 // TABLE (with HALF_OUT; Inkling's layers that attend to everything): a bias by the distance
 // between query and position is added to the scaled score, from ink_prep's table, which has the
 // sink's logit subtracted. SINK: a sink with logit zero takes part.
-// MASK (without HALF_OUT; Qwen 4's sparse attention): a query sees only the positions of the blocks
-// q4_idx_select.comp chose for it, and those after its last whole block; the others score -inf.
+// MASK (Qwen 4's sparse attention): a query sees only the positions of the blocks
+// q4_idx_select.comp chose for it, and those after its last whole block; the others score -inf
+// (with HALF_OUT their weight is written as zero, and attn_vsum_w.comp multiplies it like any other).
 #include "common.glsl"
 #extension GL_KHR_shader_subgroup_basic : require
 #extension GL_KHR_shader_subgroup_arithmetic : require
@@ -24,6 +25,10 @@ layout(binding = 4) readonly buffer BSB { uvec4 subs[]; };   // per sub-batch: f
 layout(binding = 5) readonly buffer BT { float table[]; };    // [token][head][extent + 1]
 layout(push_constant) uniform PC { uint nh; float scale; uint sub; uint extent; } pc;
 #define BIAS(u) table[tb + min(pq - (u), pc.extent)]
+#elif defined(MASK)
+layout(binding = 5) readonly buffer BSEL { uint sel[]; };    // per query: blocks of `kpool` it chose (0: all), then one bit per block
+layout(push_constant) uniform PC { uint nh; float scale; uint sub; uint sel_stride; uint kpool; } pc;
+#define BIAS(u) 0.0
 #else
 layout(push_constant) uniform PC { uint nh; float scale; uint sub; } pc;
 #define BIAS(u) 0.0
@@ -96,7 +101,7 @@ void main() {
     uint n_end = (ctl.pos + TQ0 + N_Q + 15u) & ~15u;
     for (uint t = lid; t < n_end; t += 2048u) {
         float s8[8];
-        for (uint k = 0u; k < 8u; k++) { uint u = min(t + 256u * k, n_pos - 1u); s8[k] = SCALE * sc[sb + u] + BIAS(u); }
+        for (uint k = 0u; k < 8u; k++) { uint u = min(t + 256u * k, n_pos - 1u); s8[k] = SCALE * SC(sb + u) + BIAS(u); }
         for (uint k = 0u; k < 8u; k++) {
             uint u = t + 256u * k;
             if (u < n_pos) { float e = exp(s8[k] - mx); sh[sb + u] = float16_t(e); sum += e; }

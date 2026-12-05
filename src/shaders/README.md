@@ -14,13 +14,13 @@ quantiser), and, for `matvec_q.comp`, `matvec_acc.glsl` and `matvec_formats.glsl
 
 | File | Kernels | |
 |---|---|---|
-| `matvec_q.comp` | `matvec_<fmt>` | A quantised matrix times one vector, one lane per row. For each of 14 weight formats |
+| `matvec_q.comp` | `matvec_<fmt>` | A quantised matrix times one vector, one lane per row. For each of 14 weight formats, and for half-precision rows in the same layout (`fp16`: Qwen 4's F16 and BF16 matrices, which then have every variant below) |
 | | `pair_<fmt>` | The same for the fused gate and up matrices, with the activation applied |
 | | `matmat<T>_<fmt>`, T = 2 to 8, 16 | Times a tile of T tokens (the portable batched kernels) |
 | | `matmat<T>_r2_<fmt>` | The same with two rows per lane (Q4_K, Q5_K, Q6_K, Q8_0, IQ4_XS) |
 | | `wmma_<fmt>`, `wmmaemu_<fmt>` | Times up to 128 tokens on the matrix instructions; emulated with plain arithmetic for testing |
-| | `expert_<fmt>`, `expertpair_<fmt>` | One expert of a mixture, one (token, expert) pair per workgroup (Inkling: a single token; Qwen 4: also batches) |
-| | `xtile_<fmt>`, `xtile8_`, `xtile4_` | One expert times a tile of 16, 8 or 4 of the pairs that chose it (Inkling, batches) |
+| | `expert_<fmt>`, `expertpair_<fmt>` | One expert of a mixture, one (token, expert) pair per workgroup (a single token) |
+| | `xtile_<fmt>`, `xtile8_`, `xtile4_` | One expert times a tile of 16, 8 or 4 of the pairs that chose it (batches) |
 | | `xw_<fmt>` | One expert times up to 128 of its pairs on the matrix instructions |
 | `matvec_f16.comp`, `matmat_f16.comp` | `matvec_f16`, `matmat_f16`, `matmat2_f16` | Half-precision matrices (formats without a native layout) |
 | `matvec_f32.comp` | `matvec_f32` | A small single-precision matrix, stored four columns to a load (Inkling) |
@@ -71,7 +71,7 @@ quantiser), and, for `matvec_q.comp`, `matvec_acc.glsl` and `matvec_formats.glsl
 | `ink_table.comp` | `ink_table` | The position bias by distance for the tokens of a batch |
 | `ink_score.comp` | `ink_score`, `ink_wscore`, each also `_kv8` | Scores with the position bias; `w`: a sliding window |
 | `ink_wsoft_h.comp` | `ink_wsoft_h` | Softmax of the window layers for a batch on the matrix instructions |
-| `ink_route.comp` | `ink_route` | Expert routing: the router's logits and the choice of experts (Inkling's sigmoid, or Qwen 4's softmax) |
+| `ink_route.comp` | `ink_route` | Expert routing: the router's logits and the choice of experts (Inkling's sigmoid; Qwen 4's softmax as a fallback, `GFX_Q4_ROUTE_OLD`) |
 | `ink_group.comp` | `ink_group` | Sorts a batch's (token, expert) pairs by expert and makes the tile lists |
 | `ink_gather.comp` | `ink_gather` | Copies the experts' inputs by place, in half precision |
 | `ink_act.comp` | `ink_act` | The experts' activation for a batch |
@@ -80,9 +80,12 @@ quantiser), and, for `matvec_q.comp`, `matvec_acc.glsl` and `matvec_formats.glsl
 
 | File | Kernels | |
 |---|---|---|
-| `q4_hcact.comp` | `q4_hcact` | Stream mixer: the activation of its low-rank product, and the weights a block's output is added back with |
-| `q4_hcmix.comp` | `q4_hcmix` | Stream mixer: a block's input, the gated mean of the normalised streams |
-| `q4_combine.comp` | `q4_combine` | A block's output (or the experts' weighted sum and the shared expert) added back to each stream |
+| `q4_hcact.comp` | `q4_hcact` | Stream mixer: the activation of its low-rank product (which it adds up from the product's column segments), and the weights a block's output is added back with |
+| `q4_hcmix.comp` | `q4_hcmix` | Stream mixer, batches: a block's input, the gated mean of the normalised streams, from the up projection's column segments |
+| `matvec_q.comp` | `mixup_<fmt>` | Stream mixer, a single token: the up projection with the mixing applied (its rows are stored by element and stream) |
+| `q4_resnorm.comp` | `q4_resnorm` | A block's output (or the experts' weighted sum and the shared expert) added back to each stream, and the streams normalised for the mixer that follows |
+| `q4_combine.comp` | `q4_combine` | The same residual without the norm, where no mixer follows at once (before the n-gram embedding and the logits) |
+| `q4_route.comp`, `q4_route_pick.comp` | `q4_route`, `q4_route_pick` | Expert routing: the router's logits in 16 column segments, then the choice of experts and their softmax weights |
 | `q4_ple_gate.comp` | `q4_ple_gate` | n-gram embedding: the gate of each stream and the normalised gated value |
 | `q4_ple_conv.comp` | `q4_ple_conv` | n-gram embedding: the dilated causal convolution into the streams, and its history |
 | `q4_idx_pool.comp` | `q4_idx_pool` | Sparse attention: the indexer's keys into their cache, and the key of each completed block |

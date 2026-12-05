@@ -42,7 +42,7 @@ using namespace gfx;
 // Device benchmark: achievable memory bandwidth, the throughput of each quantised matvec kernel
 // relative to it, and the fixed cost of a dispatch. With a model: tokens per second.
 int cmd_bench(int argc, char **argv) {
-    std::string device, model;
+    std::string device, model, text;
     uint64_t mib = 2048;
     uint32_t wave = 0;
     int n_tokens = 512, batch = GpuModel::k_default_batch, n_ctx_opt = 0, skip = 0;
@@ -67,6 +67,7 @@ int cmd_bench(int argc, char **argv) {
         else if (a == "--each-logits") each_logits = true;
         else if (a == "--ctx") n_ctx_opt = atoi(next());
         else if (a == "--skip") skip = atoi(next());
+        else if (a == "--text") text = read_arg_text((std::string("@") + next()).c_str());   // tokens of this file instead of the arbitrary ones
         else model = a;
     }
     Device dev(device);
@@ -85,6 +86,12 @@ int cmd_bench(int argc, char **argv) {
             printf("matrix-instruction kernels verified for: %s\n", gpu.wmma_report().empty() ? "(disabled)" : gpu.wmma_report().c_str());
         std::vector<int32_t> toks(n_tokens);
         for (int i = 0; i < n_tokens; i++) toks[i] = (int32_t)((1000003ull * (i + 1)) % (uint64_t)gpu.logits().size());
+        if (!text.empty()) {
+            // Text matters for a mixture of experts: its tokens share experts, arbitrary ones do not.
+            const std::vector<int32_t> ids = Tokenizer(g).encode(text, true, true);
+            if (ids.empty()) throw std::runtime_error("--text: no tokens");
+            for (int i = 0; i < n_tokens; i++) toks[i] = ids[i % ids.size()];
+        }
         // Prompt speed: whole batches.
         int np = std::max(1, n_tokens / gpu.batch()) * gpu.batch();
         if (np <= n_tokens && gpu.batch() > 1) {

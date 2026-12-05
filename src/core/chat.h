@@ -27,6 +27,7 @@ struct ChatFormat {
 };
 
 ChatFormat detect_chat_format(const GGUF &g);
+ChatFormat detect_chat_format(const std::string &chat_template);   // from the template's text
 
 // The reasoning effort levels the Qwen 4 format knows; throws for any other.
 void check_effort(const std::string &effort);

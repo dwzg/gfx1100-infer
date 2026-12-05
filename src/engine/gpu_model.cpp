@@ -128,8 +128,8 @@ void GpuModel::init_batching(int batch, bool allow_wmma) {
     if (d_.n_embd % 16 || d_.n_ff % 16 || d_.head_dim % 16 || (d_.dn_head_dim % 16))
         throw std::runtime_error("vector sizes that are not multiples of 16 are not supported");
     bool can_batch = d_.n_embd % 64 == 0 && d_.n_ff % 16 == 0 && (d_.n_head * d_.head_dim) % 16 == 0 && (d_.dn_v_heads * d_.dn_head_dim) % 16 == 0;
-    batch_ = can_batch ? std::max(1, std::min(batch, ink_ ? 2048 : 256))
-                       : 1;   // an Inkling batch shares each expert among its tokens: the more tokens, the more share
+    batch_ = can_batch ? std::max(1, std::min(batch, ink_ || q4_ ? 2048 : 256))
+                       : 1;   // a batch of a mixture of experts shares each expert among its tokens: the more tokens, the more share
     wmma_emu_ = env(Env::WMMA_EMU) != nullptr;   // testing aid, see the kernel source
     wmma_min_ = ink_ ? k_wmma_min_ink : k_wmma_min_tokens;
     if (const char *e = env(Env::WMMA_MIN)) wmma_min_ = (uint32_t)std::max(2, atoi(e));   // tuning aid
@@ -330,9 +330,13 @@ int GpuModel::batch_limit(int n_past) const {
     // (An Inkling 2 Mini token of a batch is 0.65 ms, and its attention beyond the window does not grow as fast.)
     // Its layers that attend to everything: 20 ns per token and position (measured: 7, 4,000 tokens deep).
     // A pass of more than 128 of its tokens goes to the card in four parts (record_inkling).
-    const double per_token = ink_ ? 0.8e-3 + (n_past + batch_) * 20e-9 : 1.5e-3 + (n_past + batch_) * (attn_wmma_ ? 25e-9 : per_pos / 400e9);
+    // (A Qwen 4 token of a batch is 0.3 to 0.4 ms, and its attention 20 ns per token and position,
+    // measured over a 5,476-token text; its passes of more than 128 tokens go in four parts too.)
+    const double per_token = ink_  ? 0.8e-3 + (n_past + batch_) * 20e-9
+                             : q4_ ? 0.6e-3 + (n_past + batch_) * 40e-9
+                                   : 1.5e-3 + (n_past + batch_) * (attn_wmma_ ? 25e-9 : per_pos / 400e9);
     int limit = (int)std::min<double>(batch_, 0.6 / per_token), n = 1;
-    if (ink_ && 4 * 0.6 / per_token > 128) limit = (int)std::min<double>(batch_, 4 * 0.6 / per_token);
+    if ((ink_ || q4_) && 4 * 0.6 / per_token > 128) limit = (int)std::min<double>(batch_, 4 * 0.6 / per_token);
     while (2 * n <= limit) n *= 2;      // few distinct sizes: each has its own recorded program
     return limit >= batch_ ? batch_ : n;
 }
@@ -354,12 +358,15 @@ Program &GpuModel::guess_replay(int kept) {
         } ps{HK, (uint32_t)kept, HV, C, 1, 0};
         p.dispatch(dev_.pipeline("dn_step"), {R(l.g_qkv), R(l.g_alpha), R(l.g_beta), R(l.dt), R(l.a), W(l.state), W(act_.dn_o)}, &ps, sizeof ps, 4 * HV);
     }
+    if (q4_) q4_guess_replay(p, kept);
     p.finish();
     return p;
 }
 
-// (Qwen 4 takes no guesses yet: its n-gram history and indexer keys would need putting back as well.)
-int GpuModel::guess_max() const { return q4_ ? 1 : std::min<int>({k_guess_max, batch_cap_, ink_ ? k_guess_max : (int)wmma_min_ - 1}); }
+// (Qwen 4: its n-gram history is state like the linear attention's and is put back with it. The
+// sparse attention's caches need nothing: a raw key is written again with its position, and a
+// block's key by the token that completes the block, before any query reads either.)
+int GpuModel::guess_max() const { return std::min<int>({k_guess_max, batch_cap_, ink_ ? k_guess_max : (int)wmma_min_ - 1}); }
 
 int GpuModel::eval_guess(const int32_t *tokens, int n, const std::function<int32_t(const float *logits)> &next, std::vector<int32_t> &out) {
     if (n <= 0) throw std::runtime_error("eval_guess needs at least one token");

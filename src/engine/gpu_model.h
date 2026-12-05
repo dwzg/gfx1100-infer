@@ -44,6 +44,8 @@ class GpuModel {
     // the last batch.
     void trace_experts(bool on);
     std::vector<std::vector<int>> experts_of(int token);
+    // With trace_experts on, Qwen 4: the blocks the sparse attention chose for that token, per layer (empty: none chosen, it saw everything).
+    std::vector<std::vector<int>> blocks_of(int token) { return q4_ ? q4_blocks_of(token) : std::vector<std::vector<int>>{}; }
     int batch() const { return batch_; }
     // The most tokens one submission should process when `n_past` tokens are already in the
     // context: the kernel driver resets the GPU when a submission runs for more than 2 s (amdgpu's
@@ -132,6 +134,10 @@ class GpuModel {
         256;                 // tokens per prompt batch: two passes of the matrix kernels; 1,219 tok/s against 1,157 at 128 (27B model, stock 7900 XTX)
     static constexpr int k_default_batch_ink =
         2048;   // for an Inkling model: its experts are shared among a batch's tokens, the more tokens the more (text, stock 7900 XTX: 1,631 tok/s at 256, 2,417 at 1,024, 2,659 at 2,048)
+    // For a Qwen 4 model, for the same reason: a 5,476-token text on a stock 7900 XTX at 3,009 tok/s in batches of 256, 3,556 at 512, 3,700 at
+    // 1,024 and 3,380 at 2,048 (UD-Q4_K_S). The working buffers grow with the batch: on 24 GB that file has room for 98,000 tokens of
+    // context at 256, 90,000 at 512, 76,000 at 1,024 and 47,000 at 2,048.
+    static constexpr int k_default_batch_q4 = 512;
     static constexpr uint32_t k_hpad = 64;   // unused elements after each token's row of half-precision activations (H_PAD in common.glsl)
     static constexpr uint32_t k_wmma_group = 128;   // tokens per workgroup of the matrix-instruction kernels (16 * NTT in matvec_q.comp)
 
@@ -215,6 +221,7 @@ class GpuModel {
     void q4_verify_xw();
     void q4_trace_experts(bool on);
     std::vector<std::vector<int>> q4_experts_of(int token);
+    std::vector<std::vector<int>> q4_blocks_of(int token);
     bool ink_guess_keep();   // sets up what a guess's pass keeps for ink_guess_fix; false: wrong guesses are run again
     void ink_guess_fix(int kept, const Buffer &shadow);   // an Inkling model's matrices for verify_wmma
     void verify_wmma();
@@ -257,7 +264,8 @@ class GpuModel {
     void record_swiglu(Pass &pass, Layer &l, uint32_t stages = 7, bool split = false);
     void record_output(Pass &pass, bool no_logits);
     void record_inkling(Program &p, uint32_t N, bool all_logits, uint32_t attn_subs);
-    void record_qwen4(Program &p, uint32_t N, bool no_logits);
+    void record_qwen4(Program &p, uint32_t N, bool all_logits, uint32_t attn_subs, bool no_logits);
+    void q4_guess_replay(Program &p, int kept);   // the n-gram history again for the kept tokens of a guess
     void q4_mix(Pass &pass, const Buffer &res, uint32_t T, const Q4Mix &m, const Vec &out, bool halves, bool normed);
     void q4_fill(const int32_t *tokens, int n, uint32_t pos0);   // a Qwen 4 batch's host inputs (eval_batch)
     // The parts of an Inkling pass (gpu_inkling.cpp).

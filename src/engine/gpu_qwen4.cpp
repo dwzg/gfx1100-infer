@@ -116,6 +116,7 @@ struct GpuModel::Q4 {
     Buffer lo, gate, inj;       // the mixer's low-rank product, up projection and inject weights
     Buffer ids, wts, eact, eacts, dn;   // the experts: chosen, their weights, activations, results
     Buffer rpart;                       // the router's logits in column segments, [token][16][256]
+    Buffer sel_host;                    // trace_experts: the block choices of the last batch, [layer][token][sel_stride]
     // A batch's (token, expert) pairs sorted by expert (ink_group.comp): the tile lists, the
     // workgroup counts of the steps that follow, each pair's place and each place's token; the
     // gate and up products by place; and for the experts on the matrix instructions their inputs
@@ -126,7 +127,7 @@ struct GpuModel::Q4 {
     Buffer ids_host;
     uint64_t trace_stride = 0;
     std::vector<uint32_t> xw_ok;   // (tensor type, product) pairs whose kernel passed the on-device check: 2 * type + (down ? 1 : 0)
-    uint32_t xw_min = 2;           // tiles of 16 an expert needs in a batch to go to the matrix instructions
+    uint32_t xw_min = 1;           // tiles of 16 an expert needs in a batch to go to the matrix instructions (text, 5,476 tokens: 1 is 1 to 7% ahead of 2)
     Buffer iq, ik, scr, sel;    // the indexer: queries, keys, scores, choice of blocks
     Buffer pkey, pval, pgated, pnormed;   // the n-gram embedding
     Buffer emb_host, rot;       // host: the n-gram rows; rotations from position pos0 - kp
@@ -190,7 +191,10 @@ GpuModel::GpuModel(Device &dev, const GGUF &g, const Qwen4Desc &desc, int n_ctx,
     dev_.note_uploads(!env(Env::NO_VERIFY));
     half_native_ = true;
     init_batching(batch, allow_wmma);
-    attn_wmma_ = false;   // the sparse attention's mask is applied by the portable kernels only
+    // Attention of a batch on the matrix instructions, as for the other models; the softmax between
+    // its two products applies the sparse attention's mask (attn_soft.comp, HALF_OUT MASK).
+    attn_wmma_ = wmma_ && !wmma_emu_ && (!kv8_ || !env(Env::NO_ATTN_WMMA8)) && D.n_attn_layers() > 0 && D.head_dim % 64 == 0 && D.n_head / D.n_head_kv <= 8 &&
+                 batch_ >= (int)k_attn_tile && !env(Env::NO_ATTN_WMMA);
 
     auto load_mixer = [&](const Qwen4Mixer &m, bool inject) {
         Q4Mix x;
@@ -391,7 +395,15 @@ GpuModel::GpuModel(Device &dev, const GGUF &g, const Qwen4Desc &desc, int n_ctx,
     for (const Q4::Layer &ql : q.layers) n_sparse += ql.kp > 0;
     const uint64_t idx_row = 4 * id, pool_row = q.kp ? 4 * id / q.kp : 0;
     if (q.kp && (4 * id) % q.kp) throw std::runtime_error("unexpected indexer dimensions");
-    const uint64_t fixed = 4ull * B * (8 * hcn + 6 * n + 4 * (uint64_t)d_.n_ff + 8 * (uint64_t)nh * hd + 4 * C + U * (ffe + n) + id * (D.idx_heads + 1)) +
+    // A batch's expert products go by tiles of pairs of one expert, and every expert may leave up
+    // to 15 places of its last tile empty.
+    const bool grouped = B > 1 && D.n_expert > 0 && D.n_ff_exp % 64 == 0 && !env(Env::Q4_NO_GROUP);
+    const bool xw_bufs = grouped && wmma_ && !wmma_emu_ && B >= 32 && !env(Env::Q4_NO_XW);
+    const uint64_t places = grouped ? B * U + 16ull * D.n_expert : B * U;
+    // the experts' buffers: activations, results, (grouped) gate and up halves, (matrix instructions) half-precision inputs
+    const uint64_t expert_bytes =
+        4 * places * (ffe + ffe / 16 + n + (grouped ? 2 * ffe + 1 : 0)) + (xw_bufs ? 2 * places * (n + ffe + 2ull * k_hpad) : 0) + 4 * B * (16 * 256 + 3 * U);
+    const uint64_t fixed = 4ull * B * (8 * hcn + 6 * n + 4 * (uint64_t)d_.n_ff + 8 * (uint64_t)nh * hd + 4 * C + id * (D.idx_heads + 1)) + expert_bytes +
                            4ull * D.n_vocab + 2 * k_scores_budget + (32ull << 20);
     init_context(reserve_bytes, fixed, D.n_attn_layers(), n_sparse * (idx_row + pool_row) + (q.kp ? 4ull * B / q.kp : 0));
     if (q.kp && page_ % q.kp) throw std::runtime_error("internal: pages must hold whole indexer blocks");
@@ -424,10 +436,6 @@ GpuModel::GpuModel(Device &dev, const GGUF &g, const Qwen4Desc &desc, int n_ctx,
     q.ids = scratch(B * U);
     q.rpart = scratch(B * 16 * 256);
     q.wts = scratch(B * U);
-    // A batch's expert products go by tiles of pairs of one expert, and every expert may leave up
-    // to 15 places of its last tile empty.
-    const bool grouped = B > 1 && D.n_expert > 0 && D.n_ff_exp % 64 == 0 && !env(Env::Q4_NO_GROUP);
-    const uint64_t places = grouped ? B * U + 16ull * D.n_expert : B * U;
     q.eact = scratch(places * ffe);
     q.eacts = scratch(places * ffe / 16);
     q.dn = scratch(places * n);
@@ -438,7 +446,7 @@ GpuModel::GpuModel(Device &dev, const GGUF &g, const Qwen4Desc &desc, int n_ctx,
         q.qof = scratch(B * U);
         q.xy = scratch(places * 2 * ffe);
         q.tok = scratch(places);
-        if (wmma_ && !wmma_emu_ && B >= 32 && !env(Env::Q4_NO_XW)) {
+        if (xw_bufs) {
             q.xg = dev_.alloc(2ull * places * (n + k_hpad) + 64);
             dev_.fill_zero(q.xg);
             q.eacth = dev_.alloc(2ull * places * (ffe + k_hpad) + 64);
@@ -479,6 +487,24 @@ void GpuModel::q4_trace_experts(bool on) {
     q.trace = on;
     q.trace_stride = (uint64_t)batch_cap_ * std::max(1, q.d.n_expert_used);
     if (on && !q.ids_host.valid()) q.ids_host = dev_.alloc_host(4ull * q.d.n_layer * q.trace_stride);
+    if (on && q.kp && !q.sel_host.valid()) q.sel_host = dev_.alloc_host(4ull * q.d.n_layer * batch_cap_ * q.sel_stride);
+}
+
+// The blocks the sparse attention chose for a token of the last batch, per layer: empty where the
+// layer is not sparse or the token saw every position.
+std::vector<std::vector<int>> GpuModel::q4_blocks_of(int token) {
+    Q4 &q = *q4_;
+    if (!q.trace) throw std::runtime_error("blocks_of needs trace_experts");
+    std::vector<std::vector<int>> per_layer(q.d.n_layer);
+    if (!q.sel_host.valid()) return per_layer;
+    const uint32_t *all = (const uint32_t *)q.sel_host.mapped;
+    for (int il = 0; il < q.d.n_layer; il++) {
+        if (!q.layers[il].kp) continue;
+        const uint32_t *sel = all + ((uint64_t)il * batch_cap_ + token) * q.sel_stride;
+        for (uint32_t b = 0; b < sel[0]; b++)
+            if (sel[1 + (b >> 5)] >> (b & 31) & 1) per_layer[il].push_back((int)b);
+    }
+    return per_layer;
 }
 
 std::vector<std::vector<int>> GpuModel::q4_experts_of(int token) {
@@ -624,11 +650,28 @@ void GpuModel::q4_mix(Pass &pass, const Buffer &res, uint32_t T, const Q4Mix &m,
     if (halves) to_half(p, out, n, t16);
 }
 
-// The forward pass of a Qwen 4 model for N tokens.
-void GpuModel::record_qwen4(Program &p, uint32_t N, bool no_logits) {
+// A guess that was wrong from token `kept` on (eval_guess): the n-gram embedding's history, put
+// back to before the guess by the caller, moved on by the kept tokens. What the convolution read
+// for them is still where the guess's pass left it; its sums go to a scratch buffer.
+void GpuModel::q4_guess_replay(Program &p, int kept) {
     Q4 &q = *q4_;
     const Qwen4Desc &D = q.d;
-    Pass pass{p, N, false, 0, wmma_ && !wmma_ok_.empty() && N >= wmma_min_, (N + k_wmma_tile - 1) / k_wmma_tile * k_wmma_tile};
+    const uint32_t hcn = (uint32_t)d_.n_embd * D.n_stream;
+    for (int il = 0; il < D.n_layer; il++) {
+        if (!D.layers[il].ple) continue;
+        struct {
+            uint32_t C, K, dil, n_tokens;
+        } pc{hcn, (uint32_t)D.ple_conv, (uint32_t)D.ple_ngram, (uint32_t)kept};
+        p.dispatch(dev_.pipeline("q4_ple_conv"), {R(q.pgated), R(q.pnormed), R(q.layers[il].ple_conv), W(q.layers[il].ple_hist), W(q.pkey)}, &pc, sizeof pc,
+                   (hcn + 63) / 64);
+    }
+}
+
+// The forward pass of a Qwen 4 model for N tokens.
+void GpuModel::record_qwen4(Program &p, uint32_t N, bool all_logits, uint32_t attn_subs, bool no_logits) {
+    Q4 &q = *q4_;
+    const Qwen4Desc &D = q.d;
+    Pass pass{p, N, all_logits, attn_subs, wmma_ && !wmma_ok_.empty() && N >= wmma_min_, (N + k_wmma_tile - 1) / k_wmma_tile * k_wmma_tile};
     Act &a = act_;
     const uint32_t n = d_.n_embd, hc = D.n_stream, U = D.n_expert_used, ne = D.n_expert, hcn = n * hc;
     // Every stream starts as the token's embedding.
@@ -670,6 +713,12 @@ void GpuModel::record_qwen4(Program &p, uint32_t N, bool no_logits) {
     for (int il = 0; il < D.n_layer; il++) {
         Layer &l = layers_[il];
         Q4::Layer &ql = q.layers[il];
+        // A large batch goes to the card in four parts: a submission must stay well under the two
+        // seconds the kernel driver allows one (batch_limit counts on this).
+        if (N > 128 && il > 0 && il % std::max(1, (D.n_layer + 3) / 4) == 0) {
+            flush_sums(p);
+            p.split();
+        }
         // The mixer after this layer's feed-forward, if it follows at once.
         const Q4Mix *after = il + 1 < D.n_layer && !D.layers[il + 1].ple ? &q.layers[il + 1].attn_mix : nullptr;
         if (D.layers[il].ple) {
@@ -715,6 +764,7 @@ void GpuModel::record_qwen4(Program &p, uint32_t N, bool no_logits) {
                      q.scr_stride,          q.sel_stride,        d_.norm_eps, 1.0f / std::sqrt((float)D.idx_dim)};
                 p.dispatch(dev_.pipeline("q4_idx_select"), {R(ctl_), R(q.iq), R(ql.idx_q_norm), R(q.rot), R(ql.pooled), R(pt_), W(q.scr), W(q.sel)}, &ps,
                            sizeof ps, N);
+                if (q.trace) p.copy(q.sel.sub(0, 4ull * N * q.sel_stride), q.sel_host.sub(4ull * il * batch_cap_ * q.sel_stride, 4ull * N * q.sel_stride));
             }
             record_attention(pass, l);
         }
@@ -768,7 +818,20 @@ void GpuModel::record_qwen4(Program &p, uint32_t N, bool no_logits) {
             const bool xw = pass.halves && q.xg.valid() && xw_ok(ql.gu_fmt, 0) && xw_ok(ql.dn_fmt, 1);
             struct {
                 uint32_t n_pairs, used, n_expert, gx0, gx1, gx2, o8, o4, ow, wmin, gw0, gw2, gxg, flags;
-            } pg{N * U, U, ne, stride / 64, (ff + 63) / 64, dstride / 64, o8, o4, ow, xw ? q.xw_min : 0xFFFFu, rows / 32, n / 32, ((n + 7) / 8 + 63) / 64, 0u};
+            } pg{N * U,
+                 U,
+                 ne,
+                 stride / 64,
+                 (ff + 63) / 64,
+                 dstride / 64,
+                 o8,
+                 o4,
+                 ow,
+                 xw ? q.xw_min : 0xFFFFu,
+                 rows / 32,
+                 n / 32,
+                 ((n + 7) / 8 + 63) / 64,
+                 env(Env::INK_XW_NOPAD) ? 1u : 0u};
             p.dispatch(dev_.pipeline("ink_group"), {R(q.ids), W(q.tinfo), W(q.xind), W(q.qof), W(q.tok)}, &pg, sizeof pg, 1);
             const Buffer groups = q.tinfo.sub(4ull * ow, 4ull * 4 * (N * U / 128 + ne + 1));
             if (xw) {
@@ -819,7 +882,14 @@ void GpuModel::record_qwen4(Program &p, uint32_t N, bool no_logits) {
         if (shexp && !along) record_swiglu(pass, l);
         normed = residual(ql, true, grouped, after);
     }
-    if (no_logits) flush_sums(p);
+    if (all_logits) {
+        // A guess (eval_guess): the logits after every token, one read of the output projection for all of them.
+        q4_mix(pass, q.res, N, q.head, a.h, pass.halves, false);
+        p.label("output");
+        matmul(p, output_, a.h, logits_all_, N);
+        flush_sums(p);
+        p.copy(logits_all_.sub(0, 4ull * N * d_.n_vocab), logits_all_host_.sub(0, 4ull * N * d_.n_vocab));
+    } else if (no_logits) flush_sums(p);
     else {
         // The last mixer is the output norm; the logits of the last token.
         q4_mix(pass, q.res.sub(4ull * (N - 1) * hcn, 4ull * hcn), 1, q.head, a.h_last, false, false);
