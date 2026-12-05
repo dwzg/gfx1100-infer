@@ -250,11 +250,15 @@ class GpuModel {
     void record_delta_net(Pass &pass, Layer &l);
     void record_attention(Pass &pass, Layer &l);
     void record_ffn(Pass &pass, Layer &l);
-    void record_swiglu(Pass &pass, Layer &l);   // record_ffn without its norm: from act_.h into act_.a
+    // record_ffn without its norm: from act_.h into act_.a. `stages`: the products (1), the
+    // activation (2) and the down projection (4), for a caller that records other steps between
+    // them. `split`: a single token's gate and up product in column segments with the activation
+    // as a step of its own, instead of one kernel that does both.
+    void record_swiglu(Pass &pass, Layer &l, uint32_t stages = 7, bool split = false);
     void record_output(Pass &pass, bool no_logits);
     void record_inkling(Program &p, uint32_t N, bool all_logits, uint32_t attn_subs);
     void record_qwen4(Program &p, uint32_t N, bool no_logits);
-    void q4_mix(Pass &pass, const Buffer &res, uint32_t T, const Q4Mix &m, const Vec &out, bool halves);
+    void q4_mix(Pass &pass, const Buffer &res, uint32_t T, const Q4Mix &m, const Vec &out, bool halves, bool normed);
     void q4_fill(const int32_t *tokens, int n, uint32_t pos0);   // a Qwen 4 batch's host inputs (eval_batch)
     // The parts of an Inkling pass (gpu_inkling.cpp).
     struct InkPass;

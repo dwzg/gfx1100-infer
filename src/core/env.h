@@ -47,6 +47,10 @@ namespace gfx {
     X(INK_XW_MIN,        "tuning",   "Inkling, Qwen 4: tiles of 16 pairs from which an expert takes the matrix instructions (default 2)") \
     X(INK_XW_NOPAD,      "fallback", "Inkling: leftover pairs of an expert on the portable kernels instead of a padded tile") \
     X(Q4_NO_GROUP,       "fallback", "Qwen 4: a batch's expert products one (token, expert) pair at a time") \
+    X(Q4_NO_MIXUP,       "fallback", "Qwen 4: a single token's stream mixing as a step after the up projection") \
+    X(Q4_NO_RESNORM,     "fallback", "Qwen 4: the residual and the next mixer's norm as two steps") \
+    X(Q4_ROUTE_OLD,      "fallback", "Qwen 4: expert routing in one workgroup per token (ink_route)") \
+    X(Q4_SHEXP_AFTER,    "fallback", "Qwen 4: a single token's shared expert after the routed ones, not step by step beside them") \
     X(Q4_NO_XW,          "fallback", "Qwen 4: expert products on the portable tile kernels") \
     X(INK_NO_FULL_WMMA,  "fallback", "Inkling: full-context layers' batch attention on the portable kernels") \
     X(INK_NO_ATTN_WMMA,  "fallback", "Inkling: window layers' batch attention on the portable kernels") \

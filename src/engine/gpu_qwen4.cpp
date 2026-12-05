@@ -115,6 +115,7 @@ struct GpuModel::Q4 {
     Vec xn, hact, emb;          // the streams normalised; the mixer's activation; the n-gram rows
     Buffer lo, gate, inj;       // the mixer's low-rank product, up projection and inject weights
     Buffer ids, wts, eact, eacts, dn;   // the experts: chosen, their weights, activations, results
+    Buffer rpart;                       // the router's logits in column segments, [token][16][256]
     // A batch's (token, expert) pairs sorted by expert (ink_group.comp): the tile lists, the
     // workgroup counts of the steps that follow, each pair's place and each place's token; the
     // gate and up products by place; and for the experts on the matrix instructions their inputs
@@ -183,7 +184,7 @@ GpuModel::GpuModel(Device &dev, const GGUF &g, const Qwen4Desc &desc, int n_ctx,
     for (int il = 0; il < D.n_layer; il++) d_.layers[il].recurrent = D.layers[il].recurrent;
     dn_sigmoid_ = true;
     const uint32_t n = D.n_embd, hc = D.n_stream, r = D.mix_rank;
-    if (n % 64 || r % 16 || hc > 64 || D.n_expert > 256 || D.n_expert_used > 64 || (D.n_expert > 0 && D.n_ff_exp % 16) || D.n_ff_shexp % 16 ||
+    if (n % 64 || r % 16 || hc != 4 || D.n_expert > 256 || D.n_expert_used > 64 || (D.n_expert > 0 && D.n_ff_exp % 16) || D.n_ff_shexp % 16 ||
         (D.n_attn_layers() < D.n_layer && D.dn_head_dim != 128) || D.idx_heads * D.idx_dim > 1024 || D.idx_dim > 512 || D.rope_dim > D.head_dim)
         throw std::runtime_error("Qwen 4 dimensions outside what the GPU kernels were written for");
     dev_.note_uploads(!env(Env::NO_VERIFY));
@@ -208,7 +209,22 @@ GpuModel::GpuModel(Device &dev, const GGUF &g, const Qwen4Desc &desc, int n_ctx,
             x.down = load_matrix(&padded.t);
         } else x.down = load_matrix(down);
         x.lo_rows = lo_pad;
-        x.up = load_matrix(m.up);
+        {
+            // The up projection's rows by (element, stream) instead of (stream, element): the
+            // kernels that mix the streams then have an element's gates side by side.
+            const TensorInfo *up = m.up;
+            const uint64_t row_bytes = up->nbytes / up->dim(1);
+            if (up->dim(1) != (uint64_t)n * hc) throw std::runtime_error("unexpected stream mixer shape");
+            std::vector<uint8_t> rows(up->nbytes);
+            parallel_ranges(n, 64, [&](uint64_t i0, uint64_t i1) {
+                for (uint64_t i = i0; i < i1; i++)
+                    for (uint64_t st = 0; st < hc; st++) memcpy(&rows[(i * hc + st) * row_bytes], up->data + (st * n + i) * row_bytes, row_bytes);
+            });
+            TensorInfo t = *up;
+            t.name += " (by element)";
+            t.data = rows.data();
+            x.up = load_matrix(&t);
+        }
         return x;
     };
     // Every expert's matrix in one buffer, in the plane-major layout of its format; with `b`, the
@@ -406,6 +422,7 @@ GpuModel::GpuModel(Device &dev, const GGUF &g, const Qwen4Desc &desc, int n_ctx,
     q.gate = scratch(B * hcn);
     q.inj = scratch(B * hc);
     q.ids = scratch(B * U);
+    q.rpart = scratch(B * 16 * 256);
     q.wts = scratch(B * U);
     // A batch's expert products go by tiles of pairs of one expert, and every expert may leave up
     // to 15 places of its last tile empty.
@@ -566,28 +583,44 @@ void GpuModel::q4_fill(const int32_t *tokens, int n, uint32_t pos0) {
 
 // A stream mixer for T tokens of `res`: into `out`, the block's input with its block sums (and
 // half-precision copy with `halves`); the inject weights into q.inj if the mixer has them.
-void GpuModel::q4_mix(Pass &pass, const Buffer &res, uint32_t T, const Q4Mix &m, const Vec &out, bool halves) {
+// `normed`: the streams are normalised already (q4_resnorm, with the residual before this mixer).
+// Each step adds up the partial results of the product before it, and for a single token the
+// up projection applies the mixing itself: four steps in a row, where the first version had
+// eight (the residual, the norm, two products, their two sums, the activation and the mixing),
+// 81 times per token.
+void GpuModel::q4_mix(Pass &pass, const Buffer &res, uint32_t T, const Q4Mix &m, const Vec &out, bool halves, bool normed) {
     Program &p = pass.p;
     Q4 &q = *q4_;
     const uint32_t n = d_.n_embd, hc = q.d.n_stream, r = q.d.mix_rank, t16 = (T + k_wmma_tile - 1) / k_wmma_tile * k_wmma_tile;
     p.label("mix");
-    struct {
-        uint32_t n, segs, seg_stride;
-        float eps;
-        uint32_t flags, wgroups;
-    } pn{n, 0, 0, d_.norm_eps, halves ? 1u : 0u, hc};
-    p.dispatch(dev_.pipeline("norm2"), {W(res), R(dummy_), R(m.norm), W(q.xn.v), W(q.xn.s), W(halves ? q.xn.h : dummy_)}, &pn, sizeof pn, T * hc);
+    if (!normed) {
+        struct {
+            uint32_t n, segs, seg_stride;
+            float eps;
+            uint32_t flags, wgroups;
+        } pn{n, 0, 0, d_.norm_eps, halves ? 1u : 0u, hc};
+        p.dispatch(dev_.pipeline("norm2"), {W(res), R(dummy_), R(m.norm), W(q.xn.v), W(q.xn.s), W(halves ? q.xn.h : dummy_)}, &pn, sizeof pn, T * hc);
+    }
     matmul(p, m.down, q.xn, q.lo, T);
+    const Parts lo = take_parts(q.lo);
     struct {
-        uint32_t r, hc, lo_stride, flags;
-    } pa{r, hc, m.lo_rows, m.inject ? 1u : 0u};
-    p.dispatch(dev_.pipeline("q4_hcact"), {R(q.lo), W(q.hact.v), W(q.hact.s), W(q.inj)}, &pa, sizeof pa, T);
+        uint32_t r, hc, lo_stride, flags, segs, seg_stride;
+    } pa{r, hc, m.lo_rows, m.inject ? 1u : 0u, lo.segs, lo.stride};
+    p.dispatch(dev_.pipeline("q4_hcact"), {R(lo.buf), W(q.hact.v), W(q.hact.s), W(q.inj)}, &pa, sizeof pa, (r + (m.inject ? hc : 0) + 63) / 64, T);
     if (halves) to_half(p, q.hact, r, t16);
-    matmul(p, m.up, q.hact, q.gate, T);
-    struct {
-        uint32_t n, hc;
-    } pm{n, hc};
-    p.dispatch(dev_.pipeline("q4_hcmix"), {R(q.xn.v), R(q.gate), W(out.v), W(out.s)}, &pm, sizeof pm, T);
+    if (T == 1 && m.up.fmt && m.up.chunks.size() == 1 && !env(Env::Q4_NO_MIXUP)) {
+        PcMatvecQ pc{m.up.n_in / m.up.fmt->sb_cols, m.up.stride(0), m.up.chunk_rows[0], 0, 0};
+        p.dispatch(dev_.pipeline(std::string("mixup") + (m.up.fmt->kernel + 6), {}, wave_single()),
+                   {R(m.up.chunks[0]), R(q.hact.v), R(q.hact.s), W(out.v), R(dummy_), R(table_for(m.up.fmt)), R(q.xn.v), W(out.s)}, &pc, sizeof pc,
+                   (m.up.chunk_rows[0] + 63) / 64);
+    } else {
+        matmul(p, m.up, q.hact, q.gate, T);
+        const Parts g = take_parts(q.gate);
+        struct {
+            uint32_t n, segs, seg_stride;
+        } pm{n, g.segs, g.stride / 4};
+        p.dispatch(dev_.pipeline("q4_hcmix"), {R(q.xn.v), R(g.buf), W(out.v), W(out.s)}, &pm, sizeof pm, n / 64, T);
+    }
     if (halves) to_half(p, out, n, t16);
 }
 
@@ -605,9 +638,40 @@ void GpuModel::record_qwen4(Program &p, uint32_t N, bool no_logits) {
     p.copy_many(embd_, q.res, spread);
     seg_ = !env(Env::NO_SEG);
     watch_sums(p);
+    // A block's output (act_.a, or the experts' weighted sum and the shared expert) added back to
+    // the streams. With `next`, the mixer that follows at once, the same step normalises the
+    // streams for it; returns whether it did.
+    auto residual = [&](const Q4::Layer &ql, bool experts, bool grouped, const Q4Mix *next) {
+        p.label("residual");
+        const bool shexp = experts && ql.shexp_gate.valid();
+        if (next && !env(Env::Q4_NO_RESNORM)) {
+            const Parts pa = !experts || shexp ? take_parts(a.a) : Parts{dummy_, 0, 0};
+            struct {
+                uint32_t n, segs, seg_stride;
+                float eps;
+                uint32_t flags, hc, used;
+            } pc{n, pa.segs, pa.stride, d_.norm_eps, (pass.halves ? 1u : 0u) | (experts ? 2u : 0u) | (shexp ? 12u : 0u) | (grouped ? 16u : 0u), hc, U};
+            p.dispatch(dev_.pipeline("q4_resnorm"),
+                       {W(q.res), R(pa.buf), R(next->norm), W(q.xn.v), W(q.xn.s), W(pass.halves ? q.xn.h : dummy_), R(q.inj), R(experts ? q.dn : dummy_),
+                        R(experts ? q.wts : dummy_), R(grouped ? q.qof : dummy_), R(shexp ? a.h.v : dummy_), R(shexp ? ql.shexp_gate : dummy_)},
+                       &pc, sizeof pc, N * hc);
+            return true;
+        }
+        struct {
+            uint32_t n, hc, used, flags;
+        } pb{n, hc, experts ? U : 0u, experts ? 1u | (shexp ? 6u : 0u) | (grouped ? 8u : 0u) : 0u};
+        p.dispatch(dev_.pipeline("q4_combine"),
+                   {W(q.res), R(!experts || shexp ? a.a : dummy_), R(q.inj), R(experts ? q.dn : dummy_), R(experts ? q.wts : dummy_), R(shexp ? a.h.v : dummy_),
+                    R(shexp ? ql.shexp_gate : dummy_), R(grouped ? q.qof : dummy_)},
+                   &pb, sizeof pb, N);
+        return false;
+    };
+    bool normed = false;   // the streams are normalised for the next mixer already
     for (int il = 0; il < D.n_layer; il++) {
         Layer &l = layers_[il];
         Q4::Layer &ql = q.layers[il];
+        // The mixer after this layer's feed-forward, if it follows at once.
+        const Q4Mix *after = il + 1 < D.n_layer && !D.layers[il + 1].ple ? &q.layers[il + 1].attn_mix : nullptr;
         if (D.layers[il].ple) {
             // The n-gram embedding, added to the streams before the layer's blocks.
             p.label("ngram");
@@ -630,7 +694,7 @@ void GpuModel::record_qwen4(Program &p, uint32_t N, bool no_logits) {
             p.dispatch(dev_.pipeline("q4_ple_conv"), {R(q.pgated), R(q.pnormed), R(ql.ple_conv), W(ql.ple_hist), W(q.res)}, &pc, sizeof pc, (hcn + 63) / 64);
         }
         // The token mixer.
-        q4_mix(pass, q.res, N, ql.attn_mix, a.h, pass.halves);
+        q4_mix(pass, q.res, N, ql.attn_mix, a.h, pass.halves, normed);
         if (l.recurrent) record_delta_net(pass, l);
         else {
             if (ql.kp) {
@@ -654,23 +718,41 @@ void GpuModel::record_qwen4(Program &p, uint32_t N, bool no_logits) {
             }
             record_attention(pass, l);
         }
-        struct {
-            uint32_t n, hc, used, flags;
-        } pb{n, hc, 0, 0};
-        p.label("residual");
-        p.dispatch(dev_.pipeline("q4_combine"), {W(q.res), R(a.a), R(q.inj), R(dummy_), R(dummy_), R(dummy_), R(dummy_), R(dummy_)}, &pb, sizeof pb, N);
+        normed = residual(ql, false, false, &ql.ffn_mix);
         // The feed-forward: experts and the shared expert, or a dense one.
-        q4_mix(pass, q.res, N, ql.ffn_mix, a.h, pass.halves);
+        q4_mix(pass, q.res, N, ql.ffn_mix, a.h, pass.halves, normed);
         if (!ql.router.valid()) {
             record_swiglu(pass, l);
-            p.label("residual");
-            p.dispatch(dev_.pipeline("q4_combine"), {W(q.res), R(a.a), R(q.inj), R(dummy_), R(dummy_), R(dummy_), R(dummy_), R(dummy_)}, &pb, sizeof pb, N);
+            normed = residual(ql, false, false, after);
             continue;
         }
         p.label("experts");
         const float scale = D.expert_scale != 0.0f ? D.expert_scale : 1.0f;
-        PcRoute pr{ne, U, scale, 2u, n};
-        p.dispatch(dev_.pipeline("ink_route"), {R(a.h.v), R(ql.router), R(dummy_), W(q.ids), W(q.wts)}, &pr, sizeof pr, N);
+        // A single token's shared expert goes along with the routed ones, step by step: every step
+        // that reads what the one before it wrote waits for everything recorded so far, so the
+        // two chains (route, pick, gate and up, down; and gate and up, activation, down) take
+        // four waits side by side and six one after the other.
+        const bool shexp = ql.shexp_gate.valid(), along = shexp && N == 1 && !env(Env::Q4_SHEXP_AFTER);
+        if (env(Env::Q4_ROUTE_OLD)) {
+            PcRoute pr{ne, U, scale, 2u, n};
+            p.dispatch(dev_.pipeline("ink_route"), {R(a.h.v), R(ql.router), R(dummy_), W(q.ids), W(q.wts)}, &pr, sizeof pr, N);
+            if (along) record_swiglu(pass, l, 3, true);
+        } else {
+            // the router's product in 16 column segments, then the choice
+            struct {
+                uint32_t n_expert, n, segs;
+            } pv{ne, n, 16};
+            p.dispatch(dev_.pipeline("q4_route"), {R(a.h.v), R(ql.router), W(q.rpart)}, &pv, sizeof pv, 16, N);
+            if (along) record_swiglu(pass, l, 1, true);
+            struct {
+                uint32_t n_expert, used;
+                float scale;
+            } pk{ne, U, scale};
+            p.label("experts");
+            p.dispatch(dev_.pipeline("q4_route_pick"), {R(q.rpart), W(q.ids), W(q.wts)}, &pk, sizeof pk, N);
+            if (along) record_swiglu(pass, l, 2, true);
+        }
+        p.label("experts");
         if (q.trace) p.copy(q.ids.sub(0, 4ull * N * U), q.ids_host.sub(4ull * il * q.trace_stride, 4ull * N * U));
         const uint32_t ff = D.n_ff_exp, rows = 2 * ff, stride = (rows + 63) / 64 * 64, dstride = (n + 63) / 64 * 64;
         const bool grouped = N > 1 && q.tinfo.valid();
@@ -728,23 +810,19 @@ void GpuModel::record_qwen4(Program &p, uint32_t N, bool no_logits) {
             p.dispatch(dev_.pipeline(std::string("expertpair") + (ql.gu_fmt->kernel + 6)),
                        {R(ql.gate_up), R(a.h.v), R(a.h.s), W(q.eact), R(ql.ones), R(table_for(ql.gu_fmt)), R(q.ids), W(q.eacts)}, &pe, sizeof pe, stride / 64,
                        U, N);
+            if (along) record_swiglu(pass, l, 4, true);
+            p.label("experts");
             PcExpert pd{ff / ql.dn_fmt->sb_cols, dstride, n, 0, 2u, U, ff, ff / 16};
             p.dispatch(dev_.pipeline(std::string("expert") + (ql.dn_fmt->kernel + 6)),
                        {R(ql.down), R(q.eact), R(q.eacts), W(q.dn), R(ql.ones), R(table_for(ql.dn_fmt)), R(q.ids)}, &pd, sizeof pd, dstride / 64, U, N);
         }
-        const bool shexp = ql.shexp_gate.valid();
-        if (shexp) record_swiglu(pass, l);
-        pb = {n, hc, U, 1u | (shexp ? 6u : 0u) | (grouped ? 8u : 0u)};
-        p.label("residual");
-        p.dispatch(dev_.pipeline("q4_combine"),
-                   {W(q.res), R(shexp ? a.a : dummy_), R(q.inj), R(q.dn), R(q.wts), R(shexp ? a.h.v : dummy_), R(shexp ? ql.shexp_gate : dummy_),
-                    R(grouped ? q.qof : dummy_)},
-                   &pb, sizeof pb, N);
+        if (shexp && !along) record_swiglu(pass, l);
+        normed = residual(ql, true, grouped, after);
     }
     if (no_logits) flush_sums(p);
     else {
         // The last mixer is the output norm; the logits of the last token.
-        q4_mix(pass, q.res.sub(4ull * (N - 1) * hcn, 4ull * hcn), 1, q.head, a.h_last, false);
+        q4_mix(pass, q.res.sub(4ull * (N - 1) * hcn, 4ull * hcn), 1, q.head, a.h_last, false, false);
         p.label("output");
         matmul(p, output_, a.h_last, a.logits, 1);
         flush_sums(p);

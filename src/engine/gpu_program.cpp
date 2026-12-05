@@ -274,12 +274,13 @@ void GpuModel::record_ffn(Pass &pass, Layer &l) {
     record_swiglu(pass, l);
 }
 
-void GpuModel::record_swiglu(Pass &pass, Layer &l) {
+void GpuModel::record_swiglu(Pass &pass, Layer &l, uint32_t stages, bool split) {
     Program &p = pass.p;
     const uint32_t N = pass.N;
     Act &a = act_;
     const bool halves = pass.halves;
     const uint64_t n16 = pass.n16;
+    const bool paired = !l.ffn_gu.chunks.empty(), fused = paired && N == 1 && !split;
     p.label("ffn.gate+up");
     // The activation adds up the products' partial results itself, and writes what the down
     // projection reads: half precision for the matrix-instruction kernels (whole tiles of
@@ -303,29 +304,33 @@ void GpuModel::record_swiglu(Pass &pass, Layer &l) {
                    (pc.n / 16 + 63) / 64);
         if (halves && !act_half) to_half(p, a.act, d_.n_ff, n16);
     };
-    if (l.ffn_gu.chunks.empty()) {
-        matmul(p, l.ffn_gate, a.h, a.g, N);
-        matmul(p, l.ffn_up, a.h, a.u, N);
-        activation(a.g, a.u, false);
-    } else if (N == 1) {
-        // Gate, up and the activation in one kernel.
-        const Matrix &m = l.ffn_gu;
-        uint32_t row0 = 0;
-        for (size_t c = 0; c < m.chunks.size(); c++) {
-            Buffer table = dummy_;
-            if (m.fmt->needs_table)
-                for (auto &t : tables_)
-                    if (t.first == m.fmt->type) table = t.second;
-            PcMatvecQ pc{m.n_in / m.fmt->sb_cols, m.stride(c), m.chunk_rows[c], row0, 0};
-            p.dispatch(dev_.pipeline(std::string("pair") + (m.fmt->kernel + 6), {}, wave_single()),
-                       {R(m.chunks[c]), R(a.h.v), R(a.h.s), W(a.act.v), R(dummy_), R(table), R(dummy_), W(a.act.s)}, &pc, sizeof pc,
-                       (m.chunk_rows[c] + 63) / 64);
-            row0 += m.chunk_rows[c];
-        }
-    } else {
-        matmul(p, l.ffn_gu, a.h, a.gu, N);
-        activation(a.gu, dummy_, true);
+    if (stages & 1u) {
+        if (!paired) {
+            matmul(p, l.ffn_gate, a.h, a.g, N);
+            matmul(p, l.ffn_up, a.h, a.u, N);
+        } else if (fused) {
+            // Gate, up and the activation in one kernel.
+            const Matrix &m = l.ffn_gu;
+            uint32_t row0 = 0;
+            for (size_t c = 0; c < m.chunks.size(); c++) {
+                Buffer table = dummy_;
+                if (m.fmt->needs_table)
+                    for (auto &t : tables_)
+                        if (t.first == m.fmt->type) table = t.second;
+                PcMatvecQ pc{m.n_in / m.fmt->sb_cols, m.stride(c), m.chunk_rows[c], row0, 0};
+                p.dispatch(dev_.pipeline(std::string("pair") + (m.fmt->kernel + 6), {}, wave_single()),
+                           {R(m.chunks[c]), R(a.h.v), R(a.h.s), W(a.act.v), R(dummy_), R(table), R(dummy_), W(a.act.s)}, &pc, sizeof pc,
+                           (m.chunk_rows[c] + 63) / 64);
+                row0 += m.chunk_rows[c];
+            }
+        } else matmul(p, l.ffn_gu, a.h, a.gu, N);
     }
+    if ((stages & 2u) && !fused) {
+        p.label("ffn.gate+up");
+        if (paired) activation(a.gu, dummy_, true);
+        else activation(a.g, a.u, false);
+    }
+    if (!(stages & 4u)) return;
     p.label("ffn.down");
     matmul(p, l.ffn_down, a.act, a.a, N);
 }

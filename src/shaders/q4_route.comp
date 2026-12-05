@@ -1,0 +1,27 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+// Qwen 4's expert routing, first step: the router's logits, a small product (n_expert x n single
+// precision weights, stored as [group of four columns][expert][4]). Workgroup (w, t) computes
+// segment w of the columns for token t, a lane per expert; q4_route_pick.comp adds the segments up
+// and chooses. (As one workgroup per token, ink_route.comp, the product ran on a single compute
+// unit, which is bound by its load instructions: 37 us of a 7900 XTX for 2 MB of weights, 40
+// times per token, a fifth of a generated token.)
+#include "common.glsl"
+layout(local_size_x = 256) in;
+layout(binding = 0) readonly buffer BX { vec4 x4[]; };        // [token][n]
+layout(binding = 1) readonly buffer BR { vec4 router[]; };    // [n / 4][n_expert]
+layout(binding = 2) writeonly buffer BP { float part[]; };    // [token][segment][256]
+layout(push_constant) uniform PC { uint n_expert; uint n; uint segs; } pc;   // n_expert <= 256
+void main() {
+    uint e = gl_LocalInvocationID.x, w = gl_WorkGroupID.x, t = gl_WorkGroupID.y;
+    uint nq = pc.n / 4u, q = w * nq / pc.segs, q1 = (w + 1u) * nq / pc.segs, xb = t * nq;
+    float a0 = 0.0, a1 = 0.0, a2 = 0.0, a3 = 0.0;
+    // 16 columns per step, a loop of known length inside: it is unrolled, and the loads of a step
+    // are then issued together and waited for once
+#define R4(q0) { a0 += dot(router[(q0) * pc.n_expert + e], x4[xb + (q0)]); a1 += dot(router[((q0) + 1u) * pc.n_expert + e], x4[xb + (q0) + 1u]); \
+            a2 += dot(router[((q0) + 2u) * pc.n_expert + e], x4[xb + (q0) + 2u]); a3 += dot(router[((q0) + 3u) * pc.n_expert + e], x4[xb + (q0) + 3u]); }
+    for (; q + 8u <= q1; q += 8u) { R4(q) R4(q + 4u) }
+    for (; q + 4u <= q1; q += 4u) R4(q)
+    for (; q < q1; q++) a0 += dot(router[q * pc.n_expert + e], x4[xb + q]);
+    part[(t * pc.segs + w) * 256u + e] = e < pc.n_expert ? (a0 + a1) + (a2 + a3) : 0.0;
+}
