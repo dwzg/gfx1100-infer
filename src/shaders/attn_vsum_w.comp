@@ -15,9 +15,20 @@ layout(constant_id = 1) const uint HPW = 1u;     // of them per workgroup, at mo
 // KV8: the 8-bit cache, whose rows are hd/4 words of four signed bytes and hd/64 words of two
 // half-precision scales per head. Its tiles are made in shared memory: lane l multiplies out 32
 // dimensions (the lower or the upper half of the workgroup's 64) of position l % 16 of the step.
+// GATHER (Qwen 4's sparse attention): a segment is not a page of positions but that many entries
+// of the list of positions the tile of queries attends to (q4_idx_union.comp), whose value rows
+// the lanes copy into shared memory to make the tiles; the weights have an element per entry.
+// pc.window is the room a tile's list has.
+#ifdef GATHER
+layout(binding = 6) readonly buffer BL { uint ulist[]; };     // [tile][pc.window]
+layout(binding = 7) readonly buffer BC { uint ucnt[]; };      // [tile]
+#endif
 #ifdef KV8
 layout(binding = 0) readonly buffer BVC { uint vc8[]; };      // [position][kv head][word]
 shared f16vec4 vbuf[16 * 16];      // [position][64 dimensions], four values per element
+#elif defined(GATHER)
+layout(binding = 0) readonly buffer BVC { uint vcw[]; };      // [position][kv head][hd], two half-precision values per word
+shared uvec2 vbuf[16 * 16];        // [position][64 dimensions], four values per element
 #else
 layout(binding = 0) readonly buffer BVC { float16_t vc[]; };  // [position][kv head][hd]
 #endif
@@ -35,12 +46,21 @@ void main() {
     uint sg = gl_WorkGroupID.y, kvh = x / (n_hg * n_dr), g0 = ((x / n_dr) % n_hg) * HPW, d0 = (x % n_dr) * 64u, lq0 = gl_WorkGroupID.z * 16u;
 #ifdef RING
     uint t0 = sg * pc.seg, t1 = min(row, t0 + pc.seg);   // the cache is a ring of `row` places, all with a weight (zero where they do not count)
+#elif defined(GATHER)
+    uint tile = (tq0 + lq0) / 16u, t0 = sg * pc.seg, t1 = lq0 < n_q ? min((ucnt[tile] + 15u) & ~15u, t0 + pc.seg) : 0u, psh = uint(findMSB(pc.seg));
 #else
     uint t0 = sg * pc.seg, t1 = min((ctl.pos + tq0 + n_q + 15u) & ~15u, t0 + pc.seg);   // the weights are valid (or zero) up to there
 #endif
-#ifdef KV8
-    uint pk = pc.hd / 4u + pc.hd / 64u, rv = pc.nkv * pk, c0 = pt[sg] * pc.seg - t0;         // cached row of position t is c0 + t (wraps, which is fine)
+#if defined(KV8) || defined(GATHER)
     uint lane = gl_LocalInvocationID.x, pp = lane & 15u, hf = lane >> 4;
+#endif
+#ifdef KV8
+    uint pk = pc.hd / 4u + pc.hd / 64u, rv = pc.nkv * pk;
+#ifndef GATHER
+    uint c0 = pt[sg] * pc.seg - t0;                                                            // cached row of position t is c0 + t (wraps, which is fine)
+#endif
+#elif defined(GATHER)
+    uint rv = pc.nkv * pc.hd;
 #else
 #ifdef RING
     uint rv = pc.nkv * pc.hd, vb = kvh * pc.hd + d0;                                           // place t's row starts at vb + t * rv
@@ -75,13 +95,29 @@ void main() {
         uint d = (t + row - lo % row) % row;
         if (pc.window != 0u && d >= run && d <= row - 16u) continue;
 #endif
+#ifdef GATHER
+        // lane l: the lower or the upper 32 of the workgroup's 64 dimensions of entry t + l % 16
+        uint p = ulist[tile * pc.window + t + pp];
+        if (p == 0xFFFFFFFFu) p = 0u;                                          // padding: its weight is zero
+        uint cr = (pt[p >> psh] << psh) | (p & ((1u << psh) - 1u));
+#elif defined(KV8)
+        uint cr = c0 + t + pp;
+#endif
 #ifdef KV8
-        uint rb = (c0 + t + pp) * rv + kvh * pk;
+        uint rb = cr * rv + kvh * pk;
         float bs = unpackHalf2x16(vc8[rb + pc.hd / 4u + (d0 >> 6)])[hf];
         for (uint k = 0u; k < 8u; k++) {
             int wv = int(vc8[rb + (d0 >> 2) + hf * 8u + k]);
             vbuf[pp * 16u + hf * 8u + k] = f16vec4(vec4(float(bitfieldExtract(wv, 0, 8)), float(bitfieldExtract(wv, 8, 8)), float(bitfieldExtract(wv, 16, 8)), float(wv >> 24)) * bs);
         }
+        barrier();
+        coopMatLoad(b0, vbuf, 0u, 16u, gl_CooperativeMatrixLayoutRowMajor);
+        coopMatLoad(b1, vbuf, 4u, 16u, gl_CooperativeMatrixLayoutRowMajor);
+        coopMatLoad(b2, vbuf, 8u, 16u, gl_CooperativeMatrixLayoutRowMajor);
+        coopMatLoad(b3, vbuf, 12u, 16u, gl_CooperativeMatrixLayoutRowMajor);
+#elif defined(GATHER)
+        uint wb = ((cr * rv + kvh * pc.hd + d0) >> 1) + hf * 16u;
+        for (uint k = 0u; k < 8u; k++) vbuf[pp * 16u + hf * 8u + k] = uvec2(vcw[wb + 2u * k], vcw[wb + 2u * k + 1u]);
         barrier();
         coopMatLoad(b0, vbuf, 0u, 16u, gl_CooperativeMatrixLayoutRowMajor);
         coopMatLoad(b1, vbuf, 4u, 16u, gl_CooperativeMatrixLayoutRowMajor);
@@ -95,7 +131,7 @@ void main() {
 #endif
         LDA(a0, 0u) LDA(a1, 1u) LDA(a2, 2u) LDA(a3, 3u)
         MUL(a0, 0u) MUL(a1, 1u) MUL(a2, 2u) MUL(a3, 3u)
-#ifdef KV8
+#if defined(KV8) || defined(GATHER)
         barrier();
 #endif
     }

@@ -25,7 +25,8 @@ layout(push_constant) uniform PC { uint hd; uint nh; uint seg; uint flags; uint 
 
 void main() {
     uint h = gl_WorkGroupID.x, lq = gl_WorkGroupID.y, tq = TQ0 + lq, d = gl_LocalInvocationID.x;
-    uint n_seg = pc.n_seg != 0u ? pc.n_seg : (ctl.pos + tq) / pc.seg + 1u, o = (tq * pc.nh + h) * pc.hd + d;
+    // flags 2 (with the sub-batches): as many segments as the sub-batch's partial sums have
+    uint n_seg = (pc.flags & 2u) != 0u ? PST / (pc.nh * pc.hd) : pc.n_seg != 0u ? pc.n_seg : (ctl.pos + tq) / pc.seg + 1u, o = (tq * pc.nh + h) * pc.hd + d;
     float acc = 0.0;
     for (uint sg = 0u; sg < n_seg; sg++) acc += part[lq * PST + (sg * pc.nh + h) * pc.hd + d];
     acc *= z[tq * pc.nh + h];

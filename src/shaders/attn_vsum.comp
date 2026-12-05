@@ -28,7 +28,23 @@ layout(binding = 3) writeonly buffer BP { float part[]; };  // [segment][query h
 #ifndef RING
 layout(binding = 4) readonly buffer BPT { uint pt[]; };     // page of the cache for each segment (a segment is one page)
 #endif
+// GATHER (Qwen 4's sparse attention): a segment is not a page of positions but `seg` entries of
+// the query's list of positions (q4_idx_union.comp), and the weights have an element per entry;
+// pc.n_ctx is the room of a list.
+#ifdef GATHER
+layout(binding = 5) readonly buffer BL { uint ulist[]; };   // [query][n_ctx]
+layout(binding = 6) readonly buffer BC { uint ucnt[]; };    // [query]
+layout(push_constant) uniform PC { uint hd; uint nh; uint nkv; uint n_ctx; uint seg; uint part_stride; uint tq0; uint page_shift; } pc;
+uint g_ul;
+uint row_of(uint e) {
+    uint p = ulist[g_ul + e];
+    return (pt[p >> pc.page_shift] << pc.page_shift) | (p & ((1u << pc.page_shift) - 1u));
+}
+#define CROW(e) row_of(e)
+#else
 layout(push_constant) uniform PC { uint hd; uint nh; uint nkv; uint n_ctx; uint seg; uint part_stride; uint tq0; } pc;
+#define CROW(e) (c0 + (e))
+#endif
 #ifdef KV8
 #define VPW 4u       // values per word
 #else
@@ -51,6 +67,9 @@ void main() {
 #ifdef RING
     // The cache is a ring of n_ctx places; weights of places outside the window are zero.
     uint t0 = sg * pc.seg, t1 = min(pc.n_ctx, t0 + pc.seg), sb = (lq * pc.nh + kvh * G) * pc.n_ctx, c0 = 0u;
+#elif defined(GATHER)
+    uint t0 = sg * pc.seg, t1 = min(ucnt[tq], t0 + pc.seg), sb = (lq * pc.nh + kvh * G) * pc.n_ctx;
+    g_ul = tq * pc.n_ctx;
 #else
     uint t0 = sg * pc.seg, t1 = min(ctl.pos + tq + 1u, t0 + pc.seg), sb = (lq * pc.nh + kvh * G) * pc.n_ctx;
     uint c0 = pt[sg] * pc.seg - t0;   // cached row of position t is c0 + t (wraps, which is fine)
@@ -64,7 +83,7 @@ void main() {
     for (uint t = t0; t < t1; t += NP) {
         int wv[NP]; uint ws[NP]; vec4 p[G * NV];
         for (uint k = 0u; k < NP; k++) {
-            uint rb = (c0 + min(t + k, t1 - 1u)) * rv + kvh * pk;
+            uint rb = CROW(min(t + k, t1 - 1u)) * rv + kvh * pk;
             wv[k] = int(vc[rb + w]);
             ws[k] = vc[rb + pc.hd / 4u + (w >> 4)];
         }
@@ -84,7 +103,7 @@ void main() {
     uint pk = pc.hd / 2u, rv = pc.nkv * pk;
     for (uint t = t0; t < t1; t += NP) {
         uint wv[NP]; vec4 p[G * NV];
-        for (uint k = 0u; k < NP; k++) wv[k] = vc[(c0 + min(t + k, t1 - 1u)) * rv + kvh * pk + w];
+        for (uint k = 0u; k < NP; k++) wv[k] = vc[CROW(min(t + k, t1 - 1u)) * rv + kvh * pk + w];
         for (uint g = 0u; g < G; g++)
             for (uint j = 0u; j < NV; j++)   // past the end the buffer holds anything, so select rather than multiply
                 p[g * NV + j] = mix(vec4(0.0), sc[(sb + g * pc.n_ctx + t + 4u * j) >> 2], lessThan(uvec4(t + 4u * j) + uvec4(0u, 1u, 2u, 3u), uvec4(t1)));

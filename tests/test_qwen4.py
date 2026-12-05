@@ -522,8 +522,12 @@ def check_gpu(gfxi, work):
         # random weights leave some of them near a tie (a block chosen by a margin of 2e-4), and
         # which way such a tie falls depends on the kernels' rounding.
         "GPU engine against the reference, in batches": ["compare", path, "-p", text, "-n", "6", "--tol", "1e-3", "--batch", "16", "--follow"],
-        # one batch of the whole prompt: on a card with the matrix instructions, their kernels (the weights', the experts', the attention's with its mask)
+        # one batch of the whole prompt: on a card with the matrix instructions, their kernels (the weights', the experts', and the
+        # attention's, which score the positions a tile of queries chose between them); then with the attention scoring every position
+        # and masking, as it does on the real model while a context is no longer than three times the indexer's budget
         "GPU engine against the reference, one large batch": ["compare", path, "-p", text, "-n", "6", "--tol", "1e-3", "--batch", "128", "--follow"],
+        "GPU engine against the reference, one large batch, every position scored": (
+            ["compare", path, "-p", text, "-n", "6", "--tol", "1e-3", "--batch", "128", "--follow"], {"GFX_Q4_NO_GATHER": "1"}),
         "GPU engine against the reference, one token at a time": ["compare", path, "-p", text, "-n", "6", "--tol", "1e-3", "--batch", "1", "--follow"],
         "GPU engine against the reference, 8-bit cache": ["compare", path, "-p", text, "-n", "6", "--tol", "3e-3", "--kv8", "--follow"],
         "GPU engine against the reference, the prompt as guesses": ["compare", path, "-p", text, "-n", "2", "--tol", "1e-3", "--follow", "--guess"],
@@ -531,7 +535,8 @@ def check_gpu(gfxi, work):
         "conversation cache (continuing, branching, returning)": ["test-context", path],
     }
     for what, cmd in runs.items():
-        r = subprocess.run([gfxi] + cmd, capture_output=True, text=True)
+        cmd, env = cmd if isinstance(cmd, tuple) else (cmd, {})
+        r = subprocess.run([gfxi] + cmd, capture_output=True, text=True, env={**os.environ, **env})
         ok = r.returncode == 0
         failed += not ok
         print(f"{'ok  ' if ok else 'FAIL'} {what}: {(r.stdout.strip().splitlines() or [r.stderr.strip()])[-1]}")

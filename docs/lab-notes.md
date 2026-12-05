@@ -32,6 +32,8 @@ the current ones are in [Performance](performance.md) and in the last notes.
 22. [Inkling prompts on the matrix instructions, in batches of 2,048](#item-22)
 23. [Small batches again: what they wait for is load instructions](#item-23)
 24. [A table of sixteen levels is a polynomial](#item-24)
+25. [Qwen 4 on the card: a token is 750 small steps](#item-25)
+26. [Qwen 4's sparse attention, computed over what it chose](#item-26)
 
 Two rules that apply to every measurement here are [at the end](#rules).
 
@@ -923,6 +925,108 @@ models' outputs; one prompt of Qwen 3.8 had 1,267 tokens instead of 1,256. The c
 was detected by the template speaking of a "Reasoning effort", which Qwen 3.8's template does
 too, so Qwen 3.8 got Qwen 4's system turn. It is detected by the level being a variable in
 the template now, with a unit test on both.
+
+<a id="item-26"></a>
+
+## 26. Qwen 4's sparse attention, computed over what it chose
+
+[Item 25](#item-25) left attention as the cost of depth: the indexer chooses 2,048 positions
+for a query, and the kernels still scored all 30,000 and summed all their values, for the
+softmax between them to drop the rest. 30,000 tokens in, that was 88 of the 220 ms of a
+512-token batch and 1.2 of the 2 ms a generated token cost more than at the start.
+
+**One query** is the simple case: the kernel that chooses the blocks also writes the
+positions as a list (the members of the 512 blocks, then the few positions after the
+query's last whole block), and the score, softmax and value-sum kernels take entry *i* of
+the list where they took position *i* (`_g`). Rows are 2,112 long whatever the depth.
+
+**A batch on the matrix instructions** is not, because those kernels share their keys and
+values among 16 queries: a tile of keys is multiplied with 16 queries at once, so a position
+is either scored for all 16 or for none. What the queries of a tile have in common decides
+whether that is worth anything, and `gfxi bench --blocks` counts it. On 30,208 tokens of
+text, in the last batch:
+| Blocks, of 7,552 | |
+|---|---|
+| chosen by one query | 512 |
+| chosen by the 16 queries of a tile between them | 1,711 to 2,286, about 1,900 |
+| the same in groups of 8 blocks (what skipping whole workgroups of 32 positions would need) | 505 to 714 of 944 groups |
+| chosen by the 512 queries of the batch | 6,291 to 6,795 |
+Neighbouring queries choose alike, but not the same: a tile needs a quarter of the context.
+So there is a list per tile (`q4_idx_union`, the union of the 16 choices from their bit
+masks), the lanes of the score kernel fetch their keys by it and those of the value-sum
+kernel copy the value rows into shared memory by it, and the softmax, which already masked
+by query, masks within the list. Skipping workgroups without a list would have saved a
+third of the work; a list per query would have computed every key tile for one query
+instead of 16.
+
+The lists' lengths are known on the card only, and the host decides how many queries are
+scored at once from the length of a score row. That decision moved to the card for these
+passes (`q4_attn_plan`: the sub-batches and the workgroup counts of the four kernels, from
+the longest list of the batch); the pass is recorded with as many sub-batches as rows of
+whole length would need, 32 for a batch of 512 at 30,000 tokens, and those the shorter rows
+leave without queries are dispatched with no workgroups.
+
+**The choice of blocks was the largest cost of depth after that**, 0.89 ms of a token's
+1.2. It finds the 512th largest of 7,500 scores by their bits, eight bits per pass, and in
+each pass one lane walked the 256 counts to find the bin; then every lane added up the
+counts of all lanes before it to know its rank among equal scores. Both are sums over a
+shared array of 256, and both are two levels now: 16 lanes add up groups of 16, and every
+lane gets what it needs from 30 values. The scores are loaded eight at a time, their loads
+issued together ([item 8](#item-8)). 88 us per query and layer became 49, with the list
+written; for a batch of 512, 3.6 ms became 1.5. The logits of a 30,000-token text are
+bit-identical with the old kernel.
+
+**Lists per tile do not pay in a short context.** At 5,120 tokens a tile chooses 910 of
+1,280 blocks between its queries, and the kernels that go by a list are the slower ones per
+position: a 5,476-token text in a context of 8,192 was 1% behind (3,856 against 3,884
+tok/s in batches of 512). In a context of 32,768, which has room for more queries at once,
+it was level at 4,500 tokens and ahead from 6,800 on. Batches use the lists once the
+context is longer than three budgets, 6,144 positions, and mask until then. One query
+always goes by its list: 6.27 against 6.54 ms per token at 2,600 tokens.
+
+| `UD-Q4_K_S` (`UD-IQ2_XXS`) | before | now | llama.cpp |
+|---|---|---|---|
+| Generation, 30,000 tokens in | 128.9 tok/s (133.1) | 153.8 (159.6) | 115.6 |
+| Generation at the start | 172.7 (178.0) | 173.0 (178.1) | 126.9 (152.4) |
+| Prompt, a batch of 512 at 30,000 | 2,598 | 3,941 | |
+| Prompt of 30,000 benchmark tokens, batches of 512 / 1,024 | 3,358 (3,340) / 3,517 | 3,711 (3,733) / 3,980 | 2,812 |
+| Prompt, 30,663 tokens of text, batches of 512 / 1,024 | 3,126 / not measured | 3,637 / 4,029 | |
+A token at 30,000 costs 0.72 ms more than at the start now, 0.49 of it the choice of
+blocks. In a batch there the four attention kernels are 8 ms of 130 (88 before), and the
+indexer's scores, 512 queries against 7,500 block keys in single precision with a lane per
+block, are 7.
+
+**What "the same result" means that deep.** Two runs of the 30,663-token text that differ
+in anything, the batch size or which attention kernels ran, end with logits 7e-2 to 9e-2
+apart (the lists against the mask 7.2e-2; the mask against the one-position-per-lane
+kernels 8.2e-2; the mask in batches of 512 against 1,024, 7.9e-2), the top token the same:
+30,000 tokens of experts and blocks chosen by margins that rounding decides
+([item 21](#item-21)). So the check is the reference following the device's choices
+(`--follow`), which is slow that deep: 7,277 tokens of text in batches of 512 (half an
+hour of the reference), 1.0e-3 to 2.9e-3 in every step after the first; single tokens to
+2,815 positions, 3.3e-3 where the lists are in use; the 8-bit cache 9.2e-3. Guessed tokens
+against a batch and against single tokens at position 2,300 on the device: 6e-6 to 8e-6.
+
+**And one token where half precision shows.** The first step of that comparison failed:
+4.7e-2 after token 511 of this file's own text, the top token the same, and 3.1e-2 and
+3.7e-2 for two tokens generated from there, in a pass that chooses no blocks and uses no
+list. The batches after it are at 1e-3 to 3e-3 again, so it is that place in the text and
+not the state. The commit before this work gives the same figure to the last digit. It is
+the half precision of the batch kernels, at a token that is sensitive to it:
+| The first 512 tokens, then two generated | error after token 511 |
+|---|---|
+| one batch of 512 | 4.7e-2 |
+| batches of 256 / 128 | 3.4e-2 / 1.7e-2 |
+| one batch, attention not on the matrix instructions (`GFX_NO_ATTN_WMMA=1`) | 7.3e-3 |
+| one batch, experts not on them (`GFX_Q4_NO_XW=1`) | 1.5e-2 |
+| one batch, nothing on them (`GFX_NO_WMMA=1`) | 3.2e-3 |
+| token by token | 3.0e-3 |
+[Item 25](#item-25) had found 1e-2 at most, on another text. The queries and the softmax
+weights of the batched attention are half precision, and so are the experts' inputs; which
+of them this token needs more of was not looked for. Open ([roadmap](roadmap.md)).
+`gfxi compare` has `--ctx` since, to repeat the first batches of a long comparison with
+the buffers of the long one. (A test file cut to 1,750 bytes for the same purpose had 495
+tokens, and so did not contain the token.)
 
 <a id="rules"></a>
 

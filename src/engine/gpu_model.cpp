@@ -316,7 +316,7 @@ void GpuModel::eval_batch(const int32_t *tokens, int n, bool all_logits, bool no
         fprintf(stderr, "[batch of %d at position %u]\n", n, pos0);
         fflush(stderr);
     }
-    program(n, all_logits, attn_subs, no_logits, q4_ && q4_dense(pos0, n)).run();
+    program(n, all_logits, attn_subs, no_logits, q4_ && q4_dense(pos0, n), q4_ && q4_wide(pos0, n)).run();
     seqs_[active_].len += n;
     if (q4_) seqs_[active_].toks.insert(seqs_[active_].toks.end(), tokens, tokens + n);
 }

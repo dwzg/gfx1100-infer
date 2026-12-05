@@ -471,6 +471,20 @@ GpuModel::GpuModel(Device &dev, const GGUF &g, const Qwen4Desc &desc, int n_ctx,
         mask_sel_ = q.sel;
         mask_stride_ = q.sel_stride;
         mask_kpool_ = q.kp;
+        if (!env(Env::Q4_NO_GATHER)) {
+            // A query attends to its budget of blocks and the positions after its last whole
+            // block; a tile of 16 queries to at most 16 budgets, and to no more than the context.
+            const uint64_t tiles = (B + k_attn_tile - 1) / k_attn_tile, budget = (uint64_t)(D.idx_top_k / q.kp) * q.kp,
+                           ctx64 = ((uint64_t)n_ctx_ + 63) / 64 * 64;
+            gather_cap1_ = (uint32_t)std::min((budget + q.kp + 1 + 63) / 64 * 64, ctx64);
+            if (attn_wmma_) gather_cap_ = (uint32_t)std::min((k_attn_tile * budget + q.kp + k_attn_tile + 63) / 64 * 64, ctx64);
+            // as many segments of a query's list as the partial sums have room for, of at least a wave
+            for (gather_seg_ = 64; (gather_cap1_ + gather_seg_ - 1) / gather_seg_ > std::min<uint32_t>((uint32_t)n_ctx_ / page_, 32);) gather_seg_ *= 2;
+            gather_list_ = dev_.alloc(4ull * std::max(tiles * gather_cap_, B * gather_cap1_));
+            gather_cnt_ = dev_.alloc(4ull * B);
+            gather_sub_ = dev_.alloc(16ull * batch_cap_);
+            gather_ind_ = dev_.alloc(64ull * batch_cap_);
+        }
     }
     if (D.ple_layer >= 0) {
         const uint64_t E = (uint64_t)D.ple_heads() * D.ple_head_dim;
@@ -575,6 +589,16 @@ std::vector<const GpuModel::Matrix *> GpuModel::q4_matrices() const {
 bool GpuModel::q4_dense(uint32_t pos0, int n) const {
     const Q4 &q = *q4_;
     return q.kp && !env(Env::Q4_NO_DENSE) && (pos0 + (uint32_t)n) / q.kp <= (uint32_t)q.d.idx_top_k / q.kp;
+}
+
+// Lists of positions per tile of 16 queries pay once the context is several budgets long: up to
+// three, the queries of a tile choose most of it between them (910 of 1,280 blocks at 5,120
+// tokens of text, 1,900 of 7,552 at 30,000), and the kernels that go by a list are the slower ones
+// per position (a 5,476-token text in a context of 8,192: 1% behind; level in a larger context,
+// which has room for more queries at once, and ahead from 6,800 tokens on).
+bool GpuModel::q4_wide(uint32_t pos0, int n) const {
+    const Q4 &q = *q4_;
+    return gather_cap_ != 0 && n >= (int)wmma_min_ && !q4_dense(pos0, n) && (uint64_t)pos0 + n <= 3ull * (q.d.idx_top_k / q.kp) * q.kp;
 }
 
 // The host's part of a batch: the n-gram rows of each token, decoded, and the rotations from
@@ -695,10 +719,11 @@ void GpuModel::q4_guess_replay(Program &p, int kept) {
 }
 
 // The forward pass of a Qwen 4 model for N tokens.
-void GpuModel::record_qwen4(Program &p, uint32_t N, bool all_logits, uint32_t attn_subs, bool no_logits, bool dense) {
+void GpuModel::record_qwen4(Program &p, uint32_t N, bool all_logits, uint32_t attn_subs, bool no_logits, bool dense, bool wide) {
     Q4 &q = *q4_;
     const Qwen4Desc &D = q.d;
     Pass pass{p, N, all_logits, attn_subs, wmma_ && !wmma_ok_.empty() && N >= wmma_min_, (N + k_wmma_tile - 1) / k_wmma_tile * k_wmma_tile, dense};
+    pass.wide = wide;
     Act &a = act_;
     const uint32_t n = d_.n_embd, hc = D.n_stream, U = D.n_expert_used, ne = D.n_expert, hcn = n * hc;
     // Every stream starts as the token's embedding.
@@ -786,8 +811,11 @@ void GpuModel::record_qwen4(Program &p, uint32_t N, bool all_logits, uint32_t at
                 struct {
                     uint32_t heads, d, kp, n_top, rope_dim, page_shift, scr_stride, sel_stride;
                     float eps, scale;
-                } ps{(uint32_t)D.idx_heads, (uint32_t)D.idx_dim, ql.kp,       (uint32_t)D.idx_top_k / ql.kp,     (uint32_t)D.rope_dim, page_shift_,
-                     q.scr_stride,          q.sel_stride,        d_.norm_eps, 1.0f / std::sqrt((float)D.idx_dim)};
+                    uint32_t ucap;
+                } ps{(uint32_t)D.idx_heads, (uint32_t)D.idx_dim, ql.kp,       (uint32_t)D.idx_top_k / ql.kp,      (uint32_t)D.rope_dim, page_shift_,
+                     q.scr_stride,          q.sel_stride,        d_.norm_eps, 1.0f / std::sqrt((float)D.idx_dim), gather_cap1_};
+                // The attention kernels that take a list of positions per query (one token, small batches) get it from the selection.
+                pass.lists = !dense && q.idx_split && gather_cap1_ != 0 && !(attn_wmma_ && N >= wmma_min_);
                 if (dense) {
                     // nothing to choose: every query of the batch attends to all it sees
                 } else if (q.idx_split) {
@@ -803,7 +831,9 @@ void GpuModel::record_qwen4(Program &p, uint32_t N, bool all_logits, uint32_t at
                     } pc{ps.kp, ps.n_top, ps.page_shift, ps.scr_stride, ps.scale};
                     p.dispatch_indirect(dev_.pipeline("q4_idx_score", {ps.heads, ps.d}), {R(ctl_), R(q.iq), R(ql.pooled), R(pt_), W(q.scr)}, &pc, sizeof pc,
                                         q.idx_ind.sub(0, 12));
-                    p.dispatch(dev_.pipeline("q4_idx_pick"), {R(ctl_), R(q.scr), W(q.sel)}, &ps, sizeof ps, N);
+                    if (pass.lists)
+                        p.dispatch(dev_.pipeline("q4_idx_pick_l"), {R(ctl_), R(q.scr), W(q.sel), W(gather_list_), W(gather_cnt_)}, &ps, sizeof ps, N);
+                    else p.dispatch(dev_.pipeline("q4_idx_pick"), {R(ctl_), R(q.scr), W(q.sel)}, &ps, sizeof ps, N);
                 } else {
                     matmul(p, ql.idx_q, a.h, q.iq, N);
                     p.dispatch(dev_.pipeline("q4_idx_select"), {R(ctl_), R(q.iq), R(ql.idx_q_norm), R(q.rot), R(ql.pooled), R(pt_), W(q.scr), W(q.sel)}, &ps,

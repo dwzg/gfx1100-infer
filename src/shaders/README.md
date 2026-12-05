@@ -42,12 +42,12 @@ quantiser), and, for `matvec_q.comp`, `matvec_acc.glsl` and `matvec_formats.glsl
 | File | Kernels | |
 |---|---|---|
 | `attn_prep.comp` | `attn_prep`, `attn_prep_kv8` | Normalises and rotates queries and keys, writes keys and values into the cache |
-| `attn_score.comp` | `attn_score`, `attn_score1`, each also `_kv8` | Scores of each query against the cached positions; `1`: a single query through the scalar path |
-| `attn_soft.comp` | `attn_soft`, `attn_soft_h`, `attn_soft_hm`, `attn_soft_mask`; `ink_soft`, `ink_soft_h`, `ink_wsoft` | Softmax over a query head's scores; `_h`: half-precision output for the matrix instructions; `_mask`: only the positions Qwen 4's indexer chose; `_hm`: both, for its batches on the matrix instructions; `ink_`: with Inkling's sink (and position bias), `w`: a sliding window |
-| `attn_vsum.comp` | `attn_vsum`, `attn_vsum1`, `ink_wvsum`, `ink_wvsum1`, each also `_kv8` | Weighted sum of cached values, a page of positions per workgroup |
+| `attn_score.comp` | `attn_score`, `attn_score1`, each also `_g` and `_kv8` | Scores of each query against the cached positions; `1`: a single query through the scalar path; `_g`: against the positions of the query's list only (Qwen 4's sparse attention) |
+| `attn_soft.comp` | `attn_soft`, `attn_soft_h`, `attn_soft_hm`, `attn_soft_mask`, `attn_soft_g`, `attn_soft_hg`; `ink_soft`, `ink_soft_h`, `ink_wsoft` | Softmax over a query head's scores; `_h`: half-precision output for the matrix instructions; `_mask`: only the positions Qwen 4's indexer chose; `_hm`: both, for its batches on the matrix instructions; `_g`, `_hg`: the same two over rows that have an element per entry of a list of positions; `ink_`: with Inkling's sink (and position bias), `w`: a sliding window |
+| `attn_vsum.comp` | `attn_vsum`, `attn_vsum1`, `ink_wvsum`, `ink_wvsum1`, each also `_kv8`; `attn_vsum_g`, `attn_vsum1_g` | Weighted sum of cached values, a page of positions per workgroup; `_g`: a segment of the query's list |
 | `attn_combine.comp` | `attn_combine`, `attn_combine_h` | Adds the pages' partial sums, applies the gate |
-| `attn_score_w.comp` | `attn_score_w`, `_kv8`, `_ring` | Scores of a batch of queries on the matrix instructions; `_ring`: a sliding-window cache |
-| `attn_vsum_w.comp` | `attn_vsum_w`, `_kv8`, `_ring` | Value sums of a batch on the matrix instructions |
+| `attn_score_w.comp` | `attn_score_w`, `_kv8`, `_ring`; `attn_score_wg`, `_kv8` | Scores of a batch of queries on the matrix instructions; `_ring`: a sliding-window cache; `_wg`: against the positions a tile of 16 queries attends to between them (Qwen 4's sparse attention) |
+| `attn_vsum_w.comp` | `attn_vsum_w`, `_kv8`, `_ring`; `attn_vsum_wg`, `_kv8` | Value sums of a batch on the matrix instructions; `_wg`: over a tile's list of positions |
 
 ## Delta-net layers
 
@@ -90,7 +90,8 @@ quantiser), and, for `matvec_q.comp`, `matvec_acc.glsl` and `matvec_formats.glsl
 | `q4_ple_conv.comp` | `q4_ple_conv` | n-gram embedding: the dilated causal convolution into the streams, and its history |
 | `q4_idx_pool.comp` | `q4_idx_pool` | Sparse attention: the indexer's keys into their cache, and the key of each completed block |
 | `q4_idx_query.comp`, `q4_idx_score.comp` | `q4_idx_query`, `q4_idx_score` | Sparse attention: the indexer's query normalised and rotated; the score of every block the query sees, one lane per block, as many workgroups as the context has blocks |
-| `q4_idx_select.comp` | `q4_idx_pick`; `q4_idx_select` | Sparse attention: chooses the best blocks for a query (a top-k by the scores' bits); `q4_idx_select`: scores them too, in the one workgroup (`GFX_Q4_IDX_OLD=1`) |
+| `q4_idx_select.comp` | `q4_idx_pick`, `q4_idx_pick_l`; `q4_idx_select` | Sparse attention: chooses the best blocks for a query (a top-k by the scores' bits); `_l`: and writes the positions it attends to as a list; `q4_idx_select`: scores them too, in the one workgroup (`GFX_Q4_IDX_OLD=1`) |
+| `q4_idx_union.comp`, `q4_attn_plan.comp` | `q4_idx_union`, `q4_attn_plan` | Sparse attention: the list of positions a tile of 16 queries attends to between them (or one query, where the selection did not write it); the sub-batches of the matrix-instruction attention kernels, whose rows are as long as the longest list (`GFX_Q4_NO_GATHER=1`: every position, masked) |
 
 ## Measurement
 

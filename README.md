@@ -37,11 +37,11 @@ prompts, and level at batches of 2 to 8 tokens:
 | Load, file in the page cache | 3.2 s | 4.0 s |
 | **Qwen 4 35B-A3B** (`UD-Q4_K_S`, 20.3 GiB of weights) | | |
 | Generation | 173 | 127 |
-| Generation, 30,000 tokens in | 129 | 116 |
-| Prompt, a 5,476-token text, batches of 512 (the default of both) | 3,911 | 3,444 |
+| Generation, 30,000 tokens in | 154 | 116 |
+| Prompt, a 5,476-token text, batches of 512 (the default of both) | 3,884 | 3,444 |
 | The same, each engine at its best batch size | 4,278 (batches of 1,024) | 4,194 (batches of 2,048) |
-| Prompt of 30,000 tokens | 3,358 | 2,812 |
-| Generation where the reply copies from the context (rewriting a file) | 634 with lookup, 154 without, the same text | not measured |
+| Prompt of 30,000 tokens | 3,711 | 2,812 |
+| Generation where the reply copies from the context (rewriting a file) | 639 with lookup, 156 without, the same text | not measured |
 
 llama.cpp is build b12930 (b13004 for Qwen 4, which older builds do not load), except the load of the first model (b11541). All rows, how they were measured, and the ones at other batch sizes and depths are
 in [Performance](docs/performance.md).

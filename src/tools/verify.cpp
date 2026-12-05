@@ -44,14 +44,14 @@ using namespace gfx;
 int cmd_compare(int argc, char **argv) {
     if (argc < 1) {
         fprintf(stderr, "usage: gfxi compare <model.gguf> [-p prompt] [-n extra tokens] [--device name] [--tol T] [--kv8] [--skip N] [--batch N] "
-                        "[--all-experts] [--follow [--guess]] [--limit N]\n");
+                        "[--all-experts] [--follow [--guess]] [--limit N] [--ctx N]\n");
         return 2;
     }
     std::string prompt = "The quick brown fox jumps over the lazy dog. In 1969, humans first", device;
     int n_extra = 8;
     double tol = 0.05;
     bool fp16 = false, kv8 = false, all_experts = false, follow = false, guess = false;
-    int skip = 0, limit = 0, batch = GpuModel::k_default_batch;
+    int skip = 0, limit = 0, ctx = 0, batch = GpuModel::k_default_batch;
     for (int i = 1; i < argc; i++) {
         std::string a = argv[i];
         auto next = [&]() -> const char * {
@@ -66,6 +66,7 @@ int cmd_compare(int argc, char **argv) {
         else if (a == "--kv8") kv8 = true;
         else if (a == "--skip") skip = atoi(next());   // start at this position, over an all-zero cache
         else if (a == "--limit") limit = atoi(next());   // only the first N tokens of the prompt
+        else if (a == "--ctx") ctx = atoi(next());       // a context of at least N positions (buffers and sub-batches as in a longer run)
         else if (a == "--batch") batch = atoi(next());
         else if (a == "--all-experts") all_experts = true;   // Inkling: upload every expert, not only those the reference picked
         else if (a == "--follow") follow = true;             // Inkling, Qwen 4: the reference takes the experts the device chose
@@ -249,7 +250,7 @@ int cmd_compare(int argc, char **argv) {
     Tokenizer tok(g);
     std::vector<int32_t> ids = tok.encode(prompt, true, true);
     if (limit > 0 && ids.size() > (size_t)limit) ids.resize(limit);
-    int n_ctx = skip + (int)ids.size() + n_extra + 1;
+    int n_ctx = std::max(ctx, skip + (int)ids.size() + n_extra + 1);
     Device dev(device);
     std::unique_ptr<GpuModel> gpu_ptr = qwen4 ? std::make_unique<GpuModel>(dev, g, qdesc, n_ctx, kv8, 256ull << 20, batch)
                                               : std::make_unique<GpuModel>(dev, g, desc, n_ctx, fp16, kv8, 256ull << 20, batch);

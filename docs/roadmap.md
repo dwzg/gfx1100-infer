@@ -5,13 +5,15 @@ What is open, roughly in the order it would be taken up.
 1. Qwen 4 (Qwen4-35B-A3B, December 2026) runs on the card, with guessed tokens and prompt
    batches on the matrix instructions ([item 25](lab-notes.md#item-25),
    [performance](performance.md#qwen-4)). What is open there:
-   - Sparse attention is computed densely: the indexer chooses 2,048 positions per query and
-     the softmax drops the rest, but scores and value sums run over the whole context. At
-     30,000 tokens that is 40% of a prompt batch (2,598 tok/s against 4,464 at the start)
-     and most of the 2 ms a generated token costs more there. Scores and sums over the chosen
-     blocks only would make both independent of the depth; the queries of a batch choose
-     different blocks, so the matrix-instruction kernels, which share the keys among 16
-     queries, do not take it as they are.
+   - Deep in a context, what depth still costs is the indexer
+     ([item 26](lab-notes.md#item-26)): for a batch its scores, 512 queries against 7,500
+     block keys at 30,000 tokens in single precision, a lane per block (7 ms of a 130 ms
+     batch); for a token the choice of blocks (0.49 of the 0.72 ms it costs more there).
+     The scores are a matrix product and would go on the matrix instructions, but
+     half-precision scores choose other blocks where the margins are narrow. The threshold
+     from which a batch's attention goes by lists per tile of queries (three budgets of
+     context) was measured at two context sizes only, and the sub-batches that the lists
+     make unnecessary are still dispatched, empty.
    - Prompts at the start of a context, a batch of 1,024: the experts are 38% (an expert
      with few pairs still costs a whole reading of its weights; sorting the pairs and the
      router's product, which reads the router once per token, are 10% together), the
@@ -22,10 +24,13 @@ What is open, roughly in the order it would be taken up.
    - Attention on the matrix instructions costs this model precision: 5e-3 to 1e-2 against
      the reference 2,800 tokens deep where the one-position-per-lane kernels give 1e-3 to
      3e-3 (`GFX_NO_ATTN_WMMA=1`). The queries and the weights are half precision there.
+     At one token of another text, 512 tokens in, a batch is 4.7e-2 off (top token the
+     same) where single tokens are 3.0e-3; attention and the experts' kernels both
+     contribute ([item 26](lab-notes.md#item-26)). To find: which half-precision operand it
+     is, and what a second product for the low part of the queries would cost.
    - The first prompt after a cold start reads its n-gram rows from the disk (1,776 tok/s
      instead of 4,460).
-   - Not measured: text beyond 5,476 tokens (the long prompts are benchmark tokens), the
-     other quantisations (`gfxi plan` only), the model behind `gfxi serve` with Claude Code.
+   - Not measured: the other quantisations (`gfxi plan` only), the model behind `gfxi serve` with Claude Code.
      Not implemented: the multi-token-prediction block.
 2. The wave-64 probe of [item 12](lab-notes.md#item-12) on the multi-query attention kernels of [item 16](lab-notes.md#item-16), now
    that the card stays at stock: they are faster in waves of 64 or with scalar loads and are

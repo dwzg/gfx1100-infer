@@ -62,7 +62,8 @@ the right thing on the card, or how fast. For that:
    `--skip N`; for Inkling with `--follow`, because a mixture of experts cannot be compared
    otherwise ([lab notes, item 20](lab-notes.md#item-20)), and so for Qwen 4, whose reference then
    also takes the device's choice of attention blocks ([item 25](lab-notes.md#item-25)). `--follow --guess`
-   feeds the prompt as guesses, every other one wrong somewhere; `--limit N` cuts it to N tokens.
+   feeds the prompt as guesses, every other one wrong somewhere; `--limit N` cuts it to N tokens, and `--ctx N` gives the
+   engine a context of at least N, to repeat the start of a long comparison with its buffers.
    Qwen 4's CPU reference is compared with llama.cpp by `tests/compare_llamacpp.py`.
 3. **Against itself**: `gfxi test-repeat` (the same batch several times must give the same
    bits, and prints a checksum of the logits), `gfxi test-guess` (with `-p <text> --at N`: the tokens from position N as a batch, as a guess and
