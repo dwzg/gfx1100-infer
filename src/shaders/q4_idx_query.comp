@@ -1,0 +1,35 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+// Qwen 4's sparse attention, the indexer's queries (see Qwen4Ref::attention): each head of a
+// query that sees more whole blocks of kp positions than its budget of n_top is normalised and
+// rotated to its position, in place, for q4_idx_score.comp. One workgroup per query.
+#include "common.glsl"
+layout(local_size_x = 256) in;
+layout(binding = 0) readonly buffer BCTL { uint pos; } ctl;
+layout(binding = 1) buffer BQ { float qraw[]; };               // the batch's indexer queries, [token][heads][d]
+layout(binding = 2) readonly buffer BW { float w[]; };         // norm weight, [d]
+layout(binding = 3) readonly buffer BROT { float rot[]; };     // cos, sin per position from pos - kp, [position][rope_dim]
+layout(push_constant) uniform PC { uint heads; uint d; uint kp; uint n_top; uint rope_dim; float eps; } pc;
+shared float q[1024];
+shared float rs[8];
+
+void main() {
+    uint t = gl_WorkGroupID.x, lid = gl_LocalInvocationID.x, pos = ctl.pos + t, n_vis = (pos + 1u) / pc.kp;
+    if (n_vis <= pc.n_top) return;
+    uint nq = pc.heads * pc.d;
+    for (uint i = lid; i < nq; i += 256u) q[i] = qraw[t * nq + i];
+    barrier();
+    if (lid < pc.heads) { float ss = 0.0; for (uint i = 0u; i < pc.d; i++) { float x = q[lid * pc.d + i]; ss += x * x; } rs[lid] = inversesqrt(ss / float(pc.d) + pc.eps); }
+    barrier();
+    for (uint i = lid; i < nq; i += 256u) q[i] *= rs[i / pc.d] * w[i % pc.d];
+    barrier();
+    uint half_ = pc.rope_dim / 2u, rb = (t + pc.kp) * pc.rope_dim;
+    for (uint i = lid; i < pc.heads * half_; i += 256u) {
+        uint h = i / half_, j = i % half_, a = h * pc.d + j;
+        float c = rot[rb + 2u * j], s = rot[rb + 2u * j + 1u], x0 = q[a], x1 = q[a + half_];
+        q[a] = x0 * c - x1 * s;
+        q[a + half_] = x0 * s + x1 * c;
+    }
+    barrier();
+    for (uint i = lid; i < nq; i += 256u) qraw[t * nq + i] = q[i];
+}

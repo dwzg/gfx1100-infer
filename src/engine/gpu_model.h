@@ -134,9 +134,9 @@ class GpuModel {
         256;                 // tokens per prompt batch: two passes of the matrix kernels; 1,219 tok/s against 1,157 at 128 (27B model, stock 7900 XTX)
     static constexpr int k_default_batch_ink =
         2048;   // for an Inkling model: its experts are shared among a batch's tokens, the more tokens the more (text, stock 7900 XTX: 1,631 tok/s at 256, 2,417 at 1,024, 2,659 at 2,048)
-    // For a Qwen 4 model, for the same reason: a 5,476-token text on a stock 7900 XTX at 3,009 tok/s in batches of 256, 3,556 at 512, 3,700 at
-    // 1,024 and 3,380 at 2,048 (UD-Q4_K_S). The working buffers grow with the batch: on 24 GB that file has room for 98,000 tokens of
-    // context at 256, 90,000 at 512, 76,000 at 1,024 and 47,000 at 2,048.
+    // For a Qwen 4 model, for the same reason: a 5,476-token text on a stock 7900 XTX at 3,240 tok/s in batches of 256, 3,911 at 512, 4,278 at
+    // 1,024 and 3,829 at 2,048 (UD-Q4_K_S; the 2-bit file, with half the weights on the card, does 4,416 at 2,048). The working buffers grow
+    // with the batch: on 24 GB the 4-bit file has room for 98,000 tokens of context at 256, 90,000 at 512, 76,000 at 1,024 and 47,000 at 2,048.
     static constexpr int k_default_batch_q4 = 512;
     static constexpr uint32_t k_hpad = 64;   // unused elements after each token's row of half-precision activations (H_PAD in common.glsl)
     static constexpr uint32_t k_wmma_group = 128;   // tokens per workgroup of the matrix-instruction kernels (16 * NTT in matvec_q.comp)
@@ -231,7 +231,7 @@ class GpuModel {
     void finish_init();
     // all_logits: the logits of every token, not only the last. attn_subs: how many sub-batches the
     // matrix-instruction attention kernels are recorded with (0: as many as 16 queries each need).
-    Program &program(int n_tokens, bool all_logits = false, uint32_t attn_subs = 0, bool no_logits = false);
+    Program &program(int n_tokens, bool all_logits = false, uint32_t attn_subs = 0, bool no_logits = false, bool dense = false);
     struct Ink;   // everything specific to Inkling 2 models (gpu_inkling.cpp)
     std::shared_ptr<Ink> ink_;
     struct Q4;   // everything specific to Qwen 4 models (gpu_qwen4.cpp)
@@ -251,6 +251,7 @@ class GpuModel {
         uint32_t attn_subs;
         bool halves;
         uint64_t n16;
+        bool dense = false;   // Qwen 4: no query of the batch sees more blocks than its budget, so the sparse attention is not masked
     };
     bool record_norm(Pass &pass, const Buffer &xin, const Buffer &add, const Buffer &w, const Buffer &gt, const Vec &y, uint32_t len, uint32_t groups,
                      bool half = false);
@@ -264,9 +265,10 @@ class GpuModel {
     void record_swiglu(Pass &pass, Layer &l, uint32_t stages = 7, bool split = false);
     void record_output(Pass &pass, bool no_logits);
     void record_inkling(Program &p, uint32_t N, bool all_logits, uint32_t attn_subs);
-    void record_qwen4(Program &p, uint32_t N, bool all_logits, uint32_t attn_subs, bool no_logits);
+    void record_qwen4(Program &p, uint32_t N, bool all_logits, uint32_t attn_subs, bool no_logits, bool dense);
     void q4_guess_replay(Program &p, int kept);   // the n-gram history again for the kept tokens of a guess
     void q4_mix(Pass &pass, const Buffer &res, uint32_t T, const Q4Mix &m, const Vec &out, bool halves, bool normed);
+    bool q4_dense(uint32_t pos0, int n) const;   // whether a Qwen 4 batch at that position chooses no blocks (its pass then leaves the choosing out)
     void q4_fill(const int32_t *tokens, int n, uint32_t pos0);   // a Qwen 4 batch's host inputs (eval_batch)
     // The parts of an Inkling pass (gpu_inkling.cpp).
     struct InkPass;
@@ -348,7 +350,7 @@ class GpuModel {
     std::vector<uint32_t> wmma_ok_;   // tensor types whose kernel passed the on-device check
     std::string wmma_report_;
     std::map<int, std::unique_ptr<Program>> programs_;   // by number of tokens (plus k_all_logits for the variant with every token's logits)
-    static constexpr int k_no_logits = 1 << 19, k_all_logits = 1 << 20, k_attn_subs = 1 << 21,
+    static constexpr int k_dense = 1 << 18, k_no_logits = 1 << 19, k_all_logits = 1 << 20, k_attn_subs = 1 << 21,
                          k_guess_max = 16;   // k_attn_subs: times the number of attention sub-batches
     std::vector<float> logits_;
     uint64_t weight_bytes_ = 0, state_bytes_ = 0;

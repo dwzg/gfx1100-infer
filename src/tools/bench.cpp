@@ -113,8 +113,11 @@ int cmd_bench(int argc, char **argv) {
         t0 = std::chrono::steady_clock::now();
         for (int i = 2; i < ng; i++) gpu.eval(toks.data() + i, 1);
         double dt = seconds_since(t0) / (ng - 2);
-        printf("generation speed: %.2f ms per token = %.1f tok/s  (reads %.2f GiB per token -> %.0f GB/s effective)\n", dt * 1e3, 1.0 / dt,
-               gpu.weight_bytes() / 1073741824.0, gpu.weight_bytes() / dt / 1e9);
+        // A mixture of experts reads a few of its experts per token, so its weights' size says nothing about the memory's rate.
+        if (is_inkling(g) || is_qwen4(g)) printf("generation speed: %.2f ms per token = %.1f tok/s\n", dt * 1e3, 1.0 / dt);
+        else
+            printf("generation speed: %.2f ms per token = %.1f tok/s  (reads %.2f GiB per token -> %.0f GB/s effective)\n", dt * 1e3, 1.0 / dt,
+                   gpu.weight_bytes() / 1073741824.0, gpu.weight_bytes() / dt / 1e9);
         if (profile) {
             // Every dispatch as its own submission, timed until it has finished.
             auto run_profile = [&](const char *what, int n_eval, int n_each) {

@@ -73,6 +73,59 @@ small-batch kernels of [item 15](lab-notes.md#item-15) and at 110 mV: 140 tok/s 
 Where this engine started on the card, the evening before: 31.5 tok/s
 generation and 29 tok/s prompts.
 
+## Qwen 4
+
+Qwen4-35B-A3B, `UD-Q4_K_S` (20.3 GiB of weights on the card; its 10.7 GiB n-gram table stays
+in main memory) and `UD-IQ2_XXS` (10.6 GiB), card at stock, 2026-12-05. llama.cpp is build
+b13004, the first that loads the model.
+
+| `UD-Q4_K_S` | gfxi | llama.cpp, Vulkan (b13004) |
+|---|---|---|
+| Generation, start of a context | 172.7 tok/s (5.79 ms per token) | 126.9 |
+| Generation, 30,000 tokens in | 128.9 tok/s (7.76 ms; over an all-zero cache, `--skip`) | 115.6 (8.65 ms; from a 30,000-token prompt with and without 256 generated tokens) |
+| Prompt, batches of 2 / 4 / 8, logits after each | 240.0 / 424.9 / 586.0 | 241.5 / 418.3 / 579.2 |
+| Prompt, batches of 16 / 32 / 64 | 761.7 / 1,345 / 2,063 | 655.5 / 1,025 / 1,518 |
+| Prompt, batches of 128 / 256 / 512 | 2,845 / 3,673 / 4,464 | 2,234 / 2,962 / 3,867 |
+| Prompt, a 5,476-token text, batches of 256 / 512 / 1,024 / 2,048 | 3,240 / 3,911 / 4,278 / 3,829 | not measured / 3,444 / 4,006 / 4,194 |
+| Prompt of 30,000 tokens, average | 3,358 (batches of 512), 3,517 (1,024) | 2,812 (its default, 2,048 with 512 at a time) |
+| Prompt, a batch 30,000 tokens deep | 2,598 | not measured |
+| Generation, rewriting a 70-line file with one name changed (1,200 tokens out, `gfxi run`) | 634 tok/s with lookup, 154 without (the same text) | not measured |
+| `UD-IQ2_XXS` | | |
+| Generation, start of a context / 30,000 tokens in | 178.0 / 133.1 | 152.4 / not measured |
+| Prompt, 512 benchmark tokens | 4,465 | 3,575 |
+| Prompt, the 5,476-token text, batches of 256 / 512 / 1,024 / 2,048 | 3,279 / 3,911 / 4,278 / 4,416 | not measured / 3,173 / 3,711 / 3,901 |
+| Prompt of 30,000 tokens, batches of 512 | 3,340 | not measured |
+| The rewrite | 580 with lookup, 159 without (the same text) | not measured |
+
+The rows without the word text feed both engines arbitrary tokens (`gfxi bench`,
+`llama-bench -p 512 -n 0 -b <batch>`); the text rows are `gfxi run` and `llama-completion` on
+the same file, the logits after the last token only. Generation is 36% ahead on the 4-bit
+file and 17% on the 2-bit one; with 30,000 tokens of context, 12%. Prompts are level at
+batches of 2 to 8 (2 is 0.6% behind), 16% ahead at 16, 24 to 36% from 32 to 256 and 15% at 512. On
+text: 14% and 23% ahead at 512, and with each engine at its best batch size 2% (4,278
+against 4,194) and 13% (4,416 against 3,901). A 30,000-token prompt: 19% ahead.
+
+What to know about these numbers:
+
+- **A token is steps, not memory.** One token reads 8 of 256 experts per layer, a few hundred
+  MB, in 1,006 dispatches of which 744 wait for the one before
+  ([item 25](lab-notes.md#item-25)).
+- **Batches of 2,048 are slower than 1,024 on the 4-bit file and faster on the 2-bit one.**
+  With 20.3 GiB of weights the card is nearly full; the cause was not looked for further.
+  The default is 512 for both, because the working buffers of a larger batch come out of
+  the context ([usage](usage.md)).
+- **llama-bench's default run** (`-p 512 -n 128`) gives 1,421 to 1,644 tok/s for the prompt
+  on the 4-bit file, and 3,867 with `-n 0`. The table has the higher figure.
+- **The n-gram table and the page cache.** Every token needs 16 rows from anywhere in the
+  table. Out of the page cache each is a read from the disk: the first prompt after the file
+  has left the cache runs at 1,776 tok/s instead of 4,460 (398 before the rows were fetched
+  by several threads). The measurements here are second runs.
+- **Sparse attention is computed densely.** The indexer chooses 2,048 positions per query
+  once a context is longer than that, and the softmax then leaves the others out, but the
+  scores and value sums still run over every position. At 30,000 a token costs 2.0 ms more
+  than at the start (the choice of blocks is under half of that), and attention is 40% of a
+  prompt batch there ([roadmap](roadmap.md)).
+
 ## Where the limits are
 
 Generation cannot be much faster on this card with any engine: every token reads all 16.5 GB of

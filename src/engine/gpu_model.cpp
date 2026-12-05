@@ -232,7 +232,7 @@ void GpuModel::finish_init() {
         snap_load_->finish();
     }
     reset();
-    program(1);
+    program(1, false, 0, false, q4_ && q4_dense(0, 1));
 }
 
 Buffer GpuModel::scratch(uint64_t n_floats) {
@@ -316,7 +316,7 @@ void GpuModel::eval_batch(const int32_t *tokens, int n, bool all_logits, bool no
         fprintf(stderr, "[batch of %d at position %u]\n", n, pos0);
         fflush(stderr);
     }
-    program(n, all_logits, attn_subs, no_logits).run();
+    program(n, all_logits, attn_subs, no_logits, q4_ && q4_dense(pos0, n)).run();
     seqs_[active_].len += n;
     if (q4_) seqs_[active_].toks.insert(seqs_[active_].toks.end(), tokens, tokens + n);
 }

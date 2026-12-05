@@ -10,9 +10,17 @@
 // The n_top-th largest score is found by its bits (the scores are not negative, so their bits
 // order as they do): four passes over the scores, each counting them by the next 8 bits among
 // those that share the bits found so far.
+//
+// SCORED (q4_idx_pick): the scores are there, from q4_idx_query.comp and q4_idx_score.comp, which
+// give every block of a long context a lane of its own; this kernel, with its one workgroup per
+// query, then only chooses.
 #include "common.glsl"
 layout(local_size_x = 256) in;
 layout(binding = 0) readonly buffer BCTL { uint pos; } ctl;
+#ifdef SCORED
+layout(binding = 1) readonly buffer BS { uint scr[]; };        // scores, [token][scr_stride]
+layout(binding = 2) writeonly buffer BSEL { uint sel[]; };     // [token][sel_stride]
+#else
 layout(binding = 1) readonly buffer BQ { float qraw[]; };      // the batch's indexer queries, [token][heads][d]
 layout(binding = 2) readonly buffer BW { float w[]; };         // norm weight, [d]
 layout(binding = 3) readonly buffer BROT { float rot[]; };     // cos, sin per position from pos - kp, [position][rope_dim]
@@ -20,14 +28,19 @@ layout(binding = 4) readonly buffer BP { float pooled[]; };    // block keys, [p
 layout(binding = 5) readonly buffer BPT { uint pt[]; };
 layout(binding = 6) coherent buffer BS { uint scr[]; };        // scores, [token][scr_stride]
 layout(binding = 7) writeonly buffer BSEL { uint sel[]; };     // [token][sel_stride]
+#endif
 layout(push_constant) uniform PC { uint heads; uint d; uint kp; uint n_top; uint rope_dim; uint page_shift; uint scr_stride; uint sel_stride; float eps; float scale; } pc;
+#ifndef SCORED
 shared float q[1024];
 shared float rs[8];
+#endif
 shared uint hist[256];
 shared uint s_prefix, s_need;
 shared uint eqc[256];
 
+#ifndef SCORED
 uint place(uint p) { return (pt[p >> pc.page_shift] << pc.page_shift) | (p & ((1u << pc.page_shift) - 1u)); }
+#endif
 
 void main() {
     uint t = gl_WorkGroupID.x, lid = gl_LocalInvocationID.x, pos = ctl.pos + t, n_vis = (pos + 1u) / pc.kp;
@@ -36,6 +49,7 @@ void main() {
         if (lid == 0u) sel[o0] = 0u;
         return;
     }
+#ifndef SCORED
     // the query: each head normalised and rotated
     uint nq = pc.heads * pc.d;
     for (uint i = lid; i < nq; i += 256u) q[i] = qraw[t * nq + i];
@@ -64,6 +78,7 @@ void main() {
     }
     memoryBarrierBuffer();
     barrier();
+#endif
     // the n_top-th largest score, 8 bits at a time
     uint prefix = 0u, mask = 0u, need = pc.n_top;
     for (int shift = 24; shift >= 0; shift -= 8) {

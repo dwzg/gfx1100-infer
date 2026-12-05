@@ -43,7 +43,7 @@ quantiser), and, for `matvec_q.comp`, `matvec_acc.glsl` and `matvec_formats.glsl
 |---|---|---|
 | `attn_prep.comp` | `attn_prep`, `attn_prep_kv8` | Normalises and rotates queries and keys, writes keys and values into the cache |
 | `attn_score.comp` | `attn_score`, `attn_score1`, each also `_kv8` | Scores of each query against the cached positions; `1`: a single query through the scalar path |
-| `attn_soft.comp` | `attn_soft`, `attn_soft_h`, `attn_soft_mask`; `ink_soft`, `ink_soft_h`, `ink_wsoft` | Softmax over a query head's scores; `_h`: half-precision output for the matrix instructions; `_mask`: only the positions Qwen 4's indexer chose; `ink_`: with Inkling's sink (and position bias), `w`: a sliding window |
+| `attn_soft.comp` | `attn_soft`, `attn_soft_h`, `attn_soft_hm`, `attn_soft_mask`; `ink_soft`, `ink_soft_h`, `ink_wsoft` | Softmax over a query head's scores; `_h`: half-precision output for the matrix instructions; `_mask`: only the positions Qwen 4's indexer chose; `_hm`: both, for its batches on the matrix instructions; `ink_`: with Inkling's sink (and position bias), `w`: a sliding window |
 | `attn_vsum.comp` | `attn_vsum`, `attn_vsum1`, `ink_wvsum`, `ink_wvsum1`, each also `_kv8` | Weighted sum of cached values, a page of positions per workgroup |
 | `attn_combine.comp` | `attn_combine`, `attn_combine_h` | Adds the pages' partial sums, applies the gate |
 | `attn_score_w.comp` | `attn_score_w`, `_kv8`, `_ring` | Scores of a batch of queries on the matrix instructions; `_ring`: a sliding-window cache |
@@ -89,7 +89,8 @@ quantiser), and, for `matvec_q.comp`, `matvec_acc.glsl` and `matvec_formats.glsl
 | `q4_ple_gate.comp` | `q4_ple_gate` | n-gram embedding: the gate of each stream and the normalised gated value |
 | `q4_ple_conv.comp` | `q4_ple_conv` | n-gram embedding: the dilated causal convolution into the streams, and its history |
 | `q4_idx_pool.comp` | `q4_idx_pool` | Sparse attention: the indexer's keys into their cache, and the key of each completed block |
-| `q4_idx_select.comp` | `q4_idx_select` | Sparse attention: scores the blocks for a query and chooses the best (a top-k by the scores' bits) |
+| `q4_idx_query.comp`, `q4_idx_score.comp` | `q4_idx_query`, `q4_idx_score` | Sparse attention: the indexer's query normalised and rotated; the score of every block the query sees, one lane per block, as many workgroups as the context has blocks |
+| `q4_idx_select.comp` | `q4_idx_pick`; `q4_idx_select` | Sparse attention: chooses the best blocks for a query (a top-k by the scores' bits); `q4_idx_select`: scores them too, in the one workgroup (`GFX_Q4_IDX_OLD=1`) |
 
 ## Measurement
 

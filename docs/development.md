@@ -60,14 +60,18 @@ the right thing on the card, or how fast. For that:
    instructions) against the scalar decoder on the model's own weights.
 2. **A model against the CPU reference**: `gfxi compare <model.gguf>`, with `--batch N`, `--kv8`,
    `--skip N`; for Inkling with `--follow`, because a mixture of experts cannot be compared
-   otherwise ([lab notes, item 20](lab-notes.md#item-20)). Qwen 4 has no `--follow` yet: where two
-   of its experts score almost alike the two sides can choose differently. Its CPU reference is
-   compared with llama.cpp by `tests/compare_llamacpp.py`.
+   otherwise ([lab notes, item 20](lab-notes.md#item-20)), and so for Qwen 4, whose reference then
+   also takes the device's choice of attention blocks ([item 25](lab-notes.md#item-25)). `--follow --guess`
+   feeds the prompt as guesses, every other one wrong somewhere; `--limit N` cuts it to N tokens.
+   Qwen 4's CPU reference is compared with llama.cpp by `tests/compare_llamacpp.py`.
 3. **Against itself**: `gfxi test-repeat` (the same batch several times must give the same
-   bits, and prints a checksum of the logits), `gfxi test-guess`, `gfxi test-context`.
+   bits, and prints a checksum of the logits), `gfxi test-guess` (with `-p <text> --at N`: the tokens from position N as a batch, as a guess and
+   one at a time, from the same state, with the experts each way chose), `gfxi test-context`.
 4. **Speed**: `gfxi bench <model.gguf>`, with `--batch N --each-logits` for the small batches and
    `--profile` for the time per kernel. The first measurement after a pause reads low: the card
-   raises its clocks under sustained load only.
+   raises its clocks under sustained load only. So does the first after the model file has left
+   the page cache (another model's file pushes it out): the token embeddings, and Qwen 4's
+   n-gram rows, are read from the mapped file during the prompt ([item 25](lab-notes.md#item-25)).
 
 A change that is not meant to change any result (a refactoring) is checked by the checksums
 `test-repeat` prints: they must be the same before and after, for every batch size and both

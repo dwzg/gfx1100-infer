@@ -5,6 +5,7 @@
 // attention and the mixture of experts. Sequences, paging and state copies are shared with the
 // other architectures.
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstring>
 #include <stdexcept>
@@ -116,6 +117,9 @@ struct GpuModel::Q4 {
     Buffer lo, gate, inj;       // the mixer's low-rank product, up projection and inject weights
     Buffer ids, wts, eact, eacts, dn;   // the experts: chosen, their weights, activations, results
     Buffer rpart;                       // the router's logits in column segments, [token][16][256]
+    Buffer idx_ind;                     // workgroups of q4_idx_score for this batch: as many as its last query sees blocks (host)
+    bool idx_split = false;             // the blocks scored by q4_idx_score, a lane each, and chosen by q4_idx_pick
+    bool last_dense = false;            // the last batch chose no blocks
     Buffer sel_host;                    // trace_experts: the block choices of the last batch, [layer][token][sel_stride]
     // A batch's (token, expert) pairs sorted by expert (ink_group.comp): the tile lists, the
     // workgroup counts of the steps that follow, each pair's place and each place's token; the
@@ -461,6 +465,8 @@ GpuModel::GpuModel(Device &dev, const GGUF &g, const Qwen4Desc &desc, int n_ctx,
         q.iq = scratch(B * D.idx_heads * id);
         q.ik = scratch(B * id);
         q.scr = dev_.alloc(4ull * B * q.scr_stride);
+        q.idx_ind = dev_.alloc_host(16);
+        q.idx_split = id % 4 == 0 && D.idx_heads <= 8 && !env(Env::Q4_IDX_OLD);
         q.sel = scratch(B * q.sel_stride);
         mask_sel_ = q.sel;
         mask_stride_ = q.sel_stride;
@@ -496,7 +502,7 @@ std::vector<std::vector<int>> GpuModel::q4_blocks_of(int token) {
     Q4 &q = *q4_;
     if (!q.trace) throw std::runtime_error("blocks_of needs trace_experts");
     std::vector<std::vector<int>> per_layer(q.d.n_layer);
-    if (!q.sel_host.valid()) return per_layer;
+    if (!q.sel_host.valid() || q.last_dense) return per_layer;
     const uint32_t *all = (const uint32_t *)q.sel_host.mapped;
     for (int il = 0; il < q.d.n_layer; il++) {
         if (!q.layers[il].kp) continue;
@@ -564,11 +570,23 @@ std::vector<const GpuModel::Matrix *> GpuModel::q4_matrices() const {
     return all;
 }
 
+// Until a context is longer than the sparse attention's budget every query attends to all it
+// sees, and a batch's pass is recorded without the choice of blocks and without the mask.
+bool GpuModel::q4_dense(uint32_t pos0, int n) const {
+    const Q4 &q = *q4_;
+    return q.kp && !env(Env::Q4_NO_DENSE) && (pos0 + (uint32_t)n) / q.kp <= (uint32_t)q.d.idx_top_k / q.kp;
+}
+
 // The host's part of a batch: the n-gram rows of each token, decoded, and the rotations from
 // kp positions before the batch (the indexer's block keys are rotated to their first position).
 void GpuModel::q4_fill(const int32_t *tokens, int n, uint32_t pos0) {
     Q4 &q = *q4_;
     const Qwen4Desc &D = q.d;
+    q.last_dense = q4_dense(pos0, n);
+    if (q.idx_ind.valid()) {
+        const uint32_t c[4] = {((pos0 + (uint32_t)n) / q.kp + 63) / 64, (uint32_t)n, 1, 0};
+        memcpy(q.idx_ind.mapped, c, sizeof c);
+    }
     const int kp = (int)std::max<uint32_t>(q.kp, 1), rd = D.rope_dim;
     float *rot = (float *)q.rot.mapped;
     for (int t = -kp; t < n; t++) {
@@ -586,25 +604,34 @@ void GpuModel::q4_fill(const int32_t *tokens, int n, uint32_t pos0) {
     const TypeInfo *ti = type_info(D.ple_table->type);
     const size_t row_bytes = (size_t)hd / ti->block_elems * ti->block_bytes;
     float *out = (float *)q.emb_host.mapped;
-    for (int t = 0; t < n; t++) {
+    for (int t = 0; t < n; t++)
         if (tokens[t] < 0 || tokens[t] >= D.n_vocab) throw std::runtime_error("token id out of range");
-        int32_t before[8];
-        int n_prev = 0;
-        for (int s = 1; s < D.ple_ngram && s <= 8; s++, n_prev++) {
-            const int64_t j = (int64_t)t - s;
-            if (j >= 0) before[s - 1] = tokens[j];
-            else if ((int64_t)prev.size() + j >= 0) before[s - 1] = prev[prev.size() + j];
-            else break;
+    // Every row is somewhere else in a table of 10 GiB, so each is a page fault: 8,000 of them for
+    // 512 tokens, 2 us each when the file is in the page cache and a read from the disk when it
+    // is not. A batch's rows are fetched by several threads: a tenth of a prompt batch on one.
+    std::atomic<bool> undecoded{false};
+    auto fill = [&](uint64_t t0, uint64_t t1) {
+        for (int t = (int)t0; t < (int)t1; t++) {
+            int32_t before[8];
+            int n_prev = 0;
+            for (int s = 1; s < D.ple_ngram && s <= 8; s++, n_prev++) {
+                const int64_t j = (int64_t)t - s;
+                if (j >= 0) before[s - 1] = tokens[j];
+                else if ((int64_t)prev.size() + j >= 0) before[s - 1] = prev[prev.size() + j];
+                else break;
+            }
+            uint32_t rows[64];
+            qwen4_ngram_rows(D, tokens[t], before, n_prev, rows);
+            float *e = out + (size_t)t * nh * hd;
+            for (int h = 0; h < nh; h++)
+                if (!dequantize(D.ple_table->type, D.ple_table->data + rows[h] * row_bytes, e + (size_t)h * hd, hd)) undecoded = true;
+            if (D.ple_scale != 1.0f)
+                for (int i = 0; i < nh * hd; i++) e[i] *= D.ple_scale;
         }
-        uint32_t rows[64];
-        qwen4_ngram_rows(D, tokens[t], before, n_prev, rows);
-        float *e = out + (size_t)t * nh * hd;
-        for (int h = 0; h < nh; h++)
-            if (!dequantize(D.ple_table->type, D.ple_table->data + rows[h] * row_bytes, e + (size_t)h * hd, hd))
-                throw std::runtime_error("no decoder for the n-gram table");
-        if (D.ple_scale != 1.0f)
-            for (int i = 0; i < nh * hd; i++) e[i] *= D.ple_scale;
-    }
+    };
+    if (n >= 32 && !env(Env::Q4_FILL_SERIAL)) parallel_ranges((uint64_t)n, 8, fill);
+    else fill(0, (uint64_t)n);
+    if (undecoded) throw std::runtime_error("no decoder for the n-gram table");
 }
 
 // A stream mixer for T tokens of `res`: into `out`, the block's input with its block sums (and
@@ -668,10 +695,10 @@ void GpuModel::q4_guess_replay(Program &p, int kept) {
 }
 
 // The forward pass of a Qwen 4 model for N tokens.
-void GpuModel::record_qwen4(Program &p, uint32_t N, bool all_logits, uint32_t attn_subs, bool no_logits) {
+void GpuModel::record_qwen4(Program &p, uint32_t N, bool all_logits, uint32_t attn_subs, bool no_logits, bool dense) {
     Q4 &q = *q4_;
     const Qwen4Desc &D = q.d;
-    Pass pass{p, N, all_logits, attn_subs, wmma_ && !wmma_ok_.empty() && N >= wmma_min_, (N + k_wmma_tile - 1) / k_wmma_tile * k_wmma_tile};
+    Pass pass{p, N, all_logits, attn_subs, wmma_ && !wmma_ok_.empty() && N >= wmma_min_, (N + k_wmma_tile - 1) / k_wmma_tile * k_wmma_tile, dense};
     Act &a = act_;
     const uint32_t n = d_.n_embd, hc = D.n_stream, U = D.n_expert_used, ne = D.n_expert, hcn = n * hc;
     // Every stream starts as the token's embedding.
@@ -751,7 +778,6 @@ void GpuModel::record_qwen4(Program &p, uint32_t N, bool all_logits, uint32_t at
                 // each query that sees more blocks than its budget, the choice of blocks.
                 p.label("indexer");
                 matmul(p, ql.idx_k, a.h, q.ik, N);
-                matmul(p, ql.idx_q, a.h, q.iq, N);
                 struct {
                     uint32_t d, kp, rope_dim, page_shift;
                     float eps;
@@ -762,9 +788,29 @@ void GpuModel::record_qwen4(Program &p, uint32_t N, bool all_logits, uint32_t at
                     float eps, scale;
                 } ps{(uint32_t)D.idx_heads, (uint32_t)D.idx_dim, ql.kp,       (uint32_t)D.idx_top_k / ql.kp,     (uint32_t)D.rope_dim, page_shift_,
                      q.scr_stride,          q.sel_stride,        d_.norm_eps, 1.0f / std::sqrt((float)D.idx_dim)};
-                p.dispatch(dev_.pipeline("q4_idx_select"), {R(ctl_), R(q.iq), R(ql.idx_q_norm), R(q.rot), R(ql.pooled), R(pt_), W(q.scr), W(q.sel)}, &ps,
-                           sizeof ps, N);
-                if (q.trace) p.copy(q.sel.sub(0, 4ull * N * q.sel_stride), q.sel_host.sub(4ull * il * batch_cap_ * q.sel_stride, 4ull * N * q.sel_stride));
+                if (dense) {
+                    // nothing to choose: every query of the batch attends to all it sees
+                } else if (q.idx_split) {
+                    matmul(p, ql.idx_q, a.h, q.iq, N);
+                    struct {
+                        uint32_t heads, d, kp, n_top, rope_dim;
+                        float eps;
+                    } pq{ps.heads, ps.d, ps.kp, ps.n_top, ps.rope_dim, ps.eps};
+                    p.dispatch(dev_.pipeline("q4_idx_query"), {R(ctl_), W(q.iq), R(ql.idx_q_norm), R(q.rot)}, &pq, sizeof pq, N);
+                    struct {
+                        uint32_t kp, n_top, page_shift, scr_stride;
+                        float scale;
+                    } pc{ps.kp, ps.n_top, ps.page_shift, ps.scr_stride, ps.scale};
+                    p.dispatch_indirect(dev_.pipeline("q4_idx_score", {ps.heads, ps.d}), {R(ctl_), R(q.iq), R(ql.pooled), R(pt_), W(q.scr)}, &pc, sizeof pc,
+                                        q.idx_ind.sub(0, 12));
+                    p.dispatch(dev_.pipeline("q4_idx_pick"), {R(ctl_), R(q.scr), W(q.sel)}, &ps, sizeof ps, N);
+                } else {
+                    matmul(p, ql.idx_q, a.h, q.iq, N);
+                    p.dispatch(dev_.pipeline("q4_idx_select"), {R(ctl_), R(q.iq), R(ql.idx_q_norm), R(q.rot), R(ql.pooled), R(pt_), W(q.scr), W(q.sel)}, &ps,
+                               sizeof ps, N);
+                }
+                if (q.trace && !dense)
+                    p.copy(q.sel.sub(0, 4ull * N * q.sel_stride), q.sel_host.sub(4ull * il * batch_cap_ * q.sel_stride, 4ull * N * q.sel_stride));
             }
             record_attention(pass, l);
         }

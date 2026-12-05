@@ -2,16 +2,31 @@
 
 What is open, roughly in the order it would be taken up.
 
-1. Qwen 4 (Qwen4-35B-A3B, December 2026). Done: reading the file (also split into two parts),
-   the tokenizer, a CPU reference (against llama.cpp on the real file and a NumPy pass on a tiny
-   one), the chat format and server prompts, and the GPU engine, checked against the reference
-   on Mesa's CPU driver with a tiny model and the real file ([Verification](verification.md)).
-   Next: the real file on the card (`gfxi compare`, `gfxi bench`), then speed. What is known to be slow: every (token, expert) pair
-   of a prompt batch reads its expert's weights (Inkling's batches sort the pairs by expert and
-   read each expert once; that path takes no codebook formats yet); the attention of a batch
-   runs on the portable kernels, which apply the sparse attention's mask (the matrix-instruction
-   ones do not); the indexer scores every block for every query. Then guessed tokens, which need
-   the n-gram history and the indexer's keys put back after a wrong guess.
+1. Qwen 4 (Qwen4-35B-A3B, December 2026) runs on the card, with guessed tokens and prompt
+   batches on the matrix instructions ([item 25](lab-notes.md#item-25),
+   [performance](performance.md#qwen-4)). What is open there:
+   - Sparse attention is computed densely: the indexer chooses 2,048 positions per query and
+     the softmax drops the rest, but scores and value sums run over the whole context. At
+     30,000 tokens that is 40% of a prompt batch (2,598 tok/s against 4,464 at the start)
+     and most of the 2 ms a generated token costs more there. Scores and sums over the chosen
+     blocks only would make both independent of the depth; the queries of a batch choose
+     different blocks, so the matrix-instruction kernels, which share the keys among 16
+     queries, do not take it as they are.
+   - Prompts at the start of a context, a batch of 1,024: the experts are 38% (an expert
+     with few pairs still costs a whole reading of its weights; sorting the pairs and the
+     router's product, which reads the router once per token, are 10% together), the
+     stream mixers 15%, the delta-net state update, which walks the tokens one after the
+     other, 14%.
+   - Batches of 2,048 are slower than 1,024 on the 4-bit file (not on the 2-bit one). The
+     default batch could follow the memory that is left after the weights.
+   - Attention on the matrix instructions costs this model precision: 5e-3 to 1e-2 against
+     the reference 2,800 tokens deep where the one-position-per-lane kernels give 1e-3 to
+     3e-3 (`GFX_NO_ATTN_WMMA=1`). The queries and the weights are half precision there.
+   - The first prompt after a cold start reads its n-gram rows from the disk (1,776 tok/s
+     instead of 4,460).
+   - Not measured: text beyond 5,476 tokens (the long prompts are benchmark tokens), the
+     other quantisations (`gfxi plan` only), the model behind `gfxi serve` with Claude Code.
+     Not implemented: the multi-token-prediction block.
 2. The wave-64 probe of [item 12](lab-notes.md#item-12) on the multi-query attention kernels of [item 16](lab-notes.md#item-16), now
    that the card stays at stock: they are faster in waves of 64 or with scalar loads and are
    held back as protection for an undervolted card (the portable batched kernels of

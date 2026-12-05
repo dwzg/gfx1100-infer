@@ -778,6 +778,144 @@ part of a pass). The logits are the same to the last digit of every comparison, 
 should be for the same weights. The least-squares fit of degree 4 leaves 0.476, too close to
 a half for comfort; the coefficients in the kernel are a minimax fit. Degree 3 misses by 0.98.
 
+<a id="item-25"></a>
+
+## 25. Qwen 4 on the card: a token is 750 small steps
+
+The Qwen 4 engine was written away from this machine and had only run on Mesa's CPU driver.
+On the card it was right at the first run (1.9e-4 from its reference on a short prompt, as
+on the CPU driver) and slow: 99 tok/s generated and 1,130 tok/s for prompts with `UD-IQ2_XXS`,
+where llama.cpp b13004 does 152 and 3,645.
+
+**Prompts** first, with what [item 20](#item-20) and [item 22](#item-22) had built for Inkling:
+a batch's (token, expert) pairs sorted by expert, each expert's weights read once for the
+tokens that chose it, on the matrix instructions from 13 pairs up. The n-gram embedding's and
+the indexer's matrices are BF16 in the file and were on a fallback kernel, 23% of a pass;
+half precision became a format of the quantised kernel family. The stream mixers' low-rank
+products went to the matrix instructions too. That gave 2,800 tok/s.
+
+**Generation** is not bound by memory here. A token reads 8 of 256 experts per layer, a few
+hundred MB, and what it costs is the number of steps that each wait for the one before:
+40 layers with two blocks each, and around every block a stream mixer (a norm over four
+streams, a low-rank product down, an activation, a product up, the mixing, the residual),
+81 mixers of eight steps. They are four steps now: the residual and the next mixer's norm
+are one kernel (`q4_resnorm`), the activation and the mixing add up the column segments of
+the product before them themselves instead of a step that only sums, and for a single token
+the up product does the mixing (its matrix is stored with rows by element and stream, so one
+workgroup has the four streams of an element). The router was one workgroup per token
+walking 256 rows; it is a product in 16 column segments and a pick. The shared expert is
+recorded beside the routed ones instead of after them.
+| `gfxi bench`, stock | first run on the card | after the prompt work | now | llama.cpp b13004 |
+|---|---|---|---|---|
+| Generation, `UD-Q4_K_S` | | 98.0 tok/s | 169.4 (5.90 ms; 1,036 dispatches, 754 of them waiting for the one before) | 126.9 |
+| Generation, `UD-IQ2_XXS` | 99 | 101 | 174.1 | 152.4 |
+At 5.9 ms for 754 dependent steps a step is 7.8 microseconds, and a step that does nothing
+costs about 4 ([item 7](#item-7)): half of a token is still waiting, so the next gain is
+fewer steps again. (Ten of them went with the block selection below: 172.7 and 178.0 tok/s.)
+
+**Two choices, not one, fall either way.** [Item 21](#item-21) found that an expert chosen by
+a margin of 1e-6 is not chosen on another kernel path, and `gfxi compare --follow` lets the
+reference take the device's experts. With that, a 565-token prompt is 2e-3 from the
+reference where it is 5e-2 to 8e-2 without. The tiny test model then failed in a way that
+looked like a kernel error: with experts on the matrix instructions from one tile instead of
+two, the tokens after an 87-token batch were 9.6e-2 off. Seven switches each made it pass or
+fail; what settled it was that two configurations with no kernel in common failed with the
+same 9.62e-2. A rounding error does not repeat to three digits across kernels, a decision
+does. Qwen 4's sparse attention chooses the blocks of the context a query attends to, by an
+indexer's score, and in the random model one block was chosen by 2e-4. The reference now
+reports its narrowest block choice beside the narrowest expert choice and with `--follow`
+takes the device's blocks too. The real model's indexer decides by margins down to 5e-7
+once the context exceeds its 2,048-position budget.
+
+**Guessed tokens.** What a wrong guess leaves wrong in this model is the delta-net state, as
+in Qwen 3.8, and the history of the n-gram embedding's convolution; both are put back and
+the history is moved on by the tokens kept (`q4_guess_replay`). Guesses are up to 16 tokens,
+below the matrix instructions' batches.
+| 1,200 tokens, rewriting a 70-line file with one name changed | without | with lookup |
+|---|---|---|
+| `UD-Q4_K_S` | 154.2 tok/s | 634.3, the same bytes (82 guesses of 1,125 tokens, 1,105 right) |
+| `UD-IQ2_XXS` | 159.4 | 579.8, the same bytes |
+The same bytes are luck of this prompt, for the reason in [item 21](#item-21); on the device
+guesses against single tokens are 6e-5 over 40 tokens and 0.3 over 2,400, somewhere in which
+an expert fell the other way. With the reference following (`--follow --guess`, 2,815 tokens
+in 392 groups, every other with a wrong token) every group is within 2.5e-3 except one at
+2.2e-2. That one is a token, not a fault: plain batches are 4.8e-3 from the reference there
+and 1.0e-3 beside it, and a batch and a guess from the same state with the same experts
+differ by 1.3e-5.
+
+**Attention with a mask on the matrix instructions.** The batched attention of
+[item 11](#item-11) is two products with a softmax between them, and the softmax is where
+the sparse attention's block mask goes (`attn_soft_hm`); until then Qwen 4's batches used the
+one-position-per-lane kernels. A 5,476-token text, `UD-Q4_K_S`, as it was then:
+| Batches of | 256 | 512 | 1,024 | 2,048 |
+|---|---|---|---|---|
+| one position per lane | 2,698 tok/s | 3,129 | 3,260 | 2,992 |
+| matrix instructions | 3,009 | 3,556 | 3,700 | 3,380 |
+| context that fits beside the weights (24 GB, desktop running) | 98,304 | 90,112 | 75,776 | 47,104 |
+It costs precision, which it did not for the other models: 2,815 tokens deep, in batches
+of 1,024 and with the reference following, 4.6e-3 to 9.6e-3 against 2.7e-3 to 3.1e-3 on the
+old kernels, the top token the same throughout. Left on, with the switch
+`GFX_NO_ATTN_WMMA=1`. The default batch for this model is 512: 1,024 is 9% faster in the
+end and costs 14,000 tokens of context on the 4-bit file. On that file 2,048 is slower than
+1,024 and on the 2-bit one it is the fastest (4,416 tok/s), so the nearly full card is the
+likely reason; it was not looked into.
+
+**The choice of blocks was one workgroup per query.** Nothing above had been measured
+beyond 5,476 tokens. 30,000 tokens in, generation was 61 tok/s where llama.cpp does 116:
+the kernel that scores the context's blocks for a query and takes the best 512 did all of
+it in one workgroup, 7,500 blocks of 512 multiply-adds each on four waves of a card that
+runs hundreds, 1.25 ms in each of the ten sparse layers. The scores are a kernel of their
+own now, a lane per block and as many workgroups as the context has blocks (`q4_idx_score`,
+its size set per batch like the attention kernels'), between one that prepares the query
+and one that only chooses. And while a context is within the budget of 2,048 positions
+there is nothing to choose: that pass is recorded without the indexer's query, the choice
+and the mask.
+| `UD-Q4_K_S`, benchmark tokens | before | now | llama.cpp |
+|---|---|---|---|
+| Generation, 30,000 tokens in | 61.2 tok/s | 128.8 | 115.6 |
+| Prompt, a batch of 512 at 30,000 | 1,976 | 2,548 | |
+| Prompt of 30,000 tokens, batches of 512 | 2,616 | 3,223 | 2,812 |
+| Generation at the start (744 dependent steps instead of 754) | 169.4 | 172.7 | 126.9 |
+The same blocks are chosen: against the reference, every step of two long comparisons has
+the error of the old kernel to the last digit. What is left of the depth is attention
+itself, which still computes scores and value sums over all 30,000 positions and lets the
+softmax drop all but 2,048: 40% of a prompt batch there.
+
+**Sixteen page faults per token.** Two runs of the same build gave 4,168 and 3,830 tok/s
+half an hour apart, and llama.cpp had been run in between. Its load reads the whole 10.7 GiB
+n-gram table; this engine maps the file and reads 16 rows per token from wherever they are,
+8,000 page faults for a batch of 512. With the whole file in the page cache a fault maps
+the cached pages around it as well and costs 2 microseconds, a tenth of the batch; with
+only the touched pages cached it is cheaper, and with none each is a read from the disk.
+A batch's rows are fetched by 16 threads now:
+| 2,048 benchmark tokens, batches of 512, `UD-Q4_K_S` | one thread | 16 |
+|---|---|---|
+| table wholly in the page cache | 3,830 to 3,990 tok/s | 4,450 |
+| only the pages touched before | 4,258 | 4,469 |
+| table not in the cache (first run) | 398 | 1,776 |
+The same state of the cache explains a figure for Qwen 3.8 that looked like a regression
+for ten minutes: 441 tok/s instead of 1,260 in the run right after its file had been
+pushed out of the cache by another model's, 1,260 again in the next (its token embeddings
+are rows read from the mapped file as well).
+
+**Where it stands** (`UD-Q4_K_S` / `UD-IQ2_XXS`, a 5,476-token text; [performance](performance.md#qwen-4)):
+| Batches of | 256 | 512 | 1,024 | 2,048 |
+|---|---|---|---|---|
+| gfxi | 3,240 / 3,279 tok/s | 3,911 / 3,911 | 4,278 / 4,278 | 3,829 / 4,416 |
+| llama.cpp b13004 | | 3,444 / 3,173 | 4,006 / 3,711 | 4,194 / 3,901 |
+`gfxi bench` and `llama-bench` feed arbitrary tokens, which share fewer experts than text
+and stay at the start of a context; `gfxi bench --text <file>` takes a text's tokens. On
+this model the two differ less than expected (4,464 against 4,171 tok/s for the first
+2,048 tokens), and llama-bench's default run reports 1,421 to 1,644 tok/s for the 4-bit
+file's prompt where `-n 0` gives 3,867, which is the figure to compare with.
+
+**And a regression in another model, found by a line that should not have changed.** The
+check after a refactoring ([development](development.md)) compares checksums of the other two
+models' outputs; one prompt of Qwen 3.8 had 1,267 tokens instead of 1,256. The chat format
+was detected by the template speaking of a "Reasoning effort", which Qwen 3.8's template does
+too, so Qwen 3.8 got Qwen 4's system turn. It is detected by the level being a variable in
+the template now, with a unit test on both.
+
 <a id="rules"></a>
 
 ## Two rules for measuring on this card

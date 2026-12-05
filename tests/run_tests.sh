@@ -69,6 +69,9 @@ q4_model=; for g in "${big[@]}"; do case "$(basename "$g")" in Qwen4*-0000[2-9]-
 Name a prime.<|im_end|>
 <|im_start|>assistant
 <think>" -n 2 --batch 8 --tol 0.02
+# Guessed tokens against one token at a time. Over 40 tokens; over thousands an expert chosen by
+# a hair falls the other way somewhere, and the two are then different computations.
+[ -n "$q4_model" ] && run "$GFXI" test-guess "$q4_model"
 # The 2-bit file is sensitive to rounding: over a few hundred tokens, splitting a prompt differently
 # moves its logits by 1e-3, and over 950 by several percent; the tiny model in CI holds 2e-3.
 [ -n "$q4_model" ] && run "$GFXI" test-context "$q4_model" --ctx 256 --tol 0.02
