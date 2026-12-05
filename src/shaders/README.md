@@ -19,7 +19,7 @@ quantiser), and, for `matvec_q.comp`, `matvec_acc.glsl` and `matvec_formats.glsl
 | | `matmat<T>_<fmt>`, T = 2 to 8, 16 | Times a tile of T tokens (the portable batched kernels) |
 | | `matmat<T>_r2_<fmt>` | The same with two rows per lane (Q4_K, Q5_K, Q6_K, Q8_0, IQ4_XS) |
 | | `wmma_<fmt>`, `wmmaemu_<fmt>` | Times up to 128 tokens on the matrix instructions; emulated with plain arithmetic for testing |
-| | `expert_<fmt>`, `expertpair_<fmt>` | One expert of a mixture, one (token, expert) pair per workgroup (a single token) |
+| | `expert_<fmt>`, `expertpair_<fmt>`, `expertpair4_<fmt>` | One expert of a mixture, one (token, expert) pair per workgroup (a single token and small batches); `expertpair4`: each row's columns over four lanes (Qwen 4's single token) |
 | | `xtile_<fmt>`, `xtile8_`, `xtile4_` | One expert times a tile of 16, 8 or 4 of the pairs that chose it (batches) |
 | | `xw_<fmt>` | One expert times up to 128 of its pairs on the matrix instructions |
 | `matvec_f16.comp`, `matmat_f16.comp` | `matvec_f16`, `matmat_f16`, `matmat2_f16` | Half-precision matrices (formats without a native layout) |
@@ -83,7 +83,7 @@ quantiser), and, for `matvec_q.comp`, `matvec_acc.glsl` and `matvec_formats.glsl
 | `q4_hcact.comp` | `q4_hcact` | Stream mixer: the activation of its low-rank product (which it adds up from the product's column segments), and the weights a block's output is added back with |
 | `q4_hcmix.comp` | `q4_hcmix` | Stream mixer, batches: a block's input, the gated mean of the normalised streams, from the up projection's column segments |
 | `matvec_q.comp` | `mixup_<fmt>` | Stream mixer, a single token: the up projection with the mixing applied (its rows are stored by element and stream) |
-| `q4_resnorm.comp` | `q4_resnorm` | A block's output (or the experts' weighted sum and the shared expert) added back to each stream, and the streams normalised for the mixer that follows |
+| `q4_resnorm.comp` | `q4_resnorm`, `q4_resnorm4` (small batches: four elements per lane, every load sent first) | A block's output (or the experts' weighted sum and the shared expert) added back to each stream, and the streams normalised for the mixer that follows |
 | `q4_combine.comp` | `q4_combine` | The same residual without the norm, where no mixer follows at once (before the n-gram embedding and the logits) |
 | `q4_route.comp`, `q4_route_pick.comp` | `q4_route`, `q4_route_pick` | Expert routing: the router's logits in 16 column segments, then the choice of experts and their softmax weights |
 | `q4_ple_gate.comp` | `q4_ple_gate` | n-gram embedding: the gate of each stream and the normalised gated value |

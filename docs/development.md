@@ -70,7 +70,9 @@ the right thing on the card, or how fast. For that:
    one at a time, from the same state, with the experts each way chose), `gfxi test-context`.
    Qwen 4's prediction block: `gfxi test-mtp` (the card against the reference at every position of a text, `--guess`: with the tokens as guesses).
 4. **Speed**: `gfxi bench <model.gguf>`, with `--batch N --each-logits` for the small batches and
-   `--profile` for the time per kernel. The first measurement after a pause reads low: the card
+   `--profile` for the time per kernel (every step a submission of its own: for large batches) or `--timeline` (the device's clock inside the one submission: for single tokens and small batches, whose steps are short; [item 30](lab-notes.md#item-30)).
+   `gfxi run --near X` reports the tokens whose two largest logits are closer than X, where a text can part from another run's.
+   The first measurement after a pause reads low: the card
    raises its clocks under sustained load only. So does the first after the model file has left
    the page cache (another model's file pushes it out): the token embeddings, and Qwen 4's
    n-gram rows, are read from the mapped file during the prompt ([item 25](lab-notes.md#item-25)).

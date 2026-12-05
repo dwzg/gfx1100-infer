@@ -49,7 +49,7 @@ int cmd_bench(int argc, char **argv) {
     bool blocks = false;
     bool kv8 = false, no_wmma = false, profile = false, wmma_sweep = false, shapes = false, each_logits = false;
     int guess = 0;
-    bool mtp = false;
+    bool mtp = false, timeline = false;
     for (int i = 0; i < argc; i++) {
         std::string a = argv[i];
         auto next = [&]() -> const char * {
@@ -65,6 +65,7 @@ int cmd_bench(int argc, char **argv) {
         else if (a == "--no-wmma") no_wmma = true;
         else if (a == "--tile") setenv("GFX_TILE", next(), 1);   // tokens per workgroup in the batched kernels: 2 or 4
         else if (a == "--profile") profile = true;
+        else if (a == "--timeline") profile = timeline = true;   // the same table from the device's clock inside one submission
         else if (a == "--wmma") wmma_sweep = true;
         else if (a == "--shapes") shapes = true;
         else if (a == "--each-logits") each_logits = true;
@@ -183,22 +184,25 @@ int cmd_bench(int argc, char **argv) {
         if (profile) {
             // Every dispatch as its own submission, timed until it has finished.
             auto run_profile = [&](const char *what, int n_eval, int n_each) {
-                dev.set_profile(true);
+                dev.set_profile(!timeline);
+                dev.set_timeline(timeline);
                 gpu.clear_programs();
                 dev.profile_clear();
                 gpu.eval(toks.data(), n_each);
                 dev.profile_clear();
                 for (int i = 0; i < n_eval; i++) gpu.eval(toks.data() + i * n_each % std::max(1, n_tokens - n_each), n_each);
                 dev.set_profile(false);
+                dev.set_timeline(false);
                 gpu.clear_programs();
-                const double ovh = dev.profile_overhead();
+                const double ovh = timeline ? 0 : dev.profile_overhead();
                 double total = 0, total_net = 0;
                 for (auto &e : dev.profile()) {
                     total += e.seconds;
                     total_net += e.seconds - e.count * ovh;
                 }
                 printf("\nprofile, %s: %.2f ms per pass in %s separate submissions (%.1f us each when empty); net of that %.2f ms\n", what,
-                       total / n_eval * 1e3, "its dispatches as", ovh * 1e6, total_net / n_eval * 1e3);
+                       total / n_eval * 1e3, timeline ? "one submission, by the device's clock; not" : "its dispatches as", ovh * 1e6,
+                       total_net / n_eval * 1e3);
                 printf("  %-34s %7s %10s %10s %7s\n", "step", "calls", "ms/pass", "net ms", "share");
                 for (auto &e : dev.profile()) {
                     const double net = (e.seconds - e.count * ovh) / n_eval * 1e3;

@@ -81,22 +81,22 @@ b13004, the first that loads the model.
 
 | `UD-Q4_K_S` | gfxi | llama.cpp, Vulkan (b13004) |
 |---|---|---|
-| Generation, start of a context | 173.0 tok/s (5.78 ms per token) | 126.9 |
-| Generation, 30,000 tokens in | 153.8 tok/s (6.50 ms; over an all-zero cache, `--skip`) | 115.6 (8.65 ms; from a 30,000-token prompt with and without 256 generated tokens) |
-| Prompt, batches of 2 / 4 / 8, logits after each | 296.6 / 499.6 / 787.1 (240.3 / 425.4 / 587.5 before [item 28](lab-notes.md#item-28)) | 241.5 / 418.3 / 579.2 |
-| Prompt, batches of 16 / 32 / 64 | 1,103 / 1,551 / 2,074 (763.5 / 1,348 / 2,070 before) | 655.5 / 1,025 / 1,518 |
+| Generation, start of a context | 186.4 tok/s (5.36 ms per token; 173.0 before [item 30](lab-notes.md#item-30)) | 126.9 |
+| Generation, 30,000 tokens in | 165.3 tok/s (6.05 ms; over an all-zero cache, `--skip`) | 115.6 (8.65 ms; from a 30,000-token prompt with and without 256 generated tokens) |
+| Prompt, batches of 2 / 4 / 8, logits after each | 318.1 / 538.9 / 816.0 (240.3 / 425.4 / 587.5 before [item 28](lab-notes.md#item-28)) | 241.5 / 418.3 / 579.2 |
+| Prompt, batches of 16 / 32 / 64 | 1,128 / 1,550 / 2,074 (763.5 / 1,348 / 2,070 before) | 655.5 / 1,025 / 1,518 |
 | Prompt, batches of 128 / 256 / 512 | 2,848 / 3,698 / 4,445 | 2,234 / 2,962 / 3,867 |
 | Prompt, a 5,476-token text, batches of 256 / 512 / 1,024 / 2,048 | 3,240 / 3,884 / 4,278 / 3,829 | not measured / 3,444 / 4,006 / 4,194 |
 | Prompt of 30,000 tokens, average | 3,711 (batches of 512), 3,980 (1,024); a 30,663-token text 3,637 and 4,029 | 2,812 (its default, 2,048 with 512 at a time) |
 | Prompt, a batch 30,000 tokens deep | 3,941 | not measured |
-| Generation, rewriting a 70-line file with one name changed (1,200 tokens out, `gfxi run`) | 752 tok/s with lookup (639 before item 28), 155 without (the same text) | not measured |
-| Generation with the model's own guesses (`--mtp`, [item 29](lab-notes.md#item-29)), 400 tokens of code / prose / a rewrite | 208.7 / 193.2 / 219.8 (164.6 / 164.3 / 163.0 without, the same text) | 160.0 / 151.9 / 166.8 with `--spec-type draft-mtp` (126.5 without) |
+| Generation, rewriting a 70-line file with one name changed (1,200 tokens out, `gfxi run`) | 803 tok/s with lookup (639 before item 28), 169 without (the same text) | not measured |
+| Generation with the model's own guesses (`--mtp`, [item 29](lab-notes.md#item-29)), 400 tokens of code / prose / a rewrite | 225.6 / 215.1 / 236.4 (180 / 180 / 178 without; the same text for the first and the last) | 160.0 / 151.9 / 166.8 with `--spec-type draft-mtp` (126.5 without) |
 | `UD-IQ2_XXS` | | |
-| Generation, start of a context / 30,000 tokens in | 178.1 / 159.6 | 152.4 / not measured |
+| Generation, start of a context / 30,000 tokens in | 203 / 183.8 | 152.4 / not measured |
 | Prompt, 512 benchmark tokens | 4,465 | 3,575 |
 | Prompt, the 5,476-token text, batches of 256 / 512 / 1,024 / 2,048 | 3,279 / 3,911 / 4,312 / 4,416 | not measured / 3,173 / 3,711 / 3,901 |
 | Prompt of 30,000 tokens, batches of 512 | 3,733 | not measured |
-| The rewrite | 725 with lookup (584 before item 28), 160 without (the same text) | not measured |
+| The rewrite | 774 with lookup (584 before item 28), 178 without (the same text) | not measured |
 
 The rows without the word text feed both engines arbitrary tokens (`gfxi bench`,
 `llama-bench -p 512 -n 0 -b <batch>`); the text rows are `gfxi run` and `llama-completion` on

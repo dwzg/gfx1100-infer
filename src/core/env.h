@@ -26,6 +26,7 @@ namespace gfx {
     X(ATTN_OLD,          "fallback", "a single query on the multi-query attention kernels") \
     X(NO_SEG,            "fallback", "matrix products not split into column segments") \
     X(SEG_TARGET,        "tuning",   "workgroups a single-token product is split for (default 320; three times that for table formats)") \
+    X(SEG_Q8,            "tuning",   "the same for Q8_0 matrices alone") \
     X(BSEG_TARGET,       "tuning",   "the same for the portable batched kernels: \"plain\" or \"plain,table\"") \
     X(TILE,              "tuning",   "tokens per workgroup of the portable batched kernels (2 to 8, or 16)") \
     X(TILE_POW2,         "fallback", "tiles of 2, 4, 8 and 16 tokens only, as before every size had its kernel") \
@@ -57,6 +58,8 @@ namespace gfx {
     X(Q4_FILL_SERIAL,    "fallback", "Qwen 4: a batch's n-gram rows fetched from the table by one thread") \
     X(Q4_NO_GATHER,      "fallback", "Qwen 4: the sparse attention scored over every position, the unchosen ones masked") \
     X(Q4_NO_DENSE,       "fallback", "Qwen 4: the block selection's steps also while no query sees more blocks than its budget") \
+    X(Q4_PAIR_WHOLE,     "fallback", "Qwen 4: the experts' gate and up projection of a single token with one lane per row, not four") \
+    X(Q4_RESNORM16,      "fallback", "Qwen 4: a small batch's residual and norm with 16 elements per lane, as large batches have it, not 4") \
     X(Q4_SHEXP_AFTER,    "fallback", "Qwen 4: the shared expert of a single token or a small batch after the routed ones, not step by step beside them") \
     X(Q4_NO_XW,          "fallback", "Qwen 4: expert products on the portable tile kernels") \
     X(INK_NO_FULL_WMMA,  "fallback", "Inkling: full-context layers' batch attention on the portable kernels") \

@@ -194,6 +194,10 @@ GpuModel::GpuModel(Device &dev, const GGUF &g, const Qwen4Desc &desc, int n_ctx,
     Q4 &q = *q4_;
     q.d = desc;
     mtp_ = mtp && desc.has_mtp;
+    // This model's products are small and waited for one after the other; a Q8_0 matrix (cheap to
+    // decode) is read as fast from half the workgroups, which are started sooner and leave fewer
+    // partial results to sum (a token 5.41 ms instead of 5.56 on the 4-bit file, 1 to 2% on the 2-bit).
+    seg_target_q8_ = 160;
     const Qwen4Desc &D = q.d;
     // The parts of the description the shared code reads.
     d_.arch = Arch::Qwen35;
@@ -918,7 +922,9 @@ void GpuModel::q4_layer(Pass &pass, int il, const Buffer &res, bool &normed, con
                 float eps;
                 uint32_t flags, hc, used;
             } pc{n, pa.segs, pa.stride, d_.norm_eps, (pass.halves ? 1u : 0u) | (experts ? 2u : 0u) | (shexp ? 12u : 0u) | (grouped ? 16u : 0u), hc, U};
-            p.dispatch(dev_.pipeline("q4_resnorm"),
+            // four elements per lane where the step is waited for and not a matter of throughput
+            const bool el4 = !pass.halves && N < q.group_min && pa.segs <= 16 && U <= 8 && !env(Env::Q4_RESNORM16);
+            p.dispatch(dev_.pipeline(el4 ? "q4_resnorm4" : "q4_resnorm"),
                        {W(res), R(pa.buf), R(next->norm), W(q.xn.v), W(q.xn.s), W(pass.halves ? q.xn.h : dummy_), R(q.inj), R(experts ? q.dn : dummy_),
                         R(experts ? q.wts : dummy_), R(grouped ? q.qof : dummy_), R(shexp ? a.h.v : dummy_), R(shexp ? ql.shexp_gate : dummy_)},
                        &pc, sizeof pc, N * hc);
@@ -1110,7 +1116,10 @@ void GpuModel::q4_layer(Pass &pass, int il, const Buffer &res, bool &normed, con
                                 q.xind.sub(64ull + 16ull * c, 12));
     } else {
         PcExpert pe{n / ql.gu_fmt->sb_cols, stride, rows, 0, 0u, U, n, n / 16};
-        p.dispatch(dev_.pipeline(std::string("expertpair") + (ql.gu_fmt->kernel + 6)),
+        // A single token: each row's columns in four parts (its experts' 128 workgroups otherwise walk all
+        // the columns alone: 20 us, 15.5 in parts). From two tokens on there are waves enough, and the
+        // parts cost more than they give (a batch of 8 at 792 tok/s against 818).
+        p.dispatch(dev_.pipeline(std::string(N > 1 || env(Env::Q4_PAIR_WHOLE) ? "expertpair" : "expertpair4") + (ql.gu_fmt->kernel + 6)),
                    {R(ql.gate_up), R(a.h.v), R(a.h.s), W(q.eact), R(ql.ones), R(table_for(ql.gu_fmt)), R(q.ids), W(q.eacts)}, &pe, sizeof pe, stride / 64, U,
                    N);
         if (along) record_swiglu(pass, l, 4, true);

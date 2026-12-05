@@ -1,7 +1,9 @@
 // Unit tests of the parts that need neither a model nor a GPU: the JSON value, the lookup of
 // guesses, and the weight decoders' block sizes. Run by CTest (`ctest --test-dir build`).
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <random>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -10,6 +12,7 @@
 #include "core/env.h"
 #include "core/json.h"
 #include "core/lookup.h"
+#include "core/sampler.h"
 #include "core/gguf.h"
 
 using namespace gfx;
@@ -148,7 +151,61 @@ void test_chat_format() {
 
 }  // namespace
 
+// The sampler finds its candidates through the largest logit of every block of 64: against the
+// plain way (sort the whole vocabulary), and the most likely token against std::max_element,
+// with equal logits among the largest.
+static void test_sampler() {
+    const int n = 5000;
+    uint64_t state = 12345;
+    auto rnd = [&] {
+        state = state * 6364136223846793005ull + 1442695040888963407ull;
+        return (uint32_t)(state >> 33);
+    };
+    for (int round = 0; round < 200; round++) {
+        std::vector<float> l(n);
+        for (auto &v : l) v = (float)(rnd() % 20000) / 1000.0f - 10.0f;
+        for (int i = 0; i < 12; i++) l[rnd() % n] = 11.0f + (float)(rnd() % 4);   // equal ones at the top
+        CHECK(gfx::argmax(l.data(), n) == (int32_t)(std::max_element(l.begin(), l.end()) - l.begin()));
+        gfx::SamplerParams p;
+        p.temperature = 0.8f;
+        p.top_k = 1 + (int)(rnd() % 12);
+        p.top_p = round % 2 ? 0.9f : 1.0f;
+        p.seed = round;
+        // the plain way, with the same order among equal logits (the lower token first)
+        std::vector<std::pair<float, int32_t>> c(n);
+        for (int i = 0; i < n; i++) c[i] = {l[i], i};
+        std::sort(c.begin(), c.end(), [](const auto &a, const auto &b) { return a.first > b.first || (a.first == b.first && a.second < b.second); });
+        c.resize(p.top_k);
+        const float mx = c[0].first;
+        double sum = 0;
+        for (auto &e : c) sum += e.first = std::exp((e.first - mx) / p.temperature);
+        if (p.top_p < 1.0f) {
+            double acc = 0;
+            size_t cut = c.size();
+            for (size_t i = 0; i < c.size(); i++)
+                if ((acc += c[i].first / sum) >= p.top_p) {
+                    cut = i + 1;
+                    break;
+                }
+            c.resize(cut);
+            sum = 0;
+            for (auto &e : c) sum += e.first;
+        }
+        std::mt19937_64 rng(p.seed);
+        const double r = std::uniform_real_distribution<double>(0.0, sum)(rng);
+        double acc = 0;
+        int32_t want = c.back().second;
+        for (auto &e : c)
+            if (r < (acc += e.first)) {
+                want = e.second;
+                break;
+            }
+        CHECK(gfx::Sampler(p).sample(l.data(), n) == want);
+    }
+}
+
 int main() {
+    test_sampler();
     test_chat_format();
     test_json();
     test_lookup();

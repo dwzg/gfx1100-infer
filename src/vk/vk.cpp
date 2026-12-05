@@ -624,6 +624,8 @@ std::string Device::describe_pipeline(const std::string &shader, const std::vect
 
 // ---- Program ----
 
+static const uint32_t k_stamps = 16384;
+
 Program::Program(Device &dev) : dev_(dev), profile_(dev.profiling() || env(Env::TRACE)) {
     VkCommandBufferAllocateInfo ai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
     ai.commandPool = dev_.pool_;
@@ -634,11 +636,27 @@ Program::Program(Device &dev) : dev_(dev), profile_(dev.profiling() || env(Env::
     check(vkCreateFence(dev_.dev_, &fi, nullptr, &fence_), "vkCreateFence");
     VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
     check(vkBeginCommandBuffer(cmd_, &bi), "vkBeginCommandBuffer");
+    if (dev_.timeline_ && !profile_) {
+        VkQueryPoolCreateInfo qi{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
+        qi.queryType = VK_QUERY_TYPE_TIMESTAMP;
+        qi.queryCount = k_stamps;
+        check(vkCreateQueryPool(dev_.dev_, &qi, nullptr, &stamp_pool_), "vkCreateQueryPool");
+        vkCmdResetQueryPool(cmd_, stamp_pool_, 0, k_stamps);
+        stamps_ = true;
+    }
 }
 Program::~Program() {
+    if (stamp_pool_) vkDestroyQueryPool(dev_.dev_, stamp_pool_, nullptr);
     vkDestroyFence(dev_.dev_, fence_, nullptr);
     if (!segs_.empty()) vkFreeCommandBuffers(dev_.dev_, dev_.pool_, (uint32_t)segs_.size(), segs_.data());
     vkFreeCommandBuffers(dev_.dev_, dev_.pool_, 1, &cmd_);
+}
+
+// Timeline: the device's clock when it gets here, which is after everything the step waits for.
+void Program::stamp(const std::string &name) {
+    if (!stamps_ || stamp_names_.size() >= k_stamps) return;
+    vkCmdWriteTimestamp(cmd_, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, stamp_pool_, (uint32_t)stamp_names_.size());
+    stamp_names_.push_back(name);
 }
 
 // Profiling: close the command buffer recorded so far as a step called `name` and start the next.
@@ -765,6 +783,7 @@ void Program::dispatch(const Pipeline *p, const std::vector<Binding> &bindings, 
     if (gx == 0 || gy == 0 || gz == 0) return;
     if (skipped(label_ + "_" + p->name)) return;
     prepare(p, bindings, pc, pc_bytes);
+    stamp(label_ + " " + p->name);
     vkCmdDispatch(cmd_, gx, gy, gz);
     if (profile_) next_segment(label_ + " " + p->name);
 }
@@ -772,6 +791,7 @@ void Program::dispatch(const Pipeline *p, const std::vector<Binding> &bindings, 
 void Program::dispatch_indirect(const Pipeline *p, const std::vector<Binding> &bindings, const void *pc, size_t pc_bytes, const Buffer &args) {
     if (skipped(label_ + "_" + p->name)) return;
     prepare(p, bindings, pc, pc_bytes);
+    stamp(label_ + " " + p->name);
     vkCmdDispatchIndirect(cmd_, args.handle, args.offset);
     if (profile_) next_segment(label_ + " " + p->name);
 }
@@ -783,6 +803,7 @@ void Program::copy(const Buffer &src, const Buffer &dst) {
     pending_reads_.push_back(rs);
     pending_writes_.push_back(rd);
     VkBufferCopy region{src.offset, dst.offset, std::min(src.size, dst.size)};
+    stamp(label_ + " copy");
     vkCmdCopyBuffer(cmd_, src.handle, dst.handle, 1, &region);
     if (profile_) next_segment("copy");
 }
@@ -807,6 +828,7 @@ void Program::finish() {
     if (finished_) return;
     // Make results visible to the host and to later submissions.
     barrier();
+    stamp("end");
     check(vkEndCommandBuffer(cmd_), "vkEndCommandBuffer");
     finished_ = true;
 }
@@ -836,6 +858,20 @@ void Program::run() {
         e.seconds += std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     }
     submit(cmd_);
+    if (stamps_ && stamp_names_.size() > 1) {
+        std::vector<uint64_t> t(stamp_names_.size());
+        check(
+            vkGetQueryPoolResults(dev_.dev_, stamp_pool_, 0, (uint32_t)t.size(), t.size() * 8, t.data(), 8, VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT),
+            "vkGetQueryPoolResults");
+        VkPhysicalDeviceProperties pp;
+        vkGetPhysicalDeviceProperties(dev_.phys_, &pp);
+        for (size_t i = 0; i + 1 < t.size(); i++) {
+            Device::ProfileEntry &e = dev_.profile_data_[stamp_names_[i]];
+            e.name = stamp_names_[i];
+            e.count++;
+            e.seconds += double(t[i + 1] - t[i]) * pp.limits.timestampPeriod * 1e-9;
+        }
+    }
 }
 
 }  // namespace gfx

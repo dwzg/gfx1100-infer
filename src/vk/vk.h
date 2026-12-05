@@ -95,12 +95,17 @@ class Program {
     void barrier();
     void prepare(const Pipeline *p, const std::vector<Binding> &bindings, const void *pc, size_t pc_bytes);
     void next_segment(const std::string &name);
+    void stamp(const std::string &name);
     Device &dev_;
     VkCommandBuffer cmd_ = VK_NULL_HANDLE;
     // Profiling: every step is its own command buffer, submitted and timed on its own.
     bool profile_ = false;
     std::vector<VkCommandBuffer> segs_;
     std::vector<std::string> seg_names_;
+    // Timeline: a timestamp before every step, inside the one submission (see Device::set_timeline).
+    bool stamps_ = false;
+    VkQueryPool stamp_pool_ = VK_NULL_HANDLE;
+    std::vector<std::string> stamp_names_;
     std::string label_;
     VkFence fence_ = VK_NULL_HANDLE;
     std::vector<Range> pending_reads_, pending_writes_;
@@ -155,6 +160,10 @@ class Device {
     // until it has finished to an entry named "<label> <kernel>". That costs a submission per
     // dispatch (see `profile_overhead`), so totals are only meaningful for steps much longer than it.
     void set_profile(bool on) { profile_ = on; }
+    // The other way to profile: programs recorded while this is on stay one submission and write the
+    // device's clock before every step. A step's time is then what passed until the next step could
+    // start, so a step that nothing waits for counts for the step that does. Same table (`profile`).
+    void set_timeline(bool on) { timeline_ = on; }
     bool profiling() const { return profile_; }
     struct ProfileEntry {
         std::string name;
@@ -200,7 +209,7 @@ class Device {
     std::map<std::string, std::unique_ptr<Pipeline>> pipelines_;
     std::map<std::string, VkShaderModule> modules_;
     uint64_t allocated_ = 0;
-    bool profile_ = false;
+    bool profile_ = false, timeline_ = false;
     std::map<std::string, ProfileEntry> profile_data_;
 };
 

@@ -132,8 +132,10 @@ void GpuModel::matmul(Program &p, const Matrix &m, const Vec &x, const Buffer &y
     Buffer part;
     if (seg_ && !batched && m.fmt && m.chunks.size() == 1) {
         const bool lut = m.fmt->type == T_IQ4_XS || m.fmt->type == T_IQ4_NL || m.fmt->type == T_NVFP4;
-        uint32_t target = lut ? 1024 : 320;
+        const bool q8 = m.fmt->type == T_Q8_0;
+        uint32_t target = lut ? 1024 : q8 ? seg_target_q8_ : 320;
         if (const char *e = env(Env::SEG_TARGET)) target = (uint32_t)atoi(e) * (lut ? 3 : 1);
+        if (const char *e = env(Env::SEG_Q8)) target = q8 ? (uint32_t)atoi(e) : target;
         const uint32_t n_sb = m.n_in / m.fmt->sb_cols, groups = (m.n_out + 63) / 64;
         segs = std::min(n_sb, (target + groups - 1) / groups);
         if (segs > 1) {

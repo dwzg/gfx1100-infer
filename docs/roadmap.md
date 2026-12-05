@@ -33,8 +33,14 @@ What is open, roughly in the order it would be taken up.
      tokens; [item 27](lab-notes.md#item-27)). Only fewer reads would help: the table on the
      card fits beside the 2-bit file only.
    - Not measured: the other quantisations (`gfxi plan` only), the model behind `gfxi serve` with Claude Code.
+   - Generation ([item 30](lab-notes.md#item-30)): 5.4 ms a token where reading the weights
+     takes 3.5; the rest is about 680 steps at 2 to 3 us each. Steps that could be merged:
+     the mixer's down projection with its activation, the delta-net's three small steps,
+     the router's product with the choice of experts. The output projection is 0.58 ms of
+     every token and of every draft; a draft needs only the largest logit, so a coarser
+     copy of the matrix would do for it.
    - The multi-token-prediction block gives one guess per step (`--mtp`,
-     [item 29](lab-notes.md#item-29)): +18 to +35% generation. Open: a second guess from the
+     [item 29](lab-notes.md#item-29)): +20 to +33% generation. Open: a second guess from the
      block's own output where the first is nearly always right; guesses in `gfxi chat`;
      `gfxi plan` with the block; whether it should be on by default where the context that
      is left is enough.

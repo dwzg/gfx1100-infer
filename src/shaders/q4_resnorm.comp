@@ -12,6 +12,11 @@
 // their rows by (token, slot) or (flags 16) by the place qof gives, plus (flags 4) the shared
 // expert's result in a, scaled (flags 8) by sigmoid(wg . h).
 // A lane takes one block of 16 elements, as in norm2.comp.
+// EL4 is the kernel for a single token and small batches, whose step this is 78 times a token and
+// waited for each time: a lane takes four elements, and loads everything it will need at once.
+// (With the sums as loops of `segs` and `used` rounds, each round's load was waited for before the
+// next was sent: 10 partial results, or 8 and 8 experts, 4.7 us a step.) At most 16 partial
+// results and 8 experts, and without the half-precision copy.
 #include "common.glsl"
 layout(local_size_x = 512) in;
 layout(binding = 0) buffer BX { vec4 x[]; };                  // the streams, [token][hc][n]
@@ -30,6 +35,60 @@ layout(push_constant) uniform PC { uint n; uint segs; uint seg_stride; float eps
 #include "half.glsl"
 shared float part[512];
 
+#ifdef EL4
+#extension GL_KHR_shader_subgroup_clustered : require
+#define MAXSEG 16u
+#define MAXU 8u
+void main() {
+    uint g = gl_WorkGroupID.x, t = g / pc.hc, lid = gl_LocalInvocationID.x, b = 4u * lid, base = g * pc.n, xi = (base + b) >> 2, ti = (t * pc.n + b) >> 2;
+    bool on = b < pc.n;
+    uint bq = on ? b : 0u;   // lanes beyond the stream load its first elements and write nothing
+    xi = (base + bq) >> 2; ti = (t * pc.n + bq) >> 2;
+    bool parts = (pc.flags & 2u) == 0u || (pc.flags & 4u) != 0u, exps = (pc.flags & 2u) != 0u, gated = (pc.flags & 8u) != 0u;
+    // every load first
+    vec4 as[MAXSEG], ds[MAXU];
+    float wt[MAXU];
+    if (parts)
+        for (uint s = 0u; s < MAXSEG; s++) as[s] = a[((s < pc.segs ? s : 0u) * pc.seg_stride + t * pc.n + bq) >> 2];
+    if (exps)
+        for (uint u = 0u; u < MAXU; u++) {
+            uint pr = t * pc.used + (u < pc.used ? u : 0u), row = (pc.flags & 16u) != 0u ? qof[pr] : pr;
+            ds[u] = dn[(row * pc.n + bq) >> 2];
+            wt[u] = u < pc.used ? wts[pr] : 0.0;
+        }
+    vec4 gw = vec4(0.0), gh = vec4(0.0);
+    if (gated) { gw = wg[bq >> 2]; gh = h[ti]; }
+    vec4 x0 = x[xi], w0 = w[((g % pc.hc) * pc.n + bq) >> 2];
+    float kk = inj[g];
+    vec4 o = vec4(0.0);
+    if (parts)
+        for (uint s = 0u; s < MAXSEG; s++) if (s < pc.segs) o += as[s];
+    if (gated) {
+        float d = subgroupAdd(on ? dot(gw, gh) : 0.0);
+        if (gl_SubgroupInvocationID == 0u) part[gl_SubgroupID] = d;
+        barrier();
+        float all = 0.0;
+        for (uint s = 0u; s < gl_NumSubgroups; s++) all += part[s];
+        o *= sigmoid(all);
+        barrier();
+    }
+    if (exps)
+        for (uint u = 0u; u < MAXU; u++) o += wt[u] * ds[u];
+    vec4 v = on ? x0 + kk * o : vec4(0.0);
+    if (on) x[xi] = v;
+    float tot = subgroupAdd(dot(v, v));
+    if (gl_SubgroupInvocationID == 0u) part[gl_SubgroupID] = tot;
+    barrier();
+    float all = 0.0;
+    for (uint s = 0u; s < gl_NumSubgroups; s++) all += part[s];
+    v *= inversesqrt(all / float(pc.n) + pc.eps) * w0;
+    float bs = subgroupClusteredAdd(v.x + v.y + v.z + v.w, 4u);
+    if (on) {
+        y[xi] = v;
+        if ((lid & 3u) == 0u) ys[(base + b) >> 4] = bs;
+    }
+}
+#else
 void main() {
     uint g = gl_WorkGroupID.x, t = g / pc.hc, b = 16u * gl_LocalInvocationID.x, base = g * pc.n, xi = (base + b) >> 2, ti = (t * pc.n + b) >> 2;
     bool on = b < pc.n;
@@ -78,3 +137,4 @@ void main() {
         if ((pc.flags & 1u) != 0u) { uint hi = (base + b + t * H_PAD) >> 3; yh[hi] = uvec4(halves(v0), halves(v1)); yh[hi + 1u] = uvec4(halves(v2), halves(v3)); }
     }
 }
+#endif

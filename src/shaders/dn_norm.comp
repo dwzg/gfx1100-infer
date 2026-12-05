@@ -21,7 +21,11 @@ layout(push_constant) uniform PC { uint hv_total; float eps; uint segs; uint str
 void main() {
     uint j = gl_LocalInvocationID.x, S = gl_WorkGroupSize.x, ob = (gl_WorkGroupID.y * pc.hv_total + gl_WorkGroupID.x) * S + j;
     float v = raw[ob], zv = 0.0;
-    for (uint g = 0u; g < pc.segs; g++) zv += z[g * pc.stride + ob];
+    for (uint k = 0u; k < pc.segs; k += 8u) {   // eight loads at a time (see psum.comp)
+        float p[8];
+        for (uint i = 0u; i < 8u; i++) p[i] = z[min(k + i, pc.segs - 1u) * pc.stride + ob];
+        for (uint i = 0u; i < 8u; i++) zv = k + i < pc.segs ? zv + p[i] : zv;
+    }
     float part = subgroupAdd(v * v);
     if (gl_SubgroupInvocationID == 0u) red[gl_SubgroupID] = part;
     barrier();

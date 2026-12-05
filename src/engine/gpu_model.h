@@ -209,6 +209,7 @@ class GpuModel {
     static constexpr uint32_t k_wmma_waves =
         960;   // waves a matrix-instruction product is spread over (measured: 160 waves run at half the speed; 1,280 is 1% slower in the model, 640 3%)
     bool seg_ = false, flushing_ = false;   // segmenting allowed (while recording a program that watches its steps)
+    uint32_t seg_target_q8_ = 320;   // workgroups a single-token product of a Q8_0 matrix is split for
     void flush_sums(Program &p);
     void watch_sums(Program &p);   // from here on, a step that touches a pending sum's result gets it summed first
     uint64_t batch_part_bytes() const;

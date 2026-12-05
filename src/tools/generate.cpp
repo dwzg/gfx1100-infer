@@ -49,12 +49,14 @@ int cmd_run(int argc, char **argv) {
                 "                [--save-state file] [--load-state file]   keep / reuse a processed prompt\n"
                 "                [--lookup N]   guess the next tokens where the last N repeat something in the context (GPU; same output, faster on copied "
                 "text)\n"
-                "                [--mtp]        Qwen 4: guess the token after the next with the model's own prediction block (GPU; same output, faster)\n");
+                "                [--mtp]        Qwen 4: guess the token after the next with the model's own prediction block (GPU; faster)\n"
+                "                [--near X]     report tokens whose two largest logits are closer than X\n");
         return 2;
     }
     std::string prompt, logits_path, save_path, load_path, system_prompt, effort, device = "gpu";
     bool think = true;
     int n_predict = 64, n_ctx = 0, threads = (int)std::thread::hardware_concurrency();
+    float near = 0;
     bool chat = false, kv8 = false, ctx_max = false;
     double reserve_gib = 0.25;
     int batch = 0, lookup_n = 0;
@@ -93,6 +95,7 @@ int cmd_run(int argc, char **argv) {
         else if (a == "--save-state") save_path = next();
         else if (a == "--load-state") load_path = next();
         else if (a == "--lookup") lookup_n = atoi(next());
+        else if (a == "--near") near = (float)atof(next());   // report tokens whose two largest logits are closer than this
         else if (a == "--mtp") mtp = true;
         else throw std::runtime_error("unknown option " + a);
     }
@@ -207,7 +210,23 @@ int cmd_run(int argc, char **argv) {
     int n_drafts = 0, n_drafts_right = 0;
     const int nv = (int)logits->size();
     int run_len = 4;   // tokens per guess: 4, then twice as many after every guess that held, up to what the engine takes
-    for (int32_t t = sampler.sample(logits->data(), nv); n_gen < n_predict && !tok.is_eog(t);) {
+    // --near: where a text can go another way. A pass of several tokens rounds differently from a
+    // pass of one, and of two logits this close either can be the larger.
+    int n_picked = 0;
+    auto pick = [&](const float *lg) {
+        const int32_t t = sampler.sample(lg, nv);
+        if (near > 0) {
+            const int32_t a = argmax(lg, nv);
+            float second = -3e38f;
+            for (int i = 0; i < nv; i++)
+                if (i != a && lg[i] > second) second = lg[i];
+            if (lg[a] - second < near)
+                fprintf(stderr, "[near: token %d, the two largest logits %.4f and %.4f, %.1e apart]\n", n_picked, lg[a], second, lg[a] - second);
+        }
+        n_picked++;
+        return t;
+    };
+    for (int32_t t = pick(logits->data()); n_gen < n_predict && !tok.is_eog(t);) {
         emit(t);
         if (n_gen >= n_predict) break;
         int32_t group[16] = {t};
@@ -224,18 +243,18 @@ int cmd_run(int argc, char **argv) {
         bool from_block = false;
         if (n == 1 && drafting && n_gen + 1 <= n_predict && gpu->n_past() + 2 <= gpu->n_ctx()) {
             const float *dl = gpu->draft(t);
-            group[1] = (int32_t)(std::max_element(dl, dl + nv) - dl);
+            group[1] = argmax(dl, nv);
             if (!tok.is_eog(group[1])) {
                 n = 2;
                 from_block = true;
             }
         }
         if (n == 1) {
-            t = sampler.sample(eval(&t, 1).data(), nv);
+            t = pick(eval(&t, 1).data());
             continue;
         }
         std::vector<int32_t> out;
-        const int kept = gpu->eval_guess(group, n, [&](const float *lg) { return sampler.sample(lg, nv); }, out);
+        const int kept = gpu->eval_guess(group, n, pick, out);
         if (from_block) {
             n_drafts++;
             n_drafts_right += kept - 1;
@@ -422,14 +441,13 @@ int cmd_chat(int argc, char **argv) {
 // Messages API server (for Claude Code and other clients of that API).
 int cmd_serve(int argc, char **argv) {
     if (argc < 1) {
-        fprintf(stderr,
-                "usage: gfxi serve <model.gguf> [--host 127.0.0.1] [--port 8080] [--api-key KEY] [--model-id NAME]\n"
-                "                  [--ctx N|max] [--reserve GiB] [--kv8] [--batch N] [--device name]\n"
-                "                  [--think auto|on|off] [--effort low|medium|high|xhigh] [--drop-thinking]\n"
-                "                  [--temp T] [--top-k K] [--top-p P] [--client-sampling]\n"
-                "                  [--conversations N] [--checkpoints N] [--prompt-cache DIR] [--log-prompts] [--dump-requests DIR]\n"
-                "                  [--lookup N]   guess the next tokens where the last N repeat something in the context (default 4, 0: off)\n"
-                "                  [--mtp]        Qwen 4: where lookup has no guess, the model's own prediction block gives one (same output, faster)\n");
+        fprintf(stderr, "usage: gfxi serve <model.gguf> [--host 127.0.0.1] [--port 8080] [--api-key KEY] [--model-id NAME]\n"
+                        "                  [--ctx N|max] [--reserve GiB] [--kv8] [--batch N] [--device name]\n"
+                        "                  [--think auto|on|off] [--effort low|medium|high|xhigh] [--drop-thinking]\n"
+                        "                  [--temp T] [--top-k K] [--top-p P] [--client-sampling]\n"
+                        "                  [--conversations N] [--checkpoints N] [--prompt-cache DIR] [--log-prompts] [--dump-requests DIR]\n"
+                        "                  [--lookup N]   guess the next tokens where the last N repeat something in the context (default 4, 0: off)\n"
+                        "                  [--mtp]        Qwen 4: where lookup has no guess, the model's own prediction block gives one (faster)\n");
         return 2;
     }
     ServerOptions so;

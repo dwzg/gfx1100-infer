@@ -25,7 +25,14 @@ void main() {
     for (uint i = 0u; i < pc.kw; i++) {
         // tap i reads the projection of token tk - hw + i
         float v = 0.0;
-        if (tk + i >= hw) { uint e = (tk + i - hw) * pc.c_total + c; for (uint g = 0u; g < pc.segs; g++) v += mixed[g * pc.stride + e]; }
+        if (tk + i >= hw) {
+            uint e = (tk + i - hw) * pc.c_total + c;
+            for (uint k = 0u; k < pc.segs; k += 8u) {   // eight loads at a time (see psum.comp)
+                float p[8];
+                for (uint j = 0u; j < 8u; j++) p[j] = mixed[min(k + j, pc.segs - 1u) * pc.stride + e];
+                for (uint j = 0u; j < 8u; j++) v = k + j < pc.segs ? v + p[j] : v;
+            }
+        }
         else v = hist[c * hw + tk + i];
         tap[i] = v;
         s += v * cw[c * pc.kw + i];

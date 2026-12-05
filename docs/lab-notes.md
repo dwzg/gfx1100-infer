@@ -37,6 +37,7 @@ the current ones are in [Performance](performance.md) and in the last notes.
 27. [Qwen 4's n-gram table off a cold disk](#item-27)
 28. [Qwen 4's small batches: the experts unsorted](#item-28)
 29. [Qwen 4's own guesses: the multi-token-prediction block](#item-29)
+30. [Qwen 4's single token: a clock inside the pass, loads sent together, and the host's share](#item-30)
 
 Two rules that apply to every measurement here are [at the end](#rules).
 
@@ -1126,7 +1127,9 @@ So: one draft. And a draft only pays if two tokens cost little more than one, wh
   choice is checked together with the sampled token as a guess of two (7.0 ms; 5.8 for one
   token). A wrong guess costs 0.3 ms more and nothing else: the block attends backwards
   only, and the streams it pairs the next token with are taken from the kept token's row.
-- The sampler is asked for every token in the same order, so the text is the same.
+- The sampler is asked for every token in the same order, so the text is the same as long as
+  the logits are: a pass of two tokens rounds differently from a pass of one, and where two
+  logits are nearly equal the text can go the other way ([item 30](#item-30) has a case).
 
 | `UD-Q4_K_S`, 400 tokens, tok/s | plain | `--mtp` | guesses right | llama.cpp, plain / MTP |
 |---|---|---|---|---|
@@ -1164,6 +1167,81 @@ Not done: two drafts per step where the first is nearly always right (the rewrit
 needs the block run on its own output; a gate on the draft's confidence (worth little:
 a guess pays from a 23% chance of being right); `gfxi chat`, which has no guesses at all;
 `gfxi plan` does not count the block.
+
+<a id="item-30"></a>
+
+## 30. Qwen 4's single token: a clock inside the pass, loads sent together, and the host's share
+
+A token of this model is 2.96 GB of weights, which the card reads in 3.5 ms, and it took
+5.8. The rest is the 744 steps that wait for one another, and the per-step profile could not
+say where: with every step as a submission of its own it added up to 14.4 ms, and its
+largest entries were not the pass's.
+
+**A clock inside the pass.** `gfxi bench --timeline` records the same pass as one
+submission with the device's clock written before every step (a timestamp query; the driver
+writes it after whatever the step waits for). A step's time is then what passed until the
+next step could start; steps that nothing waits for count for the one that is waited for.
+It costs nothing measurable (5.45 ms with the clock, 5.43 without), and it runs on Mesa's
+CPU driver.
+
+**What it showed, and what was done** (`UD-Q4_K_S`, us per step):
+
+| step, times per token | before | after | what |
+|---|---|---|---|
+| residual and norm (`q4_resnorm`), 78 | 4.7 | 2.8 | It summed 10 partial results, or 8 and 8 experts, in loops of `segs` and `used` rounds: each round's load was waited for before the next was sent. `q4_resnorm4` (single tokens and small batches) sends every load first, in loops of known length, and gives a lane four elements instead of sixteen |
+| sums of partial results: `psum`, `dn_norm`, `dn_prep`, `act_pair`; 30 to 40 each | 2.0 to 4.0 | 0.5 to 2.5 | the same, eight loads (four segments) at a time, added in the old order: Qwen 3.8 and Inkling keep their checksums |
+| the experts' gate and up projection, 40 | 20 | 15.5 | 128 workgroups that each walked all 2,048 columns alone, and took as long for two tokens as for one. `expertpair4`: each row's columns over four lanes, summed in shared memory before the activation. Only for a single token: from two on the plain kernel has waves enough and is faster (a batch of 8 at 818 tok/s against 792) |
+| the mixers' activation (`q4_hcact`), 81 | 2.6 | 1.8 | fewer partial results to sum, see below |
+
+**Fewer workgroups for Q8_0.** A single-token product is split over 320 workgroups, measured
+on Qwen 3.8's 5,120-row matrices. This model's matrices are smaller and Q8_0 is cheap to
+decode: with 160 a token is 5.41 ms instead of 5.56, and on the 2-bit file (whose large
+matrices are Q4_K and Q6_K, and want the 320) 1 to 2% faster. So 160 for Q8_0 in this
+engine only (`GFX_SEG_Q8`).
+
+**The host's share.** `gfxi run` gave 164.6 tok/s where the pass alone gives 172.7. The
+difference was `std::max_element` over 248,320 logits: 0.55 ms a token, a compare that waits
+for the one before it. With `--mtp` it ran twice a step, on the trunk's logits and on the
+draft's. Sampling with a temperature was 0.19 ms (the vocabulary as pairs, then a partial
+sort). Now the largest logit of every block of 64 is found first, 16 maxima side by side
+(vector instructions), and the candidates are the blocks with the largest maxima: 0.05 ms
+either way, the same token (the first of equal logits; among equal logits a sampler with a
+temperature now takes the lower token first, where the order was unspecified).
+
+| tok/s | before | now |
+|---|---|---|
+| `UD-Q4_K_S`, the pass alone, start of a context / 30,000 tokens in | 173.0 / 153.8 | 186.4 / 165.3 |
+| `gfxi run`, 400 tokens, code / prose / a rewrite | 164.6 / 164.3 / 163.0 | 180 / 180 / 178 (two runs between 172 and 180) |
+| the same with `--mtp` | 208.7 / 193.2 / 219.8 | 225.6 / 215.1 / 236.4 |
+| a guess of two / of four tokens | 7.0 / 8.1 ms | 6.6 / 7.7 ms |
+| the 70-line rewrite, lookup / plain | 752 / 155 | 803 / 169 |
+| `UD-IQ2_XXS`, the pass alone, start / 30,000 in | 178.1 / 159.6 | 203 / 183.8 |
+| `UD-IQ2_XXS`, `gfxi run`, code / prose, plain | 167.2 / 165.1 | 189.6 / 191.1 |
+| the same with `--mtp` | 213.9 / 204.7 | 231.6 / 223.4 |
+| `UD-IQ2_XXS`, the rewrite, lookup / plain | 725 / 160 | 774 / 178 |
+
+**A text that parted.** The prose task's 400 tokens with `--mtp` are no longer the bytes
+without it. `gfxi run --near 0.02` names the place: at token 196 the two largest logits are
+19.0097 and 19.0045 one token at a time, and 19.0064 and 19.0064 (1.1e-5 apart) where the
+token came from a guess of two. The two passes differ by 3e-3 in a logit of 19 (2e-4 of it,
+what `test-guess` and the reference comparisons measure), and that is more than the gap.
+Before this item's changes both fell on the same side; the other five texts still do. So
+"the same text" with guesses, from the lookup or from the block, holds for this model only
+where no two logits are that close, as for Inkling ([item 21](#item-21)).
+
+**Where a token is now** (5.43 ms; the timeline's sum by part): the delta-net layers'
+products and state 1.57 ms, the experts 1.41 (shared expert included), the stream mixers
+0.83, attention 0.63, the output projection 0.58, residual and norm 0.25. The large products
+read at 800 to 840 GB/s, which is the card. What is left over the 3.5 ms of reading is
+about 2.8 us for each of some 680 steps, and most steps are now near the 2 to 2.5 us that the
+smallest ones take. Fewer steps is what remains: the mixer's down projection with its
+activation (81 steps), the delta-net's three small steps as one (60), the choice of experts
+(5 us, in one workgroup: every lane counts the logits ahead of its own).
+
+Tried and not kept: eight lanes per row for the experts' projection (15.8 us, as four); a
+lower bound on the columns per workgroup instead of a number of workgroups (1,024 columns:
+5.75 ms); 96 workgroups (level with 160 on the 4-bit file, 12% slower on the 2-bit one when
+it applied to every format).
 
 <a id="rules"></a>
 

@@ -567,7 +567,7 @@ class Service {
                 bool from_block = false;
                 if (n == 1 && opt_.mtp) {
                     if (const float *dl = cache_.draft(token)) {
-                        group[1] = (int32_t)(std::max_element(dl, dl + cache_.logits().size()) - dl);
+                        group[1] = argmax(dl, (int)cache_.logits().size());
                         from_block = !tok_.is_eog(group[1]);
                         if (from_block) n = 2;
                     }
