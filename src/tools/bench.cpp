@@ -46,6 +46,7 @@ int cmd_bench(int argc, char **argv) {
     uint64_t mib = 2048;
     uint32_t wave = 0;
     int n_tokens = 512, batch = GpuModel::k_default_batch, n_ctx_opt = 0, skip = 0;
+    bool blocks = false;
     bool kv8 = false, no_wmma = false, profile = false, wmma_sweep = false, shapes = false, each_logits = false;
     for (int i = 0; i < argc; i++) {
         std::string a = argv[i];
@@ -65,6 +66,7 @@ int cmd_bench(int argc, char **argv) {
         else if (a == "--wmma") wmma_sweep = true;
         else if (a == "--shapes") shapes = true;
         else if (a == "--each-logits") each_logits = true;
+        else if (a == "--blocks") blocks = true;   // Qwen 4: how far the queries of the last batch agree on the blocks they attend to
         else if (a == "--ctx") n_ctx_opt = atoi(next());
         else if (a == "--skip") skip = atoi(next());
         else if (a == "--text") text = read_arg_text((std::string("@") + next()).c_str());   // tokens of this file instead of the arbitrary ones
@@ -100,10 +102,49 @@ int cmd_bench(int argc, char **argv) {
             gpu.reset();   // warm-up: builds the batch program
             if (skip > 0) gpu.skip_to(skip);
             t0 = std::chrono::steady_clock::now();
+            if (blocks) gpu.trace_experts(true);
             gpu.eval(toks.data(), np);
             double dt = seconds_since(t0);
             printf("prompt speed:     %.1f tok/s  (%d tokens in batches of %d%s)\n", np / dt, np, gpu.batch(),
                    skip > 0 ? (", " + std::to_string(skip) + " tokens deep, where batches may be cut shorter").c_str() : "");
+            if (blocks) {
+                // The last batch: per sparse layer, the blocks a query chose, those any query of a tile of 16
+                // chose, those any query of the batch chose, and the groups of 8 blocks a tile touches.
+                const int nb = gpu.batch();
+                std::vector<std::vector<std::vector<int>>> of(nb);
+                for (int i = 0; i < nb; i++) of[i] = gpu.blocks_of(i);
+                printf("blocks chosen in the last batch (%d queries ending at position %d):\n", nb, np);
+                for (size_t il = 0; il < of[0].size(); il++) {
+                    if (of[nb - 1][il].empty()) continue;
+                    double per_q = 0, per_tile = 0, groups = 0;
+                    int tiles = 0;
+                    std::vector<char> all;
+                    for (int t0 = 0; t0 < nb; t0 += 16, tiles++) {
+                        std::vector<char> u;
+                        for (int i = t0; i < std::min(nb, t0 + 16); i++) {
+                            per_q += of[i][il].size();
+                            for (int b : of[i][il]) {
+                                if ((size_t)b >= u.size()) u.resize(b + 1, 0);
+                                u[b] = 1;
+                            }
+                        }
+                        if (u.size() > all.size()) all.resize(u.size(), 0);
+                        for (size_t b = 0; b < u.size(); b++) {
+                            per_tile += u[b];
+                            all[b] |= u[b];
+                        }
+                        for (size_t b = 0; b < u.size(); b += 8) {
+                            bool any = false;
+                            for (size_t j = b; j < std::min(u.size(), b + 8); j++) any |= u[j] != 0;
+                            groups += any;
+                        }
+                    }
+                    size_t n_all = 0;
+                    for (char c : all) n_all += c;
+                    printf("  layer %2zu: %.0f per query, %.0f per tile of 16 queries (%.0f groups of 8 blocks), %zu in the batch, of %zu blocks\n", il,
+                           per_q / nb, per_tile / tiles, groups / tiles, n_all, all.size());
+                }
+            }
             gpu.reset();
         }
         // Generation speed: one token per submission.

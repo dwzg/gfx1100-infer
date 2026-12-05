@@ -15,7 +15,7 @@ layout(binding = 1) writeonly buffer BI { uint ids[]; };      // [token][used]
 layout(binding = 2) writeonly buffer BW { float wts[]; };     // [token][used]
 layout(push_constant) uniform PC { uint n_expert; uint used; float scale; } pc;
 shared vec4 pick[64];
-shared float red[16];
+shared float red[32];   // a partial sum per subgroup: 32 of them where a subgroup is 8 lanes (Mesa's CPU driver)
 shared float top;
 void main() {
     uint e = gl_LocalInvocationID.x, t = gl_WorkGroupID.x, b = t * SEGS * 256u + e;

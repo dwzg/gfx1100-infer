@@ -17,6 +17,19 @@ layout(binding = 2) writeonly buffer BAS { float acts[]; };   // [token][r / 16]
 layout(binding = 3) writeonly buffer BI { float inj[]; };     // [token][hc]
 layout(push_constant) uniform PC { uint r; uint hc; uint lo_stride; uint flags; uint segs; uint seg_stride; } pc;
 
+// A driver whose subgroups are narrower than 16 lanes (Mesa's CPU driver: 8) cannot sum a cluster
+// of 16; there the sums go through shared memory.
+shared float blk[64];
+float sum16(float v) {
+    if (gl_SubgroupSize >= 16u) return subgroupClusteredAdd(v, 16u);
+    uint l = gl_LocalInvocationID.x;
+    blk[l] = v;
+    barrier();
+    float b = 0.0;
+    for (uint k = 0u; k < 16u; k++) b += blk[(l & ~15u) + k];
+    return b;
+}
+
 void main() {
     uint j = gl_GlobalInvocationID.x, t = gl_WorkGroupID.y;
     bool on = j < pc.r + ((pc.flags & 1u) != 0u ? pc.hc : 0u);
@@ -31,7 +44,7 @@ void main() {
     }
     s /= float(pc.hc);
     float v = on && j < pc.r ? silu(s) : 0.0;
-    float b = subgroupClusteredAdd(v, 16u);
+    float b = sum16(v);
     if (!on) return;
     if (j < pc.r) {
         act[t * pc.r + j] = v;

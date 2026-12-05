@@ -898,6 +898,14 @@ for ten minutes: 441 tok/s instead of 1,260 in the run right after its file had 
 pushed out of the cache by another model's, 1,260 again in the next (its token embeddings
 are rows read from the mapped file as well).
 
+**Waves of 8.** The kernels written on the card had only run on the card, and the pull
+request's first CI run, on Mesa's CPU driver, gave NaN in every step. A subgroup there is 8
+lanes, not 32 or 64: the routing kept one partial sum per subgroup in an array of 16 and has
+32 subgroups there, and three kernels summed clusters of 16 lanes, which a subgroup of 8
+cannot hold (their sums go through shared memory on such a driver now). The CPU driver is
+unpacked from the distribution's package for local runs since
+(`VK_DRIVER_FILES=<its icd.json>`).
+
 **Where it stands** (`UD-Q4_K_S` / `UD-IQ2_XXS`, a 5,476-token text; [performance](performance.md#qwen-4)):
 | Batches of | 256 | 512 | 1,024 | 2,048 |
 |---|---|---|---|---|
