@@ -48,6 +48,7 @@ int cmd_bench(int argc, char **argv) {
     int n_tokens = 512, batch = GpuModel::k_default_batch, n_ctx_opt = 0, skip = 0;
     bool blocks = false;
     bool kv8 = false, no_wmma = false, profile = false, wmma_sweep = false, shapes = false, each_logits = false;
+    int guess = 0;
     for (int i = 0; i < argc; i++) {
         std::string a = argv[i];
         auto next = [&]() -> const char * {
@@ -66,6 +67,7 @@ int cmd_bench(int argc, char **argv) {
         else if (a == "--wmma") wmma_sweep = true;
         else if (a == "--shapes") shapes = true;
         else if (a == "--each-logits") each_logits = true;
+        else if (a == "--guess" && i + 1 < argc) guess = atoi(argv[++i]);   // the time of a guess of N tokens (eval_guess), all right and wrong from the second
         else if (a == "--blocks") blocks = true;   // Qwen 4: how far the queries of the last batch agree on the blocks they attend to
         else if (a == "--ctx") n_ctx_opt = atoi(next());
         else if (a == "--skip") skip = atoi(next());
@@ -159,6 +161,24 @@ int cmd_bench(int argc, char **argv) {
         else
             printf("generation speed: %.2f ms per token = %.1f tok/s  (reads %.2f GiB per token -> %.0f GB/s effective)\n", dt * 1e3, 1.0 / dt,
                    gpu.weight_bytes() / 1073741824.0, gpu.weight_bytes() / dt / 1e9);
+        if (guess > 1 && guess <= gpu.guess_max() && (int)toks.size() > guess + 1) {
+            std::vector<int32_t> out;
+            const int32_t nv = (int32_t)gpu.logits().size();
+            for (int wrong = 0; wrong < 2; wrong++) {
+                const int rounds = 24;
+                double sum = 0;
+                for (int r = -4; r < rounds; r++) {
+                    const int j = (r + 4) % ((int)toks.size() - guess - 1);
+                    int k = 0;
+                    auto t1 = std::chrono::steady_clock::now();
+                    const int kept = gpu.eval_guess(&toks[j], guess, [&](const float *) { return wrong ? (toks[j + 1] + 1) % nv : toks[j + ++k]; }, out);
+                    if (r >= 0) sum += seconds_since(t1);
+                    if (getenv("GUESS_DBG")) printf("%.2f ", seconds_since(t1) * 1e3);
+                    if (kept != (wrong ? 1 : guess)) throw std::runtime_error("the guess kept " + std::to_string(kept) + " tokens");
+                }
+                printf("a guess of %d tokens, %s: %.2f ms\n", guess, wrong ? "wrong from the second" : "all right", sum / rounds * 1e3);
+            }
+        }
         if (profile) {
             // Every dispatch as its own submission, timed until it has finished.
             auto run_profile = [&](const char *what, int n_eval, int n_each) {

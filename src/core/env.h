@@ -46,6 +46,7 @@ namespace gfx {
     X(INK_NO_XW,         "fallback", "Inkling: expert products on the portable tile kernels") \
     X(INK_XW_MIN,        "tuning",   "Inkling, Qwen 4: tiles of 16 pairs from which an expert takes the matrix instructions (default 2, Qwen 4: 1)") \
     X(INK_XW_NOPAD,      "fallback", "Inkling, Qwen 4: leftover pairs of an expert on the portable kernels instead of a padded tile") \
+    X(Q4_GROUP_MIN,      "tuning",   "Qwen 4: tokens in a batch from which its expert products go sorted by expert (default 48)") \
     X(Q4_NO_GROUP,       "fallback", "Qwen 4: a batch's expert products one (token, expert) pair at a time") \
     X(Q4_NO_MIXUP,       "fallback", "Qwen 4: a single token's stream mixing as a step after the up projection") \
     X(Q4_NO_RESNORM,     "fallback", "Qwen 4: the residual and the next mixer's norm as two steps") \
@@ -56,7 +57,7 @@ namespace gfx {
     X(Q4_FILL_SERIAL,    "fallback", "Qwen 4: a batch's n-gram rows fetched from the table by one thread") \
     X(Q4_NO_GATHER,      "fallback", "Qwen 4: the sparse attention scored over every position, the unchosen ones masked") \
     X(Q4_NO_DENSE,       "fallback", "Qwen 4: the block selection's steps also while no query sees more blocks than its budget") \
-    X(Q4_SHEXP_AFTER,    "fallback", "Qwen 4: a single token's shared expert after the routed ones, not step by step beside them") \
+    X(Q4_SHEXP_AFTER,    "fallback", "Qwen 4: the shared expert of a single token or a small batch after the routed ones, not step by step beside them") \
     X(Q4_NO_XW,          "fallback", "Qwen 4: expert products on the portable tile kernels") \
     X(INK_NO_FULL_WMMA,  "fallback", "Inkling: full-context layers' batch attention on the portable kernels") \
     X(INK_NO_ATTN_WMMA,  "fallback", "Inkling: window layers' batch attention on the portable kernels") \

@@ -35,6 +35,7 @@ the current ones are in [Performance](performance.md) and in the last notes.
 25. [Qwen 4 on the card: a token is 750 small steps](#item-25)
 26. [Qwen 4's sparse attention, computed over what it chose](#item-26)
 27. [Qwen 4's n-gram table off a cold disk](#item-27)
+28. [Qwen 4's small batches: the experts unsorted](#item-28)
 
 Two rules that apply to every measurement here are [at the end](#rules).
 
@@ -1062,6 +1063,35 @@ dropped from the cache before each first run:
   of the table cached instead of 0.9, and a different text ran its first time at 2,489
   instead of 2,402 tok/s; after 25 s of idle time there is nothing left to read.
   `GFX_Q4_TABLE_LAZY=1` turns the thread off, `GFX_Q4_TABLE_AROUND=1` the hint.
+
+<a id="item-28"></a>
+
+## 28. Qwen 4's small batches: the experts unsorted
+
+Found while costing the multi-token-prediction block: a guess of two tokens took 8.6 ms
+where one token takes 5.8, and a guess is only worth its second token if the pair costs
+little more than one. The profile of a batch of two against a single token (net of the
+dispatches' own time) had everything level or lower except the experts, 3.03 ms against
+1.47. A batch sorts its (token, expert) pairs by expert so that each expert's weights are
+read once for all its tokens ([item 25](#item-25)): a sort, tile lists and indirect counts,
+240 more steps per pass, and with two tokens there is nothing to share. The path of the
+single token, one pair at a time, takes any number of tokens.
+
+| `UD-Q4_K_S`, tok/s by batch size | 2 | 4 | 8 | 16 | 32 | 48 | 64 | 128 |
+|---|---|---|---|---|---|---|---|---|
+| sorted by expert | 240 | 425 | 588 | 764 | 1,348 | 1,773 | 2,063 | 2,856 |
+| a pair at a time | 297 | 500 | 787 | 1,103 | 1,551 | 1,709 to 1,814 | 1,980 | 2,261 |
+
+The pairs are sorted from 48 tokens on now (`GFX_Q4_GROUP_MIN`; on the 2-bit file sorting
+is 12% ahead at 48 and 4% behind at 32). Below that the shared expert also runs beside the
+routed ones step by step, as the single token's does (2% more).
+
+- A guess of two tokens: 7.0 ms (was 8.6), of four 8.1 ms.
+- The rewrite with lookup, whose guesses are batches of up to 16: 752 tok/s (was 639), on
+  the 2-bit file 725 (was 584). The text is the same.
+- Checked against the reference in batches of 2, 8 and 48: 7.2e-4, 6.4e-4, 1.8e-3.
+
+`gfxi bench --guess N` times a guess of N tokens, all right and wrong from the second.
 
 <a id="rules"></a>
 

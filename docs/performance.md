@@ -83,19 +83,19 @@ b13004, the first that loads the model.
 |---|---|---|
 | Generation, start of a context | 173.0 tok/s (5.78 ms per token) | 126.9 |
 | Generation, 30,000 tokens in | 153.8 tok/s (6.50 ms; over an all-zero cache, `--skip`) | 115.6 (8.65 ms; from a 30,000-token prompt with and without 256 generated tokens) |
-| Prompt, batches of 2 / 4 / 8, logits after each | 240.3 / 425.4 / 587.5 | 241.5 / 418.3 / 579.2 |
-| Prompt, batches of 16 / 32 / 64 | 763.5 / 1,348 / 2,070 | 655.5 / 1,025 / 1,518 |
+| Prompt, batches of 2 / 4 / 8, logits after each | 296.6 / 499.6 / 787.1 (240.3 / 425.4 / 587.5 before [item 28](lab-notes.md#item-28)) | 241.5 / 418.3 / 579.2 |
+| Prompt, batches of 16 / 32 / 64 | 1,103 / 1,551 / 2,074 (763.5 / 1,348 / 2,070 before) | 655.5 / 1,025 / 1,518 |
 | Prompt, batches of 128 / 256 / 512 | 2,848 / 3,698 / 4,445 | 2,234 / 2,962 / 3,867 |
 | Prompt, a 5,476-token text, batches of 256 / 512 / 1,024 / 2,048 | 3,240 / 3,884 / 4,278 / 3,829 | not measured / 3,444 / 4,006 / 4,194 |
 | Prompt of 30,000 tokens, average | 3,711 (batches of 512), 3,980 (1,024); a 30,663-token text 3,637 and 4,029 | 2,812 (its default, 2,048 with 512 at a time) |
 | Prompt, a batch 30,000 tokens deep | 3,941 | not measured |
-| Generation, rewriting a 70-line file with one name changed (1,200 tokens out, `gfxi run`) | 639 tok/s with lookup, 156 without (the same text) | not measured |
+| Generation, rewriting a 70-line file with one name changed (1,200 tokens out, `gfxi run`) | 752 tok/s with lookup (639 before item 28), 155 without (the same text) | not measured |
 | `UD-IQ2_XXS` | | |
 | Generation, start of a context / 30,000 tokens in | 178.1 / 159.6 | 152.4 / not measured |
 | Prompt, 512 benchmark tokens | 4,465 | 3,575 |
 | Prompt, the 5,476-token text, batches of 256 / 512 / 1,024 / 2,048 | 3,279 / 3,911 / 4,312 / 4,416 | not measured / 3,173 / 3,711 / 3,901 |
 | Prompt of 30,000 tokens, batches of 512 | 3,733 | not measured |
-| The rewrite | 584 with lookup, 160 without (the same text) | not measured |
+| The rewrite | 725 with lookup (584 before item 28), 160 without (the same text) | not measured |
 
 The rows without the word text feed both engines arbitrary tokens (`gfxi bench`,
 `llama-bench -p 512 -n 0 -b <batch>`); the text rows are `gfxi run` and `llama-completion` on

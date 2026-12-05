@@ -41,7 +41,7 @@ prompts, and level at batches of 2 to 8 tokens:
 | Prompt, a 5,476-token text, batches of 512 (the default of both) | 3,884 | 3,444 |
 | The same, each engine at its best batch size | 4,278 (batches of 1,024) | 4,194 (batches of 2,048) |
 | Prompt of 30,000 tokens | 3,711 | 2,812 |
-| Generation where the reply copies from the context (rewriting a file) | 639 with lookup, 156 without, the same text | not measured |
+| Generation where the reply copies from the context (rewriting a file) | 752 with lookup, 155 without, the same text | not measured |
 
 llama.cpp is build b12930 (b13004 for Qwen 4, which older builds do not load), except the load of the first model (b11541). All rows, how they were measured, and the ones at other batch sizes and depths are
 in [Performance](docs/performance.md).

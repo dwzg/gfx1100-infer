@@ -152,6 +152,7 @@ struct GpuModel::Q4 {
     Buffer ids_host;
     uint64_t trace_stride = 0;
     std::vector<uint32_t> xw_ok;   // (tensor type, product) pairs whose kernel passed the on-device check: 2 * type + (down ? 1 : 0)
+    uint32_t group_min = 48;       // tokens in a batch from which its (token, expert) pairs are sorted by expert (GFX_Q4_GROUP_MIN)
     uint32_t xw_min = 1;           // tiles of 16 an expert needs in a batch to go to the matrix instructions (text, 5,476 tokens: 1 is 1 to 7% ahead of 2)
     Buffer iq, ik, scr, sel;    // the indexer: queries, keys, scores, choice of blocks
     Buffer pkey, pval, pgated, pnormed;   // the n-gram embedding
@@ -422,7 +423,8 @@ GpuModel::GpuModel(Device &dev, const GGUF &g, const Qwen4Desc &desc, int n_ctx,
     if (q.kp && (4 * id) % q.kp) throw std::runtime_error("unexpected indexer dimensions");
     // A batch's expert products go by tiles of pairs of one expert, and every expert may leave up
     // to 15 places of its last tile empty.
-    const bool grouped = B > 1 && D.n_expert > 0 && D.n_ff_exp % 64 == 0 && !env(Env::Q4_NO_GROUP);
+    if (const char *e = env(Env::Q4_GROUP_MIN)) q.group_min = (uint32_t)std::max(2, atoi(e));
+    const bool grouped = B >= q.group_min && D.n_expert > 0 && D.n_ff_exp % 64 == 0 && !env(Env::Q4_NO_GROUP);
     const bool xw_bufs = grouped && wmma_ && !wmma_emu_ && B >= 32 && !env(Env::Q4_NO_XW);
     const uint64_t places = grouped ? B * U + 16ull * D.n_expert : B * U;
     // the experts' buffers: activations, results, (grouped) gate and up halves, (matrix instructions) half-precision inputs
@@ -904,11 +906,12 @@ void GpuModel::record_qwen4(Program &p, uint32_t N, bool all_logits, uint32_t at
         }
         p.label("experts");
         const float scale = D.expert_scale != 0.0f ? D.expert_scale : 1.0f;
-        // A single token's shared expert goes along with the routed ones, step by step: every step
+        // The shared expert of a single token, and of a batch too small for the sort by expert
+        // (a guess of two 7.3 ms instead of 7.5), goes along with the routed ones, step by step: every step
         // that reads what the one before it wrote waits for everything recorded so far, so the
         // two chains (route, pick, gate and up, down; and gate and up, activation, down) take
         // four waits side by side and six one after the other.
-        const bool shexp = ql.shexp_gate.valid(), along = shexp && N == 1 && !env(Env::Q4_SHEXP_AFTER);
+        const bool shexp = ql.shexp_gate.valid(), along = shexp && (N == 1 || N < q.group_min) && !env(Env::Q4_SHEXP_AFTER);
         if (env(Env::Q4_ROUTE_OLD)) {
             PcRoute pr{ne, U, scale, 2u, n};
             p.dispatch(dev_.pipeline("ink_route"), {R(a.h.v), R(ql.router), R(dummy_), W(q.ids), W(q.wts)}, &pr, sizeof pr, N);
@@ -931,7 +934,11 @@ void GpuModel::record_qwen4(Program &p, uint32_t N, bool all_logits, uint32_t at
         p.label("experts");
         if (q.trace) p.copy(q.ids.sub(0, 4ull * N * U), q.ids_host.sub(4ull * il * q.trace_stride, 4ull * N * U));
         const uint32_t ff = D.n_ff_exp, rows = 2 * ff, stride = (rows + 63) / 64 * 64, dstride = (n + 63) / 64 * 64;
-        const bool grouped = N > 1 && q.tinfo.valid();
+        // Sorting the pairs by expert pays from about 48 tokens on: below that few pairs share
+        // an expert, and the sort and its lists are steps a small batch waits for (a guess of
+        // two tokens 7.3 ms instead of 8.6, batches of 16 at 1,099 tok/s instead of 764; at 48
+        // the 4-bit file is level and the 2-bit one 12% ahead sorted; at 64, 2,063 against 1,980).
+        const bool grouped = N >= q.group_min && q.tinfo.valid();
         if (grouped) {
             // A batch: the pairs are sorted by expert, and each expert's weights are read once for
             // the tokens that chose it, as Inkling's are (GpuModel::ink_experts). One pair at a
