@@ -222,6 +222,16 @@ void GGUF::open(const std::string &path, bool allow_truncated) {
         throw std::runtime_error("gguf: the parts hold " + std::to_string(tensors.size()) + " tensors, the first part says " + std::to_string(n_expected));
 }
 
+bool GGUF::locate(const TensorInfo &t, std::string &path, uint64_t &offset) const {
+    for (size_t i = 0; i < maps_.size(); i++)
+        if (t.data && t.data >= maps_[i].first && t.data + t.nbytes <= maps_[i].first + maps_[i].second) {
+            path = paths_[i];
+            offset = (uint64_t)(t.data - maps_[i].first);
+            return true;
+        }
+    return false;
+}
+
 void GGUF::open_part(const std::string &path, bool allow_truncated, bool first) {
     int fd = ::open(path.c_str(), O_RDONLY);
     if (fd < 0) throw std::runtime_error("cannot open " + path + ": " + strerror(errno));
@@ -236,6 +246,7 @@ void GGUF::open_part(const std::string &path, bool allow_truncated, bool first) 
     if (m == MAP_FAILED) throw std::runtime_error("cannot mmap " + path);
     const uint8_t *map = (const uint8_t *)m;
     maps_.emplace_back(map, (size_t)part_size);
+    paths_.push_back(path);
     file_size += part_size;
 
     Cursor c{map, (size_t)part_size};

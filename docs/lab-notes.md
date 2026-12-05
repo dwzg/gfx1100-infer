@@ -34,6 +34,7 @@ the current ones are in [Performance](performance.md) and in the last notes.
 24. [A table of sixteen levels is a polynomial](#item-24)
 25. [Qwen 4 on the card: a token is 750 small steps](#item-25)
 26. [Qwen 4's sparse attention, computed over what it chose](#item-26)
+27. [Qwen 4's n-gram table off a cold disk](#item-27)
 
 Two rules that apply to every measurement here are [at the end](#rules).
 
@@ -1027,6 +1028,40 @@ of them this token needs more of was not looked for. Open ([roadmap](roadmap.md)
 `gfxi compare` has `--ctx` since, to repeat the first batches of a long comparison with
 the buffers of the long one. (A test file cut to 1,750 bytes for the same purpose had 495
 tokens, and so did not contain the token.)
+
+<a id="item-27"></a>
+
+## 27. Qwen 4's n-gram table off a cold disk
+
+The table stays in the mapped file ([item 25](#item-25)), and the first prompt after it has
+left the page cache ran at a third of the speed. Four things were tried, on a text of 5,476
+tokens in batches of 512 (`UD-Q4_K_S`, 3,911 tok/s with the table cached), the table
+dropped from the cache before each first run:
+
+| | first run | read from the disk |
+|---|---|---|
+| as it was | 1,339 tok/s | 625 MB |
+| the mapping marked as read at random (`MADV_RANDOM`) | 1,717 | 229 MB |
+| and a batch's rows asked for before they are read (`MADV_WILLNEED`) | 1,784 | 229 MB |
+| a thread walking the mapped table in the background | 138 | all of it |
+| a thread reading the table's file in the background, waiting during row fetches | 1,717 | what it gets to |
+
+- **The hint is the gain.** A page fault in a mapped file reads the pages around it too,
+  nearly three times what the rows need here.
+- **The disk is the limit after that.** A test program reading random pages of the file
+  gets 5,200 reads a second with one thread and 39,000 with 16, 64 or 256 (an SSD under
+  LUKS); the text needs 58,000 pages. Asking for a batch's rows ahead therefore changes
+  nothing, and costs 1.4% with everything cached (3,856 tok/s), so it is not in.
+- **Reading the whole table is cheap in sequence**, 25 s at 451 MB/s, and that is what the
+  background thread does. Through the mapping it was a disaster: the row fetches waited
+  behind it for as long as it ran (40 s cold, and 1.5 s more on the next run with every
+  page cached). Reading the file with `pread` does not touch the mapping, and the thread
+  waits while a batch fetches its rows, so the first prompt is as fast as without it
+  (30,663 tokens cold: 1,914 and 1,921 tok/s).
+- **What it buys** is every later text. After that cold prompt of 16 s the thread had 5.1 GiB
+  of the table cached instead of 0.9, and a different text ran its first time at 2,489
+  instead of 2,402 tok/s; after 25 s of idle time there is nothing left to read.
+  `GFX_Q4_TABLE_LAZY=1` turns the thread off, `GFX_Q4_TABLE_AROUND=1` the hint.
 
 <a id="rules"></a>
 

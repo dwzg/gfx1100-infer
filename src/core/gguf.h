@@ -122,6 +122,8 @@ class GGUF {
     std::string arch_key(std::string_view suffix) const { return architecture + "." + std::string(suffix); }
 
     const TensorInfo *tensor(std::string_view name) const;
+    // The file (part) a tensor's data is mapped from and its offset there; false if it has none.
+    bool locate(const TensorInfo &t, std::string &path, uint64_t &offset) const;
 
     std::string architecture;
     uint32_t version = 0;
@@ -134,6 +136,7 @@ class GGUF {
   private:
     void open_part(const std::string &path, bool allow_truncated, bool first);
     std::vector<std::pair<const uint8_t *, size_t>> maps_;   // one mapping per part
+    std::vector<std::string> paths_;                         // and its file
     std::map<std::string, size_t, std::less<>> meta_index_, tensor_index_;
 };
 

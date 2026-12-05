@@ -4,11 +4,17 @@
 // the residual streams and their mixers, the n-gram embedding, the indexer of the sparse
 // attention and the mixture of experts. Sequences, paging and state copies are shared with the
 // other architectures.
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <unistd.h>
+
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstring>
 #include <stdexcept>
+#include <thread>
 
 #include "core/env.h"
 #include "core/quant.h"
@@ -91,6 +97,21 @@ struct GpuModel::Q4Mix {
 };
 
 struct GpuModel::Q4 {
+    // The n-gram table stays in the mapped file, and a token reads 16 rows from anywhere in it:
+    // out of the page cache each row is a read from the disk, for every text with n-grams that
+    // were not read before (the first prompt after a cold start ran at 1,217 to 1,776 tok/s
+    // instead of 3,900 to 4,460). A thread reads the file's part with the table once in the
+    // background, which brings it into the page cache (GFX_Q4_TABLE_LAZY: not). It reads the
+    // file and does not touch the mapping: walking the mapped pages was tried first and held
+    // the row fetches up for as long as it ran, 40 s cold and 1.5 s with everything cached. It
+    // waits while a batch fetches its rows (fill_busy), so that those come first on the disk.
+    std::thread warm;
+    std::atomic<bool> warm_stop{false};
+    std::atomic<int> fill_busy{0};
+    ~Q4() {
+        warm_stop = true;
+        if (warm.joinable()) warm.join();
+    }
     Qwen4Desc d;
     struct Layer {
         Q4Mix attn_mix, ffn_mix;
@@ -487,6 +508,33 @@ GpuModel::GpuModel(Device &dev, const GGUF &g, const Qwen4Desc &desc, int n_ctx,
         }
     }
     if (D.ple_layer >= 0) {
+        // A row is one or two pages and the next one is somewhere else: without this hint a page
+        // fault reads the pages around it as well, nearly three times what is wanted (625 MB
+        // instead of 229 MB for a text of 5,476 tokens), from a disk that gives 39,000 random
+        // reads a second at any queue depth. Asking for a batch's rows ahead of reading them
+        // (MADV_WILLNEED) was tried for that reason and gains nothing, and costs 1.4% once cached.
+        if (!env(Env::Q4_TABLE_AROUND)) {
+            const uintptr_t a0 = (uintptr_t)D.ple_table->data & ~(uintptr_t)4095, a1 = (uintptr_t)D.ple_table->data + D.ple_table->nbytes;
+            madvise((void *)a0, a1 - a0, MADV_RANDOM);
+        }
+        std::string path;
+        uint64_t off = 0;
+        if (!env(Env::Q4_TABLE_LAZY) && D.ple_table->nbytes > (64ull << 20) && g.locate(*D.ple_table, path, off))
+            q.warm = std::thread([path, off, bytes = D.ple_table->nbytes, stop = &q.warm_stop, busy = &q.fill_busy] {
+                const int fd = ::open(path.c_str(), O_RDONLY);
+                if (fd < 0) return;
+                std::vector<char> buf(1 << 20);
+                for (uint64_t o = 0; o < bytes && !stop->load();) {
+                    if (busy->load() > 0) {
+                        std::this_thread::sleep_for(std::chrono::microseconds(200));
+                        continue;
+                    }
+                    const ssize_t r = ::pread(fd, buf.data(), (size_t)std::min<uint64_t>(buf.size(), bytes - o), (off_t)(off + o));
+                    if (r <= 0) break;
+                    o += (uint64_t)r;
+                }
+                ::close(fd);
+            });
         const uint64_t E = (uint64_t)D.ple_heads() * D.ple_head_dim;
         q.emb = scratch_vec(B * E);
         q.emb_host = dev_.alloc_host(4ull * B * E);
@@ -653,8 +701,10 @@ void GpuModel::q4_fill(const int32_t *tokens, int n, uint32_t pos0) {
                 for (int i = 0; i < nh * hd; i++) e[i] *= D.ple_scale;
         }
     };
+    q.fill_busy++;   // the background read of the table waits
     if (n >= 32 && !env(Env::Q4_FILL_SERIAL)) parallel_ranges((uint64_t)n, 8, fill);
     else fill(0, (uint64_t)n);
+    q.fill_busy--;
     if (undecoded) throw std::runtime_error("no decoder for the n-gram table");
 }
 

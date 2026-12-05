@@ -120,7 +120,9 @@ What to know about these numbers:
 - **The n-gram table and the page cache.** Every token needs 16 rows from anywhere in the
   table. Out of the page cache each is a read from the disk: the first prompt after the file
   has left the cache runs at 1,776 tok/s instead of 4,460 (398 before the rows were fetched
-  by several threads). The measurements here are second runs.
+  by several threads), which is what the disk gives. A thread reads the table into the cache
+  in the background, 25 s from this disk, so that only the texts of that first half minute
+  pay ([item 27](lab-notes.md#item-27)). The measurements here are second runs.
 - **Depth costs little.** The indexer chooses 2,048 positions per query once a context is
   longer than that, and scores and value sums are computed for those only: from a list per
   query for single tokens, and for prompt batches, once a context is longer than 6,144

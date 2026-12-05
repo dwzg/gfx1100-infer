@@ -146,7 +146,9 @@ n-gram table in main memory, so the weights on the card decide. `gfxi plan` for 
 The working buffers grow with the prompt batch (`--batch`), which is why the measured column
 falls with it; the plan assumes batches of 256. The n-gram table is read row by row from the
 mapped file: the first prompt after a cold start gets its rows from the disk and runs at well
-under half the speed of the next.
+under half the speed of the next. The engine reads the table into the page cache in the
+background after loading (`GFX_Q4_TABLE_LAZY=1`: not), which needs its 10.7 GiB of free memory
+to stay there.
 
 Inkling 2 Mini (`UD-Q4_K_M`, 15.0 GiB of weights on the GPU) keeps a context-length cache in only
 8 of its 48 cache slots; the other 40 keep a 1,024-token sliding window. Its cache therefore costs

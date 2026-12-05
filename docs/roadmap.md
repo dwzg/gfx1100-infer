@@ -28,8 +28,10 @@ What is open, roughly in the order it would be taken up.
      same) where single tokens are 3.0e-3; attention and the experts' kernels both
      contribute ([item 26](lab-notes.md#item-26)). To find: which half-precision operand it
      is, and what a second product for the low part of the queries would cost.
-   - The first prompt after a cold start reads its n-gram rows from the disk (1,776 tok/s
-     instead of 4,460).
+   - The first prompt after a cold start reads its n-gram rows from the disk, at the 39,000
+     random reads a second this disk gives (1,717 tok/s instead of 3,911 for a text of 5,476
+     tokens; [item 27](lab-notes.md#item-27)). Only fewer reads would help: the table on the
+     card fits beside the 2-bit file only.
    - Not measured: the other quantisations (`gfxi plan` only), the model behind `gfxi serve` with Claude Code.
      Not implemented: the multi-token-prediction block.
 2. The wave-64 probe of [item 12](lab-notes.md#item-12) on the multi-query attention kernels of [item 16](lab-notes.md#item-16), now

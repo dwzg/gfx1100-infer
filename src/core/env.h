@@ -51,6 +51,8 @@ namespace gfx {
     X(Q4_NO_RESNORM,     "fallback", "Qwen 4: the residual and the next mixer's norm as two steps") \
     X(Q4_ROUTE_OLD,      "fallback", "Qwen 4: expert routing in one workgroup per token (ink_route)") \
     X(Q4_IDX_OLD,        "fallback", "Qwen 4: the sparse attention's blocks scored and chosen in one workgroup per query") \
+    X(Q4_TABLE_LAZY,     "fallback", "Qwen 4: the n-gram table is not read into memory in the background after loading") \
+    X(Q4_TABLE_AROUND,   "fallback", "Qwen 4: page faults in the n-gram table read the pages around them as well (no MADV_RANDOM)") \
     X(Q4_FILL_SERIAL,    "fallback", "Qwen 4: a batch's n-gram rows fetched from the table by one thread") \
     X(Q4_NO_GATHER,      "fallback", "Qwen 4: the sparse attention scored over every position, the unchosen ones masked") \
     X(Q4_NO_DENSE,       "fallback", "Qwen 4: the block selection's steps also while no query sees more blocks than its budget") \
