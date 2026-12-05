@@ -5,9 +5,8 @@ What is open, roughly in the order it would be taken up.
 1. Qwen 4 (Qwen4-35B-A3B, December 2026). Done: reading the file (also split into two parts),
    the tokenizer, a CPU reference (against llama.cpp on the real file and a NumPy pass on a tiny
    one), the chat format and server prompts, and the GPU engine, checked against the reference
-   on Mesa's CPU driver with a tiny model ([Verification](verification.md)). Next: the real
-   file on the card (`gfxi compare`, `gfxi bench`; the IQ2 expert kernels with their codebooks
-   have not run on a device), then speed. What is known to be slow: every (token, expert) pair
+   on Mesa's CPU driver with a tiny model and the real file ([Verification](verification.md)).
+   Next: the real file on the card (`gfxi compare`, `gfxi bench`), then speed. What is known to be slow: every (token, expert) pair
    of a prompt batch reads its expert's weights (Inkling's batches sort the pairs by expert and
    read each expert once; that path takes no codebook formats yet); the attention of a batch
    runs on the portable kernels, which apply the sparse attention's mask (the matrix-instruction
