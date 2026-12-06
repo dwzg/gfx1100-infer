@@ -757,7 +757,7 @@ void Program::prepare(const Pipeline *p, const std::vector<Binding> &bindings, c
 }
 
 // Diagnostic: GFX_SKIP=a,b leaves out every step whose "label kernel" name contains one of the
-// given strings. The results are then wrong; what it shows is the time of a forward pass without
+// given strings (a copy's is "label_copy"). The results are then wrong; what it shows is the time of a forward pass without
 // those steps, in one submission, which the per-step profile (separate submissions) cannot.
 static bool skipped(const std::string &name) {
     static const std::vector<std::string> pats = [] {
@@ -807,6 +807,7 @@ void Program::dispatch_indirect(const Pipeline *p, const std::vector<Binding> &b
 }
 
 void Program::copy(const Buffer &src, const Buffer &dst) {
+    if (skipped(label_ + "_copy")) return;
     if (before_step) before_step({R(src), W(dst)});
     Range rs{src.handle, src.offset, src.offset + src.size}, rd{dst.handle, dst.offset, dst.offset + dst.size};
     if (overlaps(pending_writes_, rs) || overlaps(pending_writes_, rd) || overlaps(pending_reads_, rd)) barrier();

@@ -1274,7 +1274,8 @@ void GpuModel::record_qwen4(Program &p, uint32_t N, bool all_logits, uint32_t at
         p.label("output");
         matmul(p, output_, a.h, logits_all_, N);
         flush_sums(p);
-        p.copy(logits_all_.sub(0, 4ull * N * d_.n_vocab), logits_all_host_.sub(0, 4ull * N * d_.n_vocab));
+        if (top_active()) record_top(p, logits_all_, N, d_.n_vocab);
+        else p.copy(logits_all_.sub(0, 4ull * N * d_.n_vocab), logits_all_host_.sub(0, 4ull * N * d_.n_vocab));
     } else if (no_logits) flush_sums(p);
     else {
         // The last mixer is the output norm; the logits of the last token.
@@ -1282,7 +1283,8 @@ void GpuModel::record_qwen4(Program &p, uint32_t N, bool all_logits, uint32_t at
         p.label("output");
         matmul(p, output_, a.h_last, a.logits, 1);
         flush_sums(p);
-        p.copy(a.logits, logits_host_);
+        if (top_active()) record_top(p, a.logits, 1, d_.n_vocab);
+        else p.copy(a.logits, logits_host_);
     }
     seg_ = false;
     p.before_step = nullptr;

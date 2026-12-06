@@ -1465,6 +1465,72 @@ bus's speed) and the n-gram rows' way to the card 20.
 
 <a id="rules"></a>
 
+<a id="item-32"></a>
+
+## 32. The logits' way to the host: the card picks what the sampler reads
+
+Once per token, whatever the depth, the last step of a pass was a copy: the logits, 248,320
+floats, from the card's memory to the host's. 52 us by the timeline, of which the copy is
+37 (a megabyte at what the bus gives, 27 GB/s) and the rest the output product's sums, which
+nothing had waited for before. The host then copied the megabyte once more and read it a
+third time for the sampler: 0.06 ms of every token in all. A guess multiplies it: a
+megabyte per guessed position, 0.53 ms of a 14.4 ms pass of 16 tokens before the host has
+read any of it.
+
+The sampler does not need the megabyte. Since [item 30](#item-30) it takes the largest of
+every block of 64 logits first and then reads only the blocks with the k largest maxima,
+for k candidates: the k largest logits are in those (a logit in any other block has k larger
+ones before it). So the card does that part and sends the blocks (`GpuModel::top_blocks`):
+
+- `logit_bmax`: the largest of every block of 64, as a key that orders like the logits when
+  compared as integers, with the two zeros alike;
+- `logit_pick`: the k blocks with the largest keys, of equal keys the lower blocks first, which
+  is the order the host's sampler takes them in. The method is the sparse attention's choice
+  of blocks ([item 31](#item-31), `q4_idx_take`): a lane keeps 32 keys in registers, the k-th
+  largest is found by its bits, 8 at a time, and equal keys are ranked only where not all
+  of them are taken;
+- `logit_take`: the logits of those blocks, 260 bytes each with the block's number.
+
+| us per token | all the logits | k = 1 | k = 20 |
+|---|---|---|---|
+| the output product's sums, with the first step that waits | (in the copy) | 15 (with the maxima) | 15 |
+| choice of blocks | | 6 | 6 |
+| their logits, and the two copies | 52 | 3 | 3 |
+
+What the sampler draws from k blocks or more is what it drew from all the logits: the same
+candidates in the same order, since equal logits are ordered by token. `gfxi run` asks for
+one block (two with `--near`), `gfxi chat` and the server for as many as the sampler's
+top-k; without a top-k (or beyond 64) the logits cross as before. All the logits of the last
+token are still to be had (`logits()`, saved contexts, the conversation cache's
+checkpoints): they stay on the card and are fetched with a submission of their own when
+somebody asks. `GFX_NO_TOP=1` is the old way; `gfxi bench` sends one block as `gfxi run`
+does, `--top 0` all.
+
+| `UD-Q4_K_S` | all the logits | the sampler's blocks |
+|---|---|---|
+| One token at the start, the pass alone (4-bit / 2-bit file) | 193.9 / 215.9 tok/s | 196.8 / 219.0 |
+| 28,672 tokens into a text | 184.4 / 202.0 | 187.0 / 204.5 |
+| A guess of 16 tokens, all right | 14.4 ms | 13.9 |
+| `gfxi run`, 400 tokens of code / prose / a rewrite | 184.5 / 186.8 / 183.8 | 190.9 / 189.1 / 188.9 |
+| the same with `--mtp` | 239.7 / 222.1 / 240.6 | 245.2 / 230.1 / 250.5 (243 / 228 / 246 in the final run) |
+| Rewriting a file with lookup, 1,200 tokens (4-bit / 2-bit) | 823 / 797 | 881 / 850 |
+| the same sampled (temperature 0.7, top-k 20), 600 tokens | 744 | 787 |
+
+A token is 5.08 ms (5.15). The guesses gain most: every guessed position had its megabyte.
+
+`gfxi test-top` checks the card's choice against the host's from all the logits: on rows
+made for it (random, few values, all equal, negative ones with both zeros, the largest in
+the last short block, rising, falling, more blocks with the largest value than are taken),
+for 1, 2, 5, 20 and 64 blocks, and on the model's own logits one token at a time and as
+guesses with a wrong token at each place, where the logits fetched afterwards must be those
+of a run that sent them all. The texts are the same bytes with and without: greedy, sampled
+(temperature 0.7 with top-k 20 and lookup; 0.9 with top-k 40 and top-p 0.95), with `--mtp`,
+and the server's replies.
+
+Not done: Qwen 3.8 and Inkling still send all their logits (a smaller share of their tokens,
+0.3% of Qwen 3.8's 21 ms; Inkling's soft cap would be applied to the blocks). The output product's sums and the
+blocks' maxima could be one step.
+
 ## Two rules for measuring on this card
 
 **One submission may not run for two seconds.** amdgpu's `lockup_timeout` resets the GPU

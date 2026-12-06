@@ -206,6 +206,24 @@ static void test_sampler() {
                 break;
             }
         CHECK(gfx::Sampler(p).sample(l.data(), n) == want);
+        // The same from the blocks of 64 that hold the largest logits, as the card sends them:
+        // as many blocks as candidates, or more; the largest and the second largest from two.
+        if (round % 5 == 0) l[n - 1 - rnd() % 8] = 20.0f;   // the largest in the last, short block
+        std::vector<int32_t> blk;
+        std::vector<float> val;
+        for (int extra = 0; extra < 3; extra++) {
+            gfx::top_blocks(l.data(), n, p.top_k + 3 * extra, blk, val);
+            const gfx::LogitView v{n, nullptr, (int)blk.size(), blk.data(), val.data()};
+            CHECK(gfx::Sampler(p).sample(v) == gfx::Sampler(p).sample(l.data(), n));
+            CHECK(gfx::argmax(v) == gfx::argmax(l.data(), n));
+        }
+        gfx::top_blocks(l.data(), n, 2, blk, val);
+        const gfx::LogitView two{n, nullptr, (int)blk.size(), blk.data(), val.data()}, all{n, l.data()};
+        const int32_t a = gfx::argmax(two);
+        CHECK(a == gfx::argmax(all) && gfx::runner_up(two, a) == gfx::runner_up(all, a));
+        gfx::SamplerParams greedy;
+        greedy.temperature = 0;
+        CHECK(gfx::Sampler(greedy).sample(two) == a && gfx::Sampler(greedy).blocks_needed() == 1 && gfx::Sampler(p).blocks_needed() == p.top_k);
     }
 }
 

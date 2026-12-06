@@ -24,6 +24,7 @@ void GpuModel::reset() {
 void GpuModel::state_clear() {
     for (const Buffer &b : state_bufs_) dev_.fill_zero(b);
     std::fill(logits_.begin(), logits_.end(), 0.0f);
+    logits_stale_ = false;
 }
 
 void GpuModel::skip_to(int n) {
@@ -229,7 +230,7 @@ void GpuModel::state_save(std::vector<uint8_t> &out) {
         snap_save_->run();
         memcpy(out.data(), snap_.mapped, recurrent_bytes_);
     }
-    memcpy(out.data() + recurrent_bytes_, logits_.data(), 4 * logits_.size());
+    memcpy(out.data() + recurrent_bytes_, logits().data(), 4 * logits_.size());
 }
 
 void GpuModel::state_load(const std::vector<uint8_t> &in) {
@@ -239,6 +240,7 @@ void GpuModel::state_load(const std::vector<uint8_t> &in) {
         snap_load_->run();
     }
     memcpy(logits_.data(), in.data() + recurrent_bytes_, 4 * logits_.size());
+    logits_stale_ = false;
 }
 
 namespace {
@@ -286,7 +288,7 @@ void GpuModel::save_state(const std::string &path, const std::vector<int32_t> &t
     h.model_bytes = g_.file_size;
     f.write(&h, sizeof h);
     f.write(tokens.data(), tokens.size() * 4);
-    f.write(logits_.data(), logits_.size() * 4);
+    f.write(logits().data(), logits_.size() * 4);
     std::vector<uint8_t> buf;
     const Regions kr = key_regions(sq, sq.len), vr = value_regions(sq, sq.len);
     for (const Buffer &b : state_bufs_) {
@@ -340,6 +342,7 @@ std::vector<int32_t> GpuModel::load_state(const std::string &path) {
     std::vector<int32_t> tokens(h.n_tokens);
     f.read(tokens.data(), tokens.size() * 4);
     f.read(logits_.data(), logits_.size() * 4);
+    logits_stale_ = false;
     seq_truncate(0);
     if (h.n_past > 0) take_pages(0, h.n_past);
     Seq &sq = seqs_[active_];

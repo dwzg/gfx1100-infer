@@ -51,6 +51,7 @@ int cmd_bench(int argc, char **argv) {
     bool kv8 = false, no_wmma = false, profile = false, wmma_sweep = false, shapes = false, each_logits = false;
     int guess = 0;
     bool mtp = false, timeline = false;
+    int top = -1;
     for (int i = 0; i < argc; i++) {
         std::string a = argv[i];
         auto next = [&]() -> const char * {
@@ -75,6 +76,9 @@ int cmd_bench(int argc, char **argv) {
         else if (a == "--blocks") blocks = true;   // Qwen 4: how far the queries of the last batch agree on the blocks they attend to
         else if (a == "--ctx") n_ctx_opt = atoi(next());
         else if (a == "--skip") skip = atoi(next());
+        // The K blocks of 64 logits a sampler with K candidates reads go to the host (GpuModel::top_blocks). Default: 1, what
+        // `gfxi run` asks for, where the engine can; 0: all the logits.
+        else if (a == "--top" && i + 1 < argc) top = atoi(argv[++i]);
         else if (a == "--deep") deep = true;   // generation in the context the prompt left (with --text: a real one), not in an empty one
         else if (a == "--text") text = read_arg_text((std::string("@") + next()).c_str());   // tokens of this file instead of the arbitrary ones
         else model = a;
@@ -89,6 +93,8 @@ int cmd_bench(int argc, char **argv) {
         auto t0 = std::chrono::steady_clock::now();
         std::unique_ptr<GpuModel> engine = make_engine(dev, g, n_ctx, kv8, 0.25, batch, !no_wmma, mtp);
         GpuModel &gpu = *engine;
+        if (top > gpu.top_max()) throw std::runtime_error("--top: this model's passes send at most " + std::to_string(gpu.top_max()) + " blocks of logits");
+        gpu.top_blocks(top < 0 ? std::min(1, gpu.top_max()) : top);
         printf("%s: loaded in %.1f s, weights %.2f GiB, %zu dispatches and %zu sync points per token\n", g.get_str("general.name").c_str(), seconds_since(t0),
                gpu.weight_bytes() / 1073741824.0, gpu.dispatches_per_token(), gpu.barriers_per_token());
         if (dev.caps().coop_matrix)
@@ -105,12 +111,12 @@ int cmd_bench(int argc, char **argv) {
         int np = std::max(1, n_tokens / gpu.batch()) * gpu.batch();
         if (np <= n_tokens && gpu.batch() > 1) {
             gpu.set_logits_every_batch(each_logits);
-            gpu.eval(toks.data(), gpu.batch());
+            gpu.eval_view(toks.data(), gpu.batch());
             gpu.reset();   // warm-up: builds the batch program
             if (skip > 0) gpu.skip_to(skip);
             t0 = std::chrono::steady_clock::now();
             if (blocks) gpu.trace_experts(true);
-            gpu.eval(toks.data(), np);
+            gpu.eval_view(toks.data(), np);
             double dt = seconds_since(t0);
             printf("prompt speed:     %.1f tok/s  (%d tokens in batches of %d%s)\n", np / dt, np, gpu.batch(),
                    skip > 0 ? (", " + std::to_string(skip) + " tokens deep, where batches may be cut shorter").c_str() : "");
@@ -163,9 +169,9 @@ int cmd_bench(int argc, char **argv) {
         // Generation speed: one token per submission.
         int ng = std::min(n_tokens, 34);
         if (skip > 0) gpu.skip_to(skip);
-        for (int i = 0; i < 8; i++) gpu.eval(toks.data() + i % 2, 1);   // warm-up; the card also needs a moment to raise its clocks
+        for (int i = 0; i < 8; i++) gpu.eval_view(toks.data() + i % 2, 1);   // warm-up; the card also needs a moment to raise its clocks
         t0 = std::chrono::steady_clock::now();
-        for (int i = 2; i < ng; i++) gpu.eval(toks.data() + i, 1);
+        for (int i = 2; i < ng; i++) gpu.eval_view(toks.data() + i, 1);
         double dt = seconds_since(t0) / (ng - 2);
         // A mixture of experts reads a few of its experts per token, so its weights' size says nothing about the memory's rate.
         if (is_inkling(g) || is_qwen4(g)) printf("generation speed: %.2f ms per token = %.1f tok/s\n", dt * 1e3, 1.0 / dt);
@@ -182,7 +188,7 @@ int cmd_bench(int argc, char **argv) {
                     const int j = (r + 4) % ((int)toks.size() - guess - 1);
                     int k = 0;
                     auto t1 = std::chrono::steady_clock::now();
-                    const int kept = gpu.eval_guess(&toks[j], guess, [&](const float *) { return wrong ? (toks[j + 1] + 1) % nv : toks[j + ++k]; }, out);
+                    const int kept = gpu.eval_guess(&toks[j], guess, [&](const LogitView &) { return wrong ? (toks[j + 1] + 1) % nv : toks[j + ++k]; }, out);
                     if (r >= 0) sum += seconds_since(t1);
                     if (kept != (wrong ? 1 : guess)) throw std::runtime_error("the guess kept " + std::to_string(kept) + " tokens");
                 }
@@ -212,9 +218,9 @@ int cmd_bench(int argc, char **argv) {
                 dev.set_timeline(timeline);
                 gpu.clear_programs();
                 dev.profile_clear();
-                gpu.eval(toks.data(), n_each);
+                gpu.eval_view(toks.data(), n_each);
                 dev.profile_clear();
-                for (int i = 0; i < n_eval; i++) gpu.eval(toks.data() + i * n_each % std::max(1, n_tokens - n_each), n_each);
+                for (int i = 0; i < n_eval; i++) gpu.eval_view(toks.data() + i * n_each % std::max(1, n_tokens - n_each), n_each);
                 dev.set_profile(false);
                 dev.set_timeline(false);
                 gpu.clear_programs();

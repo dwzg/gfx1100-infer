@@ -2,11 +2,12 @@
 
 #include <algorithm>
 #include <cmath>
+#include <stdexcept>
 
 namespace gfx {
 
 namespace {
-constexpr int k_block = 64;
+constexpr int k_block = k_logit_block;
 
 // The largest logit of every block of 64. Sixteen maxima side by side, which a compiler turns
 // into vector instructions; one running maximum it does not.
@@ -37,6 +38,63 @@ int32_t argmax(const float *logits, int n) {
     return (int32_t)(std::max_element(p, std::min(p + k_block, logits + n)) - logits);
 }
 
+void top_blocks(const float *logits, int n, int k, std::vector<int32_t> &block, std::vector<float> &value) {
+    std::vector<float> bm;
+    block_maxima(logits, n, bm);
+    std::vector<int32_t> order(bm.size());
+    for (size_t i = 0; i < order.size(); i++) order[i] = (int32_t)i;
+    const size_t keep = std::min<size_t>(std::max(k, 0), order.size());
+    std::partial_sort(order.begin(), order.begin() + keep, order.end(), [&](int32_t a, int32_t b) { return bm[a] > bm[b] || (bm[a] == bm[b] && a < b); });
+    block.assign(order.begin(), order.begin() + keep);
+    std::sort(block.begin(), block.end());
+    value.assign(keep * k_block, 0.0f);
+    for (size_t i = 0; i < keep; i++)
+        for (int j = block[i] * k_block, e = std::min(n, j + k_block), o = 0; j < e; j++, o++) value[i * k_block + o] = logits[j];
+}
+
+int32_t argmax(const LogitView &v) {
+    if (v.all) return argmax(v.all, v.n_vocab);
+    if (v.n_blocks < 1) throw std::runtime_error("internal: a view of the logits without blocks");
+    int32_t best = -1;
+    float m = 0;
+    for (int i = 0; i < v.n_blocks; i++)
+        for (int j = v.block[i] * k_block, e = std::min(v.n_vocab, j + k_block), o = 0; j < e; j++, o++)
+            if (best < 0 || v.value[i * k_block + o] > m) {
+                m = v.value[i * k_block + o];
+                best = j;
+            }
+    return best;
+}
+
+float runner_up(const LogitView &v, int32_t a) {
+    float second = -3e38f;
+    if (v.all) {
+        for (int i = 0; i < v.n_vocab; i++)
+            if (i != a && v.all[i] > second) second = v.all[i];
+        return second;
+    }
+    if (v.n_blocks < 2 && v.n_vocab > k_block) throw std::runtime_error("internal: the second largest logit needs two blocks of the view");
+    for (int i = 0; i < v.n_blocks; i++)
+        for (int j = v.block[i] * k_block, e = std::min(v.n_vocab, j + k_block), o = 0; j < e; j++, o++)
+            if (j != a && v.value[i * k_block + o] > second) second = v.value[i * k_block + o];
+    return second;
+}
+
+int32_t Sampler::sample(const LogitView &v) {
+    if (v.all) return sample(v.all, v.n_vocab);
+    if (p_.temperature <= 0.0f) return argmax(v);
+    const int need = blocks_needed(), n_all = (v.n_vocab + k_block - 1) / k_block;
+    if (need == 0 || v.n_blocks < std::min(need, n_all)) throw std::runtime_error("internal: a view of the logits with too few blocks for this sampler");
+    cand_.clear();
+    for (int i = 0; i < v.n_blocks; i++)
+        for (int j = v.block[i] * k_block, e = std::min(v.n_vocab, j + k_block), o = 0; j < e; j++, o++) cand_.push_back({v.value[i * k_block + o], j});
+    const size_t keep = std::min<size_t>((size_t)p_.top_k, cand_.size());
+    std::partial_sort(cand_.begin(), cand_.begin() + keep, cand_.end(),
+                      [](const auto &a, const auto &b) { return a.first > b.first || (a.first == b.first && a.second < b.second); });
+    cand_.resize(keep);
+    return draw();
+}
+
 int32_t Sampler::sample(const float *logits, int n) {
     if (p_.temperature <= 0.0f) return argmax(logits, n);
     size_t keep = (p_.top_k > 0 && p_.top_k < n) ? (size_t)p_.top_k : (size_t)n;
@@ -65,6 +123,10 @@ int32_t Sampler::sample(const float *logits, int n) {
             cand_.resize(keep);
         } else std::sort(cand_.begin(), cand_.end(), before);
     }
+    return draw();
+}
+
+int32_t Sampler::draw() {
     float mx = cand_[0].first;
     double sum = 0;
     for (auto &c : cand_) {

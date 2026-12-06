@@ -64,6 +64,7 @@ namespace gfx {
     X(Q4_DRAFT_EXACT,    "fallback", "Qwen 4: the prediction block's guess from the whole output projection, not through a coarse one (Q6_K)") \
     X(Q4_SCORE_INDIRECT, "fallback", "Qwen 4: a single query's block scores dispatched with the count read from the host's buffer, not for the whole context") \
     X(Q4_KEYS_BY_PLANE,  "fallback", "Qwen 4: the key cache ordered by plane as the other models', not four planes interleaved") \
+    X(NO_TOP,            "fallback", "every position's logits to the host (a megabyte each), not only the blocks of 64 that hold the sampler's candidates") \
     X(Q4_COMBINE,        "fallback", "Qwen 4: a residual that no mixer follows at once by q4_combine, for single tokens and small batches too") \
     X(Q4_Q_WHOLE,        "fallback", "Qwen 4: a single token's attention products after the indexer's steps, not beside them") \
     X(Q4_PICK_SCAN,      "fallback", "Qwen 4: the choice of attention blocks reads the scores in every pass, not once into registers") \
@@ -79,7 +80,7 @@ namespace gfx {
     X(INK_DEBUG,         "debug",    "Inkling CPU reference: print intermediate values") \
     X(XW_TRACE,          "debug",    "print the start-up check of the expert kernels") \
     X(TRACE,             "debug",    "name every dispatch before it runs (the last name before a GPU reset is the kernel that hung)") \
-    X(SKIP,              "debug",    "comma-separated kernel names whose dispatches are left out") \
+    X(SKIP,              "debug",    "comma-separated parts of step names (label_kernel, label_copy) whose dispatches and copies are left out") \
     X(LOAD_TIMES,        "debug",    "print where the load time goes")
 // clang-format on
 

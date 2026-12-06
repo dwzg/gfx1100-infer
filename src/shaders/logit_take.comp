@@ -1,0 +1,18 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+// The logits of the blocks logit_pick.comp chose, block after block: all the host's sampler
+// reads of a position's logits. One lane per logit, a workgroup per chosen block and position.
+#include "common.glsl"
+layout(local_size_x = 64) in;
+layout(binding = 0) readonly buffer BL { float lg[]; };       // [position][stride]
+layout(binding = 1) readonly buffer BB { uint blk[]; };       // [position][1 + n_top]: the count, the blocks
+layout(binding = 2) writeonly buffer BO { float top[]; };     // [position][n_top][64]
+layout(push_constant) uniform PC { uint n; uint stride; uint n_top; } pc;
+
+void main() {
+    uint slot = gl_WorkGroupID.x, t = gl_WorkGroupID.y, j = gl_LocalInvocationID.x, o0 = t * (pc.n_top + 1u);
+    uint count = blk[o0], i = 64u * blk[o0 + 1u + min(slot, count - 1u)] + j;
+    float v = lg[t * pc.stride + min(i, pc.n - 1u)];
+    // (logits beyond the vocabulary, in its last block, are not read by the host)
+    if (slot < count) top[(t * pc.n_top + slot) * 64u + j] = v;
+}

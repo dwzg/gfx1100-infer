@@ -34,6 +34,7 @@ const Command k_commands[] = {
     {"test-context", cmd_test_context},
     {"test-matvec", cmd_test_matvec},
     {"test-guess", cmd_test_guess},
+    {"test-top", cmd_test_top},
     {"test-mtp", cmd_test_mtp},
     {"test-repeat", cmd_test_repeat},
 };
@@ -73,6 +74,7 @@ int main(int argc, char **argv) {
                         "as llama-bench computes them)\n"
                         "  test-matvec <type> <model.gguf> check the matrix kernels of a weight format against the scalar decoder, on the model's own weights\n"
                         "  test-guess <model.gguf>         check guessed tokens (speculative decoding) against one token at a time\n"
+                        "  test-top <model.gguf>           check the blocks of logits the card sends a sampler against all the logits\n"
                         "  test-mtp <model.gguf> -p <text> Qwen 4's multi-token-prediction block: how often its guess is what the trunk says\n"
                         "  test-repeat <model.gguf>        the same batch several times: the state and logits must come out bit-identical (--batch N, --tokens "
                         "N, --runs K)\n"

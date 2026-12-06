@@ -377,11 +377,88 @@ Program &GpuModel::guess_replay(int kept) {
 // block's key by the token that completes the block, before any query reads either.)
 int GpuModel::guess_max() const { return std::min<int>({k_guess_max, batch_cap_, ink_ ? k_guess_max : (int)wmma_min_ - 1}); }
 
-int GpuModel::eval_guess(const int32_t *tokens, int n, const std::function<int32_t(const float *logits)> &next, std::vector<int32_t> &out) {
+// The logits' way to the host in parts (see the header). The card's three steps after the output
+// projection: the largest of every block of 64 logits, the k blocks with the largest of those,
+// and the logits of these blocks; what crosses the bus is 260 bytes per block.
+int GpuModel::top_max() const { return q4_ && d_.n_vocab <= 64 * 8192 && !env(Env::NO_TOP) ? k_top_cap : 0; }
+
+void GpuModel::top_blocks(int k) {
+    if (k < 0 || k > top_max()) throw std::runtime_error("internal: more blocks of logits than a pass can send");
+    if (k == top_k_) return;
+    logits();   // those of the last token, while the view's layout is the one they were sent in
+    if (k > 0 && !top_host_.valid()) {
+        const uint64_t nb = ((uint64_t)d_.n_vocab + 63) / 64, cap = (uint64_t)guess_max();
+        top_keys_ = dev_.alloc(4 * cap * nb);
+        top_blk_ = dev_.alloc(4 * cap * (k_top_cap + 1));
+        top_val_ = dev_.alloc(4 * cap * k_top_cap * 64);
+        top_host_ = dev_.alloc_host(top_val_.size + top_blk_.size);
+    }
+    // the passes recorded with another number of blocks
+    for (auto it = programs_.begin(); it != programs_.end();) it = (it->first & k_top) ? programs_.erase(it) : std::next(it);
+    top_k_ = k;
+}
+
+void GpuModel::record_top(Program &p, const Buffer &logits, uint32_t N, uint32_t stride) {
+    const uint32_t nv = (uint32_t)d_.n_vocab, nb = (nv + 63) / 64, K = (uint32_t)top_k_;
+    p.label("top");
+    struct {
+        uint32_t n, stride, nb;
+    } pb{nv, stride, nb};
+    p.dispatch(dev_.pipeline("logit_bmax"), {R(logits), W(top_keys_)}, &pb, sizeof pb, (nb + 15) / 16, N);
+    struct {
+        uint32_t nb, n_top;
+    } pp{nb, K};
+    p.dispatch(dev_.pipeline("logit_pick"), {R(top_keys_), W(top_blk_)}, &pp, sizeof pp, N);
+    struct {
+        uint32_t n, stride, n_top;
+    } pt{nv, stride, K};
+    p.dispatch(dev_.pipeline("logit_take"), {R(logits), R(top_blk_), W(top_val_)}, &pt, sizeof pt, K, N);
+    p.copy(top_val_.sub(0, 256ull * N * K), top_host_.sub(0, 256ull * N * K));
+    p.copy(top_blk_.sub(0, 4ull * N * (K + 1)), top_host_.sub(top_val_.size, 4ull * N * (K + 1)));
+}
+
+LogitView GpuModel::top_view(int at) const {
+    const uint32_t *blk = (const uint32_t *)((const uint8_t *)top_host_.mapped + top_val_.size) + (size_t)at * (top_k_ + 1);
+    return {d_.n_vocab, nullptr, (int)blk[0], (const int32_t *)(blk + 1), (const float *)top_host_.mapped + (size_t)at * top_k_ * 64};
+}
+
+std::vector<LogitView> GpuModel::top_of(const float *rows, int n) {
+    if (!top_active() || n < 1 || n > guess_max()) throw std::runtime_error("internal: top_of needs top_blocks and at most guess_max() rows");
+    logits();   // the last token's view is overwritten
+    const uint64_t bytes = 4ull * n * d_.n_vocab;
+    if (!top_rows_.valid()) top_rows_ = dev_.alloc(4ull * guess_max() * d_.n_vocab);
+    dev_.upload(top_rows_, rows, bytes);
+    Program p(dev_);
+    record_top(p, top_rows_, (uint32_t)n, (uint32_t)d_.n_vocab);
+    p.finish();
+    p.run();
+    std::vector<LogitView> v;
+    for (int i = 0; i < n; i++) v.push_back(top_view(i));
+    return v;
+}
+
+LogitView GpuModel::view() {
+    if (logits_stale_) return top_view(view_at_);
+    return {d_.n_vocab, logits_.data()};
+}
+
+const std::vector<float> &GpuModel::logits() {
+    if (logits_stale_) {
+        Program p(dev_);
+        p.copy(logits_at_, logits_host_);
+        p.finish();
+        p.run();
+        memcpy(logits_.data(), logits_host_.mapped, logits_.size() * 4);
+        logits_stale_ = false;
+    }
+    return logits_;
+}
+
+int GpuModel::eval_guess(const int32_t *tokens, int n, const std::function<int32_t(const LogitView &logits)> &next, std::vector<int32_t> &out) {
     if (n <= 0) throw std::runtime_error("eval_guess needs at least one token");
     n = std::min(n, guess_max());
     if (n == 1) {
-        out.push_back(next(eval(tokens, 1).data()));
+        out.push_back(next(eval_view(tokens, 1)));
         return 1;
     }
     // rs: floats from one token's logits to the next (an Inkling output projection has more rows than the vocabulary)
@@ -422,13 +499,14 @@ int GpuModel::eval_guess(const int32_t *tokens, int n, const std::function<int32
         if (l.recurrent && !l.g_qkv.valid()) replay = false;
     const int base = seqs_[active_].len;
     if (recurrent_bytes_) shadow_save_->run();
+    const bool top = top_active();
     eval_batch(tokens, n, true);
     float *rows = (float *)logits_all_host_.mapped;
     if (ink_softcap_ != 0.0f)
         for (size_t i = 0; i < (size_t)n * rs; i++) rows[i] = ink_softcap_ * std::tanh(rows[i] / ink_softcap_);
     int kept = 0;
     for (;;) {
-        const int32_t t = next(rows + (size_t)kept * rs);
+        const int32_t t = next(top ? top_view(kept) : LogitView{(int)nv, rows + (size_t)kept * rs});
         out.push_back(t);
         kept++;
         if (kept == n || t != tokens[kept]) break;
@@ -443,27 +521,47 @@ int GpuModel::eval_guess(const int32_t *tokens, int n, const std::function<int32
             guess_replay(kept).run();
         }
         if (kept < n && ink_fix) ink_guess_fix(kept, shadow_);
-        memcpy(logits_.data(), rows + (size_t)(kept - 1) * rs, nv * 4);
+        logits_stale_ = top;
+        if (top) {
+            logits_at_ = logits_all_.sub(4ull * (kept - 1) * rs, 4ull * nv);
+            view_at_ = kept - 1;
+        } else memcpy(logits_.data(), rows + (size_t)(kept - 1) * rs, nv * 4);
     } else {
         // Without the layers' own buffers (other head sizes): back to before, and the whole pass again with the kept tokens.
         seq_truncate(base);
         shadow_load_->run();
-        eval(tokens, kept);
+        eval_run(tokens, kept);
     }
     return kept;
 }
 
-const std::vector<float> &GpuModel::eval(const int32_t *tokens, int n) {
+void GpuModel::eval_run(const int32_t *tokens, int n) {
     if (n <= 0) throw std::runtime_error("eval needs at least one token");
     for (int done = 0; done < n;) {
         int take = std::min(batch_limit(seqs_[active_].len), n - done);
         eval_batch(tokens + done, take, false, done + take < n && !logits_every_batch_);
         done += take;
     }
+    logits_stale_ = top_active();
+    if (logits_stale_) {
+        // the pass sent the blocks of the last token's largest logits; the logits stay on the card
+        logits_at_ = act_.logits;
+        view_at_ = 0;
+        return;
+    }
     memcpy(logits_.data(), logits_host_.mapped, logits_.size() * 4);
     if (ink_softcap_ != 0.0f)
         for (float &v : logits_) v = ink_softcap_ * std::tanh(v / ink_softcap_);
-    return logits_;
+}
+
+const std::vector<float> &GpuModel::eval(const int32_t *tokens, int n) {
+    eval_run(tokens, n);
+    return logits();
+}
+
+LogitView GpuModel::eval_view(const int32_t *tokens, int n) {
+    eval_run(tokens, n);
+    return view();
 }
 
 }  // namespace gfx

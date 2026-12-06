@@ -13,6 +13,7 @@
 #include "core/inkling.h"
 #include "core/model.h"
 #include "core/qwen4.h"
+#include "core/sampler.h"
 #include "vk/vk.h"
 
 namespace gfx {
@@ -99,12 +100,27 @@ class GpuModel {
     int n_ctx() const { return n_ctx_; }     // longest sequence; also the positions all sequences share
     // Process tokens at the next positions. Returns the logits for the last one.
     const std::vector<float> &eval(const int32_t *tokens, int n);
+    // The logits' way to the host in parts. With top_blocks(k), k > 0, a pass sends, instead of
+    // each position's logits (a megabyte across the bus, 52 us, and as much again for the host to
+    // read), the k blocks of 64 logits that hold its largest (LogitView), chosen on the card: for
+    // a sampler that keeps k candidates. top_max(): the most blocks, 0 where this model's passes
+    // always send the logits. eval_view is eval with the view for a result; eval() and logits()
+    // still give all the logits of the last token, which are then fetched from the card when
+    // asked for (a submission of its own).
+    int top_max() const;
+    void top_blocks(int k);
+    int top_blocks() const { return top_k_; }
+    LogitView eval_view(const int32_t *tokens, int n);
+    LogitView view();   // of the last token evaluated
+    // Test aid: the card's choice (top_blocks(k) set) for n rows of logits the host gives, at most
+    // guess_max() of them; the views hold until the next pass.
+    std::vector<LogitView> top_of(const float *rows, int n);
     // Compute the last token's logits after every batch of a prompt, not only after the last one
     // (what llama-bench measures; `gfxi bench --each-logits`).
     void set_logits_every_batch(bool on) { logits_every_batch_ = on; }
 
     // Guessed tokens: tokens[0] is certain, tokens[1..n) are guesses at what follows it (n at most
-    // guess_max()). `next` is called with the logits after each token in turn and returns the
+    // guess_max()). `next` is called with the logits (a view of them) after each token in turn and returns the
     // token that really follows (or a negative value to stop); the first one that differs from
     // the guess ends the run. Returns how many of the tokens were kept, at least 1, and leaves
     // the sequence, the state and logits() as if exactly those had been evaluated. `out` receives
@@ -128,7 +144,7 @@ class GpuModel {
     int32_t draft_top(int32_t next);
     bool draft_coarse() const;   // whether draft_top goes that way (a Q6_K output matrix), or takes the largest of draft()'s logits
     void draft_choices(std::vector<int> &experts, std::vector<int> &blocks);   // with trace_experts: what the block chose in the last draft()
-    int eval_guess(const int32_t *tokens, int n, const std::function<int32_t(const float *logits)> &next, std::vector<int32_t> &out);
+    int eval_guess(const int32_t *tokens, int n, const std::function<int32_t(const LogitView &logits)> &next, std::vector<int32_t> &out);
 
     // Save / restore the selected sequence with its state in a file, so a long prompt is only
     // paid for once. The file is tied to the model and cache type it was written with.
@@ -137,7 +153,7 @@ class GpuModel {
     // The tokens a saved context holds, without loading it; empty if the file is not a saved
     // context of this model and cache type.
     std::vector<int32_t> saved_tokens(const std::string &path) const;
-    const std::vector<float> &logits() const { return logits_; }
+    const std::vector<float> &logits();
 
     uint64_t weight_bytes() const { return weight_bytes_; }
     uint64_t state_bytes() const { return state_bytes_; }
@@ -327,6 +343,18 @@ class GpuModel {
     void ink_layer(InkPass &ctx, int slot, int ip, std::vector<Buffer> &blocks, const Buffer &block_store, const Buffer *messages);
     void eval_batch(const int32_t *tokens, int n, bool all_logits = false, bool no_logits = false);   // no_logits: more of the prompt follows
     Buffer logits_all_, logits_all_host_;   // [token][vocabulary], for eval_guess
+    // top_blocks: the blocks' maxima as keys [token][blocks], the chosen blocks [token][1 + k],
+    // their logits [token][k][64]; on the host the logits, then the blocks. logits_stale_: the
+    // last pass sent blocks, logits_ is not the last token's, whose logits are logits_at_ on the
+    // card and whose view is the view_at_-th of the pass.
+    static constexpr int k_top_cap = 64;
+    int top_k_ = 0, view_at_ = 0;
+    bool logits_stale_ = false;
+    Buffer top_keys_, top_blk_, top_val_, top_host_, logits_at_, top_rows_;
+    bool top_active() const { return top_k_ > 0; }
+    void record_top(Program &p, const Buffer &logits, uint32_t N, uint32_t stride);
+    LogitView top_view(int at) const;
+    void eval_run(const int32_t *tokens, int n);
     Buffer shadow_;   // GPU copy of the linear-attention state, to take a guess back
     std::unique_ptr<Program> shadow_save_, shadow_load_;
     bool mtp_ = false;   // Qwen 4: the prediction block is loaded and runs with every pass
@@ -403,7 +431,7 @@ class GpuModel {
     std::vector<uint32_t> wmma_ok_;   // tensor types whose kernel passed the on-device check
     std::string wmma_report_;
     std::map<int, std::unique_ptr<Program>> programs_;   // by number of tokens (plus k_all_logits for the variant with every token's logits)
-    static constexpr int k_wide = 1 << 17, k_dense = 1 << 18, k_no_logits = 1 << 19, k_all_logits = 1 << 20, k_attn_subs = 1 << 21,
+    static constexpr int k_top = 1 << 16, k_wide = 1 << 17, k_dense = 1 << 18, k_no_logits = 1 << 19, k_all_logits = 1 << 20, k_attn_subs = 1 << 21,
                          k_guess_max = 16;   // k_attn_subs: times the number of attention sub-batches
     std::vector<float> logits_;
     uint64_t weight_bytes_ = 0, state_bytes_ = 0;

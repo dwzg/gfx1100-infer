@@ -606,6 +606,10 @@ def check_gpu(gfxi, work):
         "prediction block against the reference, after one large batch": ["test-mtp", path_mtp, "-p", text, "--tol", "1e-3", "--from", "80", "--batch", "128"],
         "prediction block against the reference, tokens as guesses": ["test-mtp", path_mtp, "-p", text, "--tol", "1e-3", "--guess"],
         "conversation cache (continuing, branching, returning)": ["test-context", path],
+        # the logits' way to the host in parts: the blocks of 64 the card chooses for a sampler against the host's choice from
+        # all the logits; and the conversation cache with them, whose saved states fetch the logits from the card
+        "the blocks of logits sent to a sampler, against all the logits": ["test-top", path],
+        "conversation cache, with only a sampler's blocks of logits sent": ["test-context", path, "--top", "20"],
     }
     for what, cmd in runs.items():
         cmd, env = cmd if isinstance(cmd, tuple) else (cmd, {})

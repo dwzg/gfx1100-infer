@@ -22,7 +22,7 @@ namespace gfx {
 Program &GpuModel::program(int n_tokens, bool all_logits, uint32_t attn_subs, bool no_logits, bool dense, bool wide) {
     if (ink_) no_logits = false;
     auto &slot = programs_[n_tokens + (wide ? k_wide : 0) + (dense ? k_dense : 0) + (all_logits ? k_all_logits : 0) + (no_logits ? k_no_logits : 0) +
-                           (int)attn_subs * k_attn_subs];
+                           (top_active() && !no_logits ? k_top : 0) + (int)attn_subs * k_attn_subs];
     if (slot) return *slot;
     if (ink_ || q4_) {
         slot = std::make_unique<Program>(dev_);
@@ -449,8 +449,14 @@ void GpuModel::record_output(Pass &pass, bool no_logits) {
 }
 
 // The single-token pass recorded at start-up (Qwen 4: the one for a context within the sparse attention's budget).
-size_t GpuModel::dispatches_per_token() const { return programs_.at(programs_.count(1) ? 1 : 1 + k_dense)->n_dispatches(); }
+// The recorded pass of one token, whichever of its variants there is.
+static int single_token_key(const std::map<int, std::unique_ptr<Program>> &programs, int k_dense, int k_top) {
+    for (int key : {1, 1 + k_dense, 1 + k_top, 1 + k_dense + k_top})
+        if (programs.count(key)) return key;
+    throw std::runtime_error("internal: no pass of one token has been recorded");
+}
+size_t GpuModel::dispatches_per_token() const { return programs_.at(single_token_key(programs_, k_dense, k_top))->n_dispatches(); }
 
-size_t GpuModel::barriers_per_token() const { return programs_.at(programs_.count(1) ? 1 : 1 + k_dense)->n_barriers(); }
+size_t GpuModel::barriers_per_token() const { return programs_.at(single_token_key(programs_, k_dense, k_top))->n_barriers(); }
 
 }  // namespace gfx

@@ -165,6 +165,18 @@ int cmd_run(int argc, char **argv) {
         eval = [&](const int32_t *t, int n) -> const std::vector<float> & { return gpu->eval(t, n); };
     }
     Sampler sampler(sp);
+    // The logits as the sampler reads them: from the card only the blocks that hold its candidates
+    // (two for --near's second largest), where the engine can send those.
+    const std::vector<float> *cpu_logits = nullptr;
+    auto eval_view = [&](const int32_t *t, int n) -> LogitView {
+        if (gpu) return gpu->eval_view(t, n);
+        cpu_logits = &eval(t, n);
+        return {(int)cpu_logits->size(), cpu_logits->data()};
+    };
+    if (gpu) {
+        const int need = sampler.blocks_needed() == 0 ? 0 : std::max(sampler.blocks_needed(), near > 0 ? 2 : 1);
+        if (need > 0 && need <= gpu->top_max()) gpu->top_blocks(need);
+    }
     std::vector<int32_t> history;
     if (!load_path.empty()) {
         auto tl = std::chrono::steady_clock::now();
@@ -173,7 +185,7 @@ int cmd_run(int argc, char **argv) {
         if (gpu->n_past() + (int)ids.size() >= gpu->n_ctx()) throw std::runtime_error("the saved context plus the prompt does not fit the context");
     }
     auto t0 = std::chrono::steady_clock::now();
-    const std::vector<float> *logits = ids.empty() ? &gpu->logits() : &eval(ids.data(), (int)ids.size());
+    const LogitView first = ids.empty() ? gpu->view() : eval_view(ids.data(), (int)ids.size());
     auto t1 = std::chrono::steady_clock::now();
     if (!save_path.empty()) {
         history.insert(history.end(), ids.begin(), ids.end());
@@ -181,8 +193,9 @@ int cmd_run(int argc, char **argv) {
         fprintf(stderr, "[saved %d tokens of context to %s]\n", gpu->n_past(), save_path.c_str());
     }
     if (!logits_path.empty()) {
+        const std::vector<float> &all = gpu ? gpu->logits() : *cpu_logits;
         FILE *f = fopen(logits_path.c_str(), "wb");
-        if (!f || fwrite(logits->data(), 4, logits->size(), f) != logits->size()) throw std::runtime_error("cannot write " + logits_path);
+        if (!f || fwrite(all.data(), 4, all.size(), f) != all.size()) throw std::runtime_error("cannot write " + logits_path);
         fclose(f);
     }
     std::string pending;
@@ -208,25 +221,26 @@ int cmd_run(int argc, char **argv) {
     // choice for the token after the one just sampled, checked together with it.
     const bool drafting = mtp && gpu && gpu->has_draft() && gpu->guess_max() > 1;
     int n_drafts = 0, n_drafts_right = 0;
-    const int nv = (int)logits->size();
     int run_len = 4;   // tokens per guess: 4, then twice as many after every guess that held, up to what the engine takes
     // --near: where a text can go another way. A pass of several tokens rounds differently from a
     // pass of one, and of two logits this close either can be the larger.
     int n_picked = 0;
-    auto pick = [&](const float *lg) {
-        const int32_t t = sampler.sample(lg, nv);
+    auto pick = [&](const LogitView &lg) {
+        const int32_t t = sampler.sample(lg);
         if (near > 0) {
-            const int32_t a = argmax(lg, nv);
-            float second = -3e38f;
-            for (int i = 0; i < nv; i++)
-                if (i != a && lg[i] > second) second = lg[i];
-            if (lg[a] - second < near)
-                fprintf(stderr, "[near: token %d, the two largest logits %.4f and %.4f, %.1e apart]\n", n_picked, lg[a], second, lg[a] - second);
+            const int32_t a = argmax(lg);
+            const float second = runner_up(lg, a);
+            float la = 0;
+            if (lg.all) la = lg.all[a];
+            else
+                for (int i = 0; i < lg.n_blocks; i++)
+                    if (lg.block[i] == a / k_logit_block) la = lg.value[i * k_logit_block + a % k_logit_block];
+            if (la - second < near) fprintf(stderr, "[near: token %d, the two largest logits %.4f and %.4f, %.1e apart]\n", n_picked, la, second, la - second);
         }
         n_picked++;
         return t;
     };
-    for (int32_t t = pick(logits->data()); n_gen < n_predict && !tok.is_eog(t);) {
+    for (int32_t t = pick(first); n_gen < n_predict && !tok.is_eog(t);) {
         emit(t);
         if (n_gen >= n_predict) break;
         int32_t group[16] = {t};
@@ -249,7 +263,7 @@ int cmd_run(int argc, char **argv) {
             }
         }
         if (n == 1) {
-            t = pick(eval(&t, 1).data());
+            t = pick(eval_view(&t, 1));
             continue;
         }
         std::vector<int32_t> out;
@@ -349,6 +363,7 @@ int cmd_chat(int argc, char **argv) {
     if (dev.caps().coop_matrix)
         fprintf(stderr, "[matrix instructions verified for: %s]\n", gpu.wmma_report().empty() ? "(disabled)" : gpu.wmma_report().c_str());
     Sampler sampler(sp);
+    if (const int need = sampler.blocks_needed(); need > 0 && need <= gpu.top_max()) gpu.top_blocks(need);
     bool first = true;
     if (!load_path.empty()) {
         gpu.load_state(load_path);
@@ -387,7 +402,7 @@ int cmd_chat(int argc, char **argv) {
             break;
         }
         auto t0 = std::chrono::steady_clock::now();
-        const std::vector<float> *logits = &gpu.eval(ids.data(), (int)ids.size());
+        LogitView logits = gpu.eval_view(ids.data(), (int)ids.size());
         double t_prompt = seconds_since(t0);
         std::string pending;
         int n_gen = 0;
@@ -407,7 +422,7 @@ int cmd_chat(int argc, char **argv) {
             fflush(stdout);
         };
         while (n_gen < n_reply && gpu.n_past() + 1 < gpu.n_ctx()) {
-            int32_t t = sampler.sample(logits->data(), (int)logits->size());
+            int32_t t = sampler.sample(logits);
             if (tok.is_eog(t)) break;
             if (inkling) {
                 parser.feed(tok.piece(t), events);
@@ -419,7 +434,7 @@ int cmd_chat(int argc, char **argv) {
                 fflush(stdout);
                 pending.erase(0, ok);
             }
-            logits = &gpu.eval(&t, 1);
+            logits = gpu.eval_view(&t, 1);
             n_gen++;
         }
         if (inkling) {
