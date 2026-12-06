@@ -26,6 +26,11 @@ struct ChatFormat {
     std::string reply_end() const;
 };
 
+// Whether a chat template's text is Qwen 4's format: a system turn that opens with the
+// reasoning effort. The official template writes the level as a variable; rewritten ones that
+// fine-tunes ship say it as plain text at the start of the turn.
+bool is_qwen4_template(const std::string &chat_template);
+
 ChatFormat detect_chat_format(const GGUF &g);
 ChatFormat detect_chat_format(const std::string &chat_template);   // from the template's text
 

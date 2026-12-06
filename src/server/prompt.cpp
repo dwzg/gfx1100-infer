@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <stdexcept>
 
+#include "core/chat.h"
 #include "core/gguf.h"
 
 namespace gfx {
@@ -56,6 +57,11 @@ const char *k_hermes_head = "# Tools\n\nYou may call one or more functions to as
 const char *k_hermes_tail =
     "\n</tools>\n\nFor each function call, return a json object with function name and arguments within <tool_call></tool_call> XML tags:\n<tool_call>\n"
     "{\"name\": <function-name>, \"arguments\": <args-json-object>}\n</tool_call>";
+// What Qwen 4's own template writes around the tool list.
+const char *k_qwen4_head = "# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within "
+                           "<tools></tools> XML tags:\n<tools>\n";
+const char *k_qwen4_tail = "</tools>\n\nIf you choose to call a function, use exactly this format:\n<tool_call>\n<function={function-name}>\n"
+                           "<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n</tool_call>";
 
 // Text of a content value: a string, or the text blocks of an array (other block types are named).
 std::string plain_text(const Json &content, const char *sep) {
@@ -180,11 +186,17 @@ ChatTemplate ChatTemplate::from_text(const std::string &jinja) {
         if (l.text.find("Reasoning effort is set to xhigh") == 0 || l.text.find("Reasoning effort is set to high") == 0) t.effort_high = l.text;
         if (l.text.find("Reasoning effort is set to low") == 0) t.effort_low = l.text;
     }
-    if (jinja.find("<|im_start|>tool") != std::string::npos && jinja.find("Reasoning effort is set to ' + ") != std::string::npos) {
+    if (jinja.find("<|im_start|>tool") != std::string::npos && is_qwen4_template(jinja)) {
         t.family = Family::Qwen4;
         t.reasoning = true;
         t.think_open = false;
         t.tool_style = ToolStyle::Xml;
+    }
+    if (t.family == Family::Qwen4 && (t.tools_head.empty() || t.tools_tail.empty())) {
+        // A rewritten template (fine-tunes ship them) with the tool text outside any string: the
+        // model is still Qwen 4, so the tools are described as its own template describes them.
+        t.tools_head = k_qwen4_head;
+        t.tools_tail = k_qwen4_tail;
     }
     if (t.tools_head.empty() || t.tools_tail.empty()) {
         // The template says nothing about tools: describe them the common (Hermes) way.

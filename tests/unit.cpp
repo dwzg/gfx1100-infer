@@ -151,6 +151,11 @@ void test_chat_format() {
     CHECK(q4.start("", false) == "<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n");
     CHECK(q4.start("", true, "low") == "<|im_start|>system\nReasoning effort is set to low.<|im_end|>\n");
     CHECK(q4.reply_start(true) == "<|im_start|>assistant\n<think>" && q4.reply_start(false) == "<|im_start|>assistant\n<think></think>");
+    // a rewritten template, as fine-tunes of Qwen 4 ship them: the effort line as text at the start of the system turn
+    const ChatFormat q4r = detect("{%- if messages[0]['role'] == 'system' -%}\n<|im_start|>system\n{{ messages[0]['content'] }}{%- else "
+                                  "-%}\n<|im_start|>system\nReasoning effort is set to high.\n"
+                                  "{%- endif -%}<|im_end|>{%- if add_generation_prompt %}\n<|im_start|>assistant\n<think>\n{%- endif %}");
+    CHECK(q4r.supported && q4r.name == "qwen4" && q4r.effort);
     CHECK(!detect("{{ bos_token }}{% for m in messages %}[INST]{% endfor %}").supported);
 }
 

@@ -29,9 +29,10 @@ struct ServerOptions {
     ContextCache::Options cache;
     bool mtp = false;   // speculative decoding: where lookup has no guess, the first choice of the model's multi-token-prediction block (Qwen 4)
     int lookup = 4;   // speculative decoding: guess the next tokens where the last `lookup` repeat something in the context (0: off)
+    int idle_exit = 0;   // seconds without a connection after which the server exits, giving the card back (0: never)
 };
 
-// Serves until interrupted (SIGINT / SIGTERM). Returns a process exit code.
+// Serves until interrupted (SIGINT / SIGTERM) or idle for opt.idle_exit seconds. Returns a process exit code.
 int serve(GpuModel &model, const Tokenizer &tok, const ChatTemplate &tmpl, const ServerOptions &opt);
 
 }   // namespace gfx

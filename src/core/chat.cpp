@@ -8,16 +8,22 @@ namespace gfx {
 
 ChatFormat detect_chat_format(const GGUF &g) { return detect_chat_format(g.get_str("tokenizer.chat_template")); }
 
+bool is_qwen4_template(const std::string &t) {
+    if (t.find("Reasoning effort is set to ' + ") != std::string::npos) return true;
+    // as text, or in a string literal with the line break written out
+    return t.find("<|im_start|>system\nReasoning effort is set to ") != std::string::npos ||
+           t.find("<|im_start|>system\\nReasoning effort is set to ") != std::string::npos;
+}
+
 ChatFormat detect_chat_format(const std::string &t) {
     ChatFormat f;
     if (t.find("<|im_start|>") != std::string::npos) {
         f.supported = true;
         f.name = "chatml";
-        if (t.find("Reasoning effort is set to ' + ") != std::string::npos) {
+        if (is_qwen4_template(t)) {
             // Qwen 4: <|im_start|>system\nReasoning effort is set to high.<|im_end|>\n first, and
-            // replies written <think>reasoning</think>answer. (The level is a variable there.
-            // Qwen 3.8's template has the same words as fixed sentences inside its system
-            // message, and is not this format.)
+            // replies written <think>reasoning</think>answer. (Qwen 3.8's template has the same
+            // words as fixed sentences inside its system message, and is not this format.)
             f.name = "qwen4";
             f.effort = true;
             f.think_tag = true;
