@@ -38,6 +38,9 @@ the current ones are in [Performance](performance.md) and in the last notes.
 28. [Qwen 4's small batches: the experts unsorted](#item-28)
 29. [Qwen 4's own guesses: the multi-token-prediction block](#item-29)
 30. [Qwen 4's single token: a clock inside the pass, loads sent together, and the host's share](#item-30)
+31. [Qwen 4 deep in a context: the choice of blocks, and a benchmark that measured ties](#item-31)
+32. [The logits' way to the host: the card picks what the sampler reads](#item-32)
+33. [Guesses that crossed the bus: a full card and buffers allocated on first use](#item-33)
 
 Two rules that apply to every measurement here are [at the end](#rules).
 
@@ -1143,9 +1146,11 @@ right; 155 plain), 739 with lookup and the block (747 with lookup alone: where l
 guess the block is not asked, and its layer in every pass costs 1%). Through `gfxi serve`
 (a 300-token reply to the code task, then a second turn on the cached conversation): 169
 to 218 tok/s, and 413 to 435 where lookup carries most of the reply; the same replies.
+(Those guesses were paying for a full card: 265 to 269 since [item 33](#item-33).)
 
 **What it costs.** 0.55 GiB more weights on the card and a cache for a 41st layer: the
-largest context beside the 4-bit file falls from 90,112 to 60,416 tokens. Prompts are 3 to
+largest context beside the 4-bit file falls from 90,112 to 60,416 tokens (68,608 to 40,960
+since [item 33](#item-33)). Prompts are 3 to
 4% slower (4,440 to 4,302 tok/s on 2,048 benchmark tokens, 3,900 to 3,751 on the text), a
 token that is not guessed 2.6% (5.79 to 5.95 ms). So it is a switch, off by default.
 
@@ -1530,6 +1535,69 @@ and the server's replies.
 Not done: Qwen 3.8 and Inkling still send all their logits (a smaller share of their tokens,
 0.3% of Qwen 3.8's 21 ms; Inkling's soft cap would be applied to the blocks). The output product's sums and the
 blocks' maxima could be one step.
+
+<a id="item-33"></a>
+
+## 33. Guesses that crossed the bus: a full card and buffers allocated on first use
+
+Through `gfxi serve` the prediction block of [item 29](#item-29) lost: 180 tok/s on a
+300-token reply where the server without it does 193, and `gfxi run --mtp` 243 to 251 on
+the same prompt. Lookup alone: 176. Both: 166. The replies were the same text each way.
+
+Timers around a guess's parts found the copy of the recurrent state, which a guess takes
+before it runs so that a wrong token can be undone: 0.19 ms in `gfxi run`, 2.45 ms in the
+server, for the same 66 MB on the card. 66 MB in 2.3 ms is 29 GB/s: what sixteen lanes of
+PCIe 4.0 carry, not what the card's memory does.
+
+The difference between the two commands is the context. `gfxi run` has a default of 8,192
+tokens; the server takes all the memory that is free after the weights, less `--reserve`
+(0.25 GiB), as `--ctx max` does. What the engine allocates later was not in that sum:
+
+| `UD-Q4_K_S` with `--mtp`, the server | free on the card |
+|---|---|
+| when the context is sized (0.25 GiB of it reserved, 0.68 GiB for the buffers counted) | 2,772 MiB |
+| after loading | 422 MiB |
+| after the first pass: five buffers of 96 MiB for the partial results of batched products ([item 23](#item-23)), an arena | 34 MiB |
+| the first guess: the copy of the state (63 MiB), the logits of 16 positions (16 MiB) | in system memory |
+
+Nothing fails. The driver places what the card cannot hold in system memory, the kernels
+run on it as on any buffer, and every guess copies the state over the bus (and reads its
+logits from there). Qwen 3.8 had the same in its server, with a state of 150 MB: 5.5 ms a
+guess, about a quarter of a token.
+
+Now the size of a context that fills the card leaves room for what is allocated on first
+use (`first_use_bytes`): the pool of partial results, the logits of 16 guessed tokens, a
+copy of the recurrent state, and the recurrent layers' inputs for the replay. Inkling is
+left as it was: its products are not split and 0.55 GiB stay free after a long prompt and
+guesses. `gfxi plan` counts the same, for batches of 256.
+
+| The server at its default context, a 300-token reply, greedy | before | now |
+|---|---|---|
+| Qwen 4, neither lookup nor the prediction block | 193 tok/s | 193 |
+| lookup (53 of 145 guessed tokens right) | 176 | 212 |
+| `--mtp` (146 of 154 right) | 180 | 269 |
+| both | 166 | 265 |
+| Qwen 3.8, lookup (129 of 167 right, 259 tokens) | 77 to 80 | 84.5 |
+
+It is paid in context, which the earlier figures promised and the first pass then took from
+the reserve:
+
+| Largest context (`--ctx max`, desktop running, 0.25 GiB reserved) | before | now |
+|---|---|---|
+| Qwen 4 `UD-Q4_K_S`, batches of 256 / 512 / 1,024 | 98,304 / 90,112 / 75,776 | 83,968 / 68,608 / 37,888 |
+| with `--mtp` (batches of 512) | 60,416 | 40,960 |
+| with the 8-bit cache | not measured | 102,400 |
+| Qwen 3.8 `UD-Q4_K_XL`, half precision / 8-bit | 118,784 / 218,112 | 111,616 / 203,776 |
+
+Most of it is the pool: five buffers of 4 * batch * 49,152 bytes, 480 MiB for batches of
+512 and 960 for 1,024, sized for the widest split of the widest matrix, and the split of a
+product is bounded by it. A pool that follows the model's matrices would give most of the
+context back; a different bound changes how products are split, and with that the rounding.
+
+**Checked.** The replies are the same bytes before and after, and with and without the
+guesses. After two requests 0.42 GiB are free on the card (Qwen 4 with `--mtp`), 0.35 GiB
+for Qwen 3.8, and the memory the driver keeps in system memory does not grow with the first
+guess. The checksums of Qwen 3.8 and Inkling are unchanged at a fixed context.
 
 ## Two rules for measuring on this card
 

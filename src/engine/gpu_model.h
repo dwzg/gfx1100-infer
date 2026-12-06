@@ -58,6 +58,11 @@ class GpuModel {
     const std::string &wmma_report() const { return wmma_report_; }
     // GPU bytes one token of context costs, for a given cache type.
     static uint64_t bytes_per_token(const ModelDesc &d, bool kv8);
+    // What an engine allocates on the card on first use, and sets aside when it sizes a context
+    // to the memory that is left: the pool for the partial results of products of batches of up
+    // to `batch` tokens, and what a guess needs: n_logits per guessed token, a copy of the
+    // recurrent `state`, and the recurrent layers' inputs for the replay.
+    static uint64_t first_use_bytes(int batch, uint64_t n_logits, uint64_t state, uint64_t replay = 0);
     ~GpuModel();
 
     // ---- Token streams ----
@@ -240,6 +245,7 @@ class GpuModel {
     void flush_sums(Program &p);
     void watch_sums(Program &p);   // from here on, a step that touches a pending sum's result gets it summed first
     uint64_t batch_part_bytes() const;
+    static uint64_t batch_part_bytes(int batch);
     Buffer batch_part(uint64_t bytes);
     struct Parts {
         Buffer buf;
@@ -270,6 +276,7 @@ class GpuModel {
     void alloc_activations();
     void init_batching(int batch, bool allow_wmma);
     void init_context(uint64_t reserve_bytes, uint64_t fixed, int n_caches, uint64_t extra_per_pos = 0);
+    uint64_t first_use_bytes() const;
     void finish_init();
     // all_logits: the logits of every token, not only the last. attn_subs: how many sub-batches the
     // matrix-instruction attention kernels are recorded with (0: as many as 16 queries each need).

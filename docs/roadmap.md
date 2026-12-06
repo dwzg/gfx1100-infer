@@ -25,6 +25,11 @@ What is open, roughly in the order it would be taken up.
      other, 14%.
    - Batches of 2,048 are slower than 1,024 on the 4-bit file (not on the 2-bit one). The
      default batch could follow the memory that is left after the weights.
+   - The pool for the partial results of batched products is 480 MiB at the default batch
+     of 512 and 960 MiB at 1,024 ([item 33](lab-notes.md#item-33)): 18,000 and 37,000 tokens
+     of context beside the 4-bit file. It is sized for the widest split of the widest matrix
+     and bounds the split; one sized from the model's own matrices is not written, and
+     neither is a check that reports when a buffer went to system memory.
    - Attention on the matrix instructions costs this model precision: 5e-3 to 1e-2 against
      the reference 2,800 tokens deep where the one-position-per-lane kernels give 1e-3 to
      3e-3 (`GFX_NO_ATTN_WMMA=1`). The queries and the weights are half precision there.

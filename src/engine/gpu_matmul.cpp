@@ -212,9 +212,15 @@ bool GpuModel::use_wmma(const Matrix &m, uint32_t n_tokens) const {
 // a result must be summed (or read by the kernel that sums it) before five more are split.
 // Matrix-instruction kernels: segments * rows is at most about k_wmma_waves * 32 + rows, per token.
 // Portable kernels: segments * rows * tokens is at most about 1024 * 64 * 4 + rows * tokens.
-uint64_t GpuModel::batch_part_bytes() const {
-    return 4ull * (std::max(batch_cap_, 64) * (k_wmma_waves * 32ull + 16384) + (1ull << 20));
+uint64_t GpuModel::batch_part_bytes() const { return batch_part_bytes(batch_cap_); }
+uint64_t GpuModel::batch_part_bytes(int batch) {
+    return 4ull * (std::max(batch, 64) * (k_wmma_waves * 32ull + 16384) + (1ull << 20));
 }   // room for a small batch's parts whatever the capacity
+
+// (declared in the header: what `gfxi plan` counts for the same)
+uint64_t GpuModel::first_use_bytes(int batch, uint64_t n_logits, uint64_t state, uint64_t replay) {
+    return 5 * batch_part_bytes(batch) + 8 * 4 * (1024ull * 64 + 65536) + 4ull * k_guess_max * n_logits + state + replay + (2ull << 20);
+}
 
 Buffer GpuModel::batch_part(uint64_t bytes) {
     if (bpart_pool_.empty())

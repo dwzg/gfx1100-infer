@@ -158,11 +158,30 @@ void GpuModel::init_batching(int batch, bool allow_wmma) {
 
 // Size the context (n_ctx_ <= 0: from the free GPU memory), set up the pages and allocate
 // `n_caches` paged key/value caches.
+// What is allocated on the card on first use, after the context has been sized: the pool for the
+// partial results of batched products (batch_part), and what a guess needs (eval_guess: the
+// logits of every guessed token, a copy of the recurrent state to go back to, each recurrent
+// layer's inputs for the replay). A context that takes all the memory that is left has to leave
+// room for them: what does not fit on the card is put in system memory by the driver, and a
+// guess's copy of the state then crosses the bus each time (Qwen 4's 66 MB in 2.5 ms, Qwen
+// 3.8's 150 MB in 5.5: with that the server's guesses cost more than they saved).
+// Not for Inkling: its products are not split, and its fixed share is wide enough for the rest
+// (0.55 GiB stay free after a long prompt and guesses, with 0.25 reserved).
+uint64_t GpuModel::first_use_bytes() const {
+    if (ink_) return 0;
+    uint64_t state = 0, replay = 0;
+    for (const Buffer &b : state_bufs_) state += b.size;
+    for (const Layer &l : layers_)
+        if (l.recurrent) replay += 4ull * k_guess_max * (2ull * d_.dn_conv_dim() + 2ull * d_.dn_v_heads);
+    return first_use_bytes(batch_cap_, (uint64_t)d_.n_vocab, state, replay);
+}
+
 void GpuModel::init_context(uint64_t reserve_bytes, uint64_t fixed, int n_caches, uint64_t extra_per_pos) {
     const uint64_t per_pos_layer = 4ull * d_.n_head_kv * kv_words_;
     const uint64_t limit_ctx = dev_.caps().max_storage_range / std::max<uint64_t>(per_pos_layer, 4ull * d_.n_head) / 64 * 64;
     if (n_ctx_ <= 0) {
         uint64_t freeb = dev_.vram_free();
+        fixed += first_use_bytes();
         if (freeb <= reserve_bytes + fixed) throw std::runtime_error("no GPU memory left for context after loading the weights");
         // Per position: the caches, and with attention on the matrix instructions the scores and weights of 16 queries.
         uint64_t fit = (freeb - reserve_bytes - fixed) /

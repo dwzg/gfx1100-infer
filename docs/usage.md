@@ -114,20 +114,23 @@ token of context costs, and how much the desktop is already using.
 - `--kv8` stores the attention cache in 8 bits instead of 16: 34.1 KiB per token instead of 64.1 KiB
   for Qwen 3.8 27B. It costs some accuracy (see Verification).
 - `--ctx max` sizes the context from the GPU memory that is actually free after the weights are
-  loaded, minus `--reserve` (default 0.25 GiB). Close browsers and other GPU-heavy programs first.
+  loaded, minus `--reserve` (default 0.25 GiB) and what the engine allocates on first use: the
+  buffers of prompt batches (they grow with `--batch`) and of guesses. A buffer that does not
+  fit is not an error: the driver puts it in system memory, and what uses it is slow
+  ([lab notes, item 33](lab-notes.md#item-33)). Close browsers and other GPU-heavy programs first.
 - Pick the quantisation with `gfxi plan`. For Qwen 3.8 27B, with 1.5 GiB assumed for the desktop
   (computed from the files' tensor lists, not measured):
 
 | File | Weights on GPU | Context, half-precision cache | Context, 8-bit cache |
 |---|---|---|---|
-| `UD-Q4_K_XL` (loaded on the card: 15.38 GiB; 0.75 GiB left for the desktop) | 15.38 GiB | 118,306 (118,784 measured with batches of 256) | 230,524 (measured: 218,112 since the 8-bit cache has matrix-instruction attention, whose scores for 16 queries take 2.3 KiB per position; 232,448 with `GFX_NO_ATTN_WMMA8=1`) |
-| `UD-Q4_K_M` | 14.44 GiB | about 122,600 | 238,521 |
-| `UD-Q4_K_S` | 13.49 GiB | about 137,600 | 262,144 (the model's trained limit) |
-| `UD-IQ4_XS` | 12.66 GiB | 156,022 | 262,144 |
-| `UD-Q3_K_XL` | 11.79 GiB | 170,290 | 262,144 |
+| `UD-Q4_K_XL` (loaded on the card: 15.38 GiB; 0.75 GiB left for the desktop) | 15.38 GiB | 111,802 (111,616 measured) | 217,851 (measured: 203,776 since the 8-bit cache has matrix-instruction attention, whose scores for 16 queries take 2.3 KiB per position; 217,088 with `GFX_NO_ATTN_WMMA8=1`) |
+| `UD-Q4_K_M` | 14.44 GiB | about 116,100 | 225,848 |
+| `UD-Q4_K_S` | 13.49 GiB | about 131,100 | about 255,100 |
+| `UD-IQ4_XS` | 12.66 GiB | 149,518 | 262,144 (the model's trained limit) |
+| `UD-Q3_K_XL` | 11.79 GiB | 163,786 | 262,144 |
 
-So `UD-Q4_K_S` with `--kv8` reaches the model's full 262,144 tokens on a card that also drives a
-desktop. Going past 262,144 would need YaRN position scaling, which is not implemented.
+So `UD-IQ4_XS` with `--kv8` reaches the model's full 262,144 tokens on a card that also drives a
+desktop, and `UD-Q4_K_S` comes within 3% of it. Going past 262,144 would need YaRN position scaling, which is not implemented.
 
 Qwen4-35B-A3B keeps a context-length cache in 10 of its 40 layers (26.2 KiB per token at half
 precision, 16.9 KiB at 8 bits, the sparse attention's indexer keys included) and its 10.7 GiB
@@ -137,12 +140,12 @@ n-gram table in main memory, so the weights on the card decide. `gfxi plan` for 
 
 | File | Weights on GPU | Context, half-precision cache | Context, 8-bit cache |
 |---|---|---|---|
-| `UD-IQ3_S` | 16.36 GiB | 258,828 | 402,622 |
-| `UD-Q3_K_XL` | 17.40 GiB | 217,378 | 338,144 |
-| `UD-IQ4_XS` | 18.22 GiB | 184,435 | 286,899 |
-| `UD-Q4_K_S` (loaded on the card: 20.32 GiB) | 20.27 GiB | 102,534 (measured with `--ctx max`, the desktop running and 0.25 GiB reserved: 98,304 with batches of 256, 90,112 with the default 512, 75,776 with 1,024) | 159,498 |
-| `UD-Q4_K_M` | 21.16 GiB | 66,892 | 104,055 |
-| `UD-Q4_K_XL` | 22.24 GiB | 23,891 | 37,164 |
+| `UD-IQ3_S` | 16.36 GiB | 245,789 | 382,339 |
+| `UD-Q3_K_XL` | 17.40 GiB | 204,339 | 317,861 |
+| `UD-IQ4_XS` | 18.22 GiB | 171,396 | 266,616 |
+| `UD-Q4_K_S` (loaded on the card: 20.32 GiB) | 20.27 GiB | 89,495 (measured with `--ctx max`, the desktop running and 0.25 GiB reserved: 83,968 with batches of 256, 68,608 with the default 512, 37,888 with 1,024; 40,960 with `--mtp`) | 139,215 (measured: 102,400) |
+| `UD-Q4_K_M` | 21.16 GiB | 53,853 | 83,772 |
+| `UD-Q4_K_XL` | 22.24 GiB | 10,852 | 16,881 |
 
 The working buffers grow with the prompt batch (`--batch`), which is why the measured column
 falls with it; the plan assumes batches of 256. The n-gram table is read row by row from the

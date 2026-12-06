@@ -214,7 +214,8 @@ static int plan_qwen4(const GGUF &g, double vram, double reserve) {
     printf("fixed state      %.2f GiB  (linear-attention layers and the n-gram history, independent of context)\n", state / GiB);
     printf("cache per token  %.1f KiB half precision, %.1f KiB 8-bit (with the sparse attention's indexer keys)\n", kv16 / 1024.0, kv8 / 1024.0);
     printf("budget           %.1f GiB GPU memory, %.2f GiB kept free for the desktop and driver\n", vram, reserve);
-    const double base = (vram - reserve) * GiB - (double)weights - (double)state - 0.35 * GiB;   // 0.35 GiB working buffers
+    // 0.35 GiB working buffers, and what is allocated on first use (batches of 256; a guess copies the fixed state)
+    const double base = (vram - reserve) * GiB - (double)weights - (double)state - 0.35 * GiB - (double)GpuModel::first_use_bytes(256, d.n_vocab, state);
     if (base <= 0) {
         printf("does not fit: weights alone exceed the budget by %.2f GiB\n", -base / GiB);
         return 1;
@@ -286,7 +287,8 @@ int cmd_plan(int argc, char **argv) {
     if (d.output != d.tok_embd) printf("embedding table  stays on the CPU (%.2f GiB in the file)\n", d.tok_embd->nbytes / GiB);
     printf("fixed state      %.2f GiB  (linear-attention layers, independent of context)\n", rec / GiB);
     printf("cache per token  %.1f KiB half precision, %.1f KiB 8-bit\n", kv16 / 1024.0, kv8 / 1024.0);
-    double freeb = (vram - reserve) * GiB - (double)weights - (double)rec - 0.25 * GiB;  // 0.25 GiB working buffers
+    // 0.25 GiB working buffers, and what is allocated on first use (batches of 256; a guess copies the fixed state)
+    double freeb = (vram - reserve) * GiB - (double)weights - (double)rec - 0.25 * GiB - (double)GpuModel::first_use_bytes(256, d.n_vocab, rec);
     printf("budget           %.1f GiB GPU memory, %.2f GiB kept free for the desktop and driver\n", vram, reserve);
     if (freeb <= 0) {
         printf("does not fit: weights alone exceed the budget by %.2f GiB\n", -freeb / GiB);
