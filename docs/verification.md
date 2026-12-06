@@ -151,4 +151,7 @@ The first fuzzing of the GGUF reader found two defects, both fixed: a metadata n
 the range of a 64-bit integer was converted to one (undefined behaviour), and header counts
 were believed up to 16 million entries before anything checked them against the file's size (a
 2 GB allocation from a 40-byte file). The unit tests found that the JSON parser took numbers
-with leading zeros.
+with leading zeros. The fuzzing of the JSON parser found, on its 48th run in CI, that two
+member names which differ only in bytes that are not UTF-8 were two members when read and one
+name when written (`{"\xff":6,"\xb6":6}`): the parser now replaces such bytes by U+FFFD as the
+writer did.

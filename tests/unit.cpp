@@ -60,6 +60,11 @@ void test_json() {
     quoted.clear();
     json_quote(quoted, "bad \xFF byte");   // not UTF-8: replaced, and still a valid document
     CHECK(Json::parse(quoted).str() == "bad \xEF\xBF\xBD byte");
+    // The parser replaces such bytes as well: two names that differ in them only are one member,
+    // as they would be once written (found by fuzz_json).
+    CHECK(Json::parse("\"\xFF \xC3\xA9 \xE2\x82\"").str() == "\xEF\xBF\xBD \xC3\xA9 \xEF\xBF\xBD\xEF\xBF\xBD");
+    const Json same = Json::parse("{\"\xFF\":6,\"\xB6\":7}");
+    CHECK(same.members().size() == 1 && same.dump() == Json::parse(same.dump()).dump());
 
     // Building.
     Json o = Json::object();
