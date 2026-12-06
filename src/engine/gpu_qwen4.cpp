@@ -482,6 +482,10 @@ GpuModel::GpuModel(Device &dev, const GGUF &g, const Qwen4Desc &desc, int n_ctx,
         state_bytes_ += q.mtp_h.size;
         state_bufs_.push_back(q.mtp_h);
     }
+    // The value sums over a query's list of positions: segments of 64 entries where 40 segments
+    // hold the list (2,048 positions: 33). With 17 of 128 the sums took 9.5 us and adding them up
+    // 2.3, with 33 of 64 6.6 and 2.8, with 66 of 32 6.2 and 3.7.
+    part_segs_ = env(Env::Q4_GATHER_SEGS) ? (uint32_t)atoi(env(Env::Q4_GATHER_SEGS)) : 40;
     alloc_activations();
     if (mtp_) {
         const uint64_t rows = B * hc, count = rows * 2 * n;
@@ -547,7 +551,7 @@ GpuModel::GpuModel(Device &dev, const GGUF &g, const Qwen4Desc &desc, int n_ctx,
             gather_cap1_ = (uint32_t)std::min((budget + q.kp + 1 + 63) / 64 * 64, ctx64);
             if (attn_wmma_) gather_cap_ = (uint32_t)std::min((k_attn_tile * budget + q.kp + k_attn_tile + 63) / 64 * 64, ctx64);
             // as many segments of a query's list as the partial sums have room for, of at least a wave
-            for (gather_seg_ = 64; (gather_cap1_ + gather_seg_ - 1) / gather_seg_ > std::min<uint32_t>((uint32_t)n_ctx_ / page_, 32);) gather_seg_ *= 2;
+            for (gather_seg_ = 64; (gather_cap1_ + gather_seg_ - 1) / gather_seg_ > part_segs_;) gather_seg_ *= 2;
             gather_list_ = dev_.alloc(4ull * std::max(tiles * gather_cap_, B * gather_cap1_));
             gather_cnt_ = dev_.alloc(4ull * B);
             gather_sub_ = dev_.alloc(16ull * batch_cap_);

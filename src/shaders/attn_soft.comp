@@ -89,6 +89,24 @@ float score(uint i) {
 #else
 #define SC(i) sc[i]
 #endif
+// s8: the scores of entries t, t + 256, ... of the row. With a list, each score is three loads
+// in turn (the entry, its block's word of the selection, the score), and behind score()'s
+// branches every one was waited for by itself: 48 times in the two passes, 7.3 us for 2,048
+// entries where a pass without a mask takes 2.5. Here the eight entries are loaded together,
+// then their words and scores, and the mask is a selection.
+#if defined(MASK) && defined(GATHER)
+#define SC8(s8, t) { \
+    uint p8[8], w8[8]; \
+    for (uint k = 0u; k < 8u; k++) p8[k] = ulist[g_ul + min((t) + 256u * k, n_pos - 1u)]; \
+    for (uint k = 0u; k < 8u; k++) w8[k] = sel[g_sb + 1u + ((min(p8[k], g_pos) / pc.kpool) >> 5)]; \
+    for (uint k = 0u; k < 8u; k++) { \
+        uint b = min(p8[k], g_pos) / pc.kpool; \
+        float v = sc[sb + min((t) + 256u * k, n_pos - 1u)]; \
+        s8[k] = p8[k] > g_pos || (p8[k] < g_vis && (w8[k] & (1u << (b & 31u))) == 0u) ? -3.0e38 : v; \
+    } }
+#else
+#define SC8(s8, t) for (uint k = 0u; k < 8u; k++) s8[k] = SC(sb + min((t) + 256u * k, n_pos - 1u));
+#endif
 
 void main() {
     uint h = gl_WorkGroupID.x, lq = gl_WorkGroupID.y, tq = TQ0 + lq, lid = gl_LocalInvocationID.x, sb = (lq * pc.nh + h) * ROW;
@@ -115,7 +133,13 @@ void main() {
     float mx = -3.0e38;
     for (uint t = lid; t < n_pos; t += 2048u) {
         float s8[8];
-        for (uint k = 0u; k < 8u; k++) { uint u = min(t + 256u * k, n_pos - 1u); s8[k] = SCALE * SC(sb + u) + BIAS(u); }
+        SC8(s8, t)
+#if defined(MASK) && defined(GATHER) && !defined(HALF_OUT)
+        // the masked scores go back, so that the second pass has one load per score (the entry
+        // past the end that several lanes read again gets the same value from each)
+        for (uint k = 0u; k < 8u; k++) sc[sb + min(t + 256u * k, n_pos - 1u)] = s8[k];
+#endif
+        for (uint k = 0u; k < 8u; k++) { uint u = min(t + 256u * k, n_pos - 1u); s8[k] = SCALE * s8[k] + BIAS(u); }
         mx = max(max(max(mx, s8[0]), max(s8[1], s8[2])), max(max(s8[3], s8[4]), max(max(s8[5], s8[6]), s8[7])));
     }
     // joined per wave, then through shared memory (one lane adding up 256 values costs more than the rest of a short pass)
@@ -135,7 +159,8 @@ void main() {
 #endif
     for (uint t = lid; t < n_end; t += 2048u) {
         float s8[8];
-        for (uint k = 0u; k < 8u; k++) { uint u = min(t + 256u * k, n_pos - 1u); s8[k] = SCALE * SC(sb + u) + BIAS(u); }
+        SC8(s8, t)
+        for (uint k = 0u; k < 8u; k++) { uint u = min(t + 256u * k, n_pos - 1u); s8[k] = SCALE * s8[k] + BIAS(u); }
         for (uint k = 0u; k < 8u; k++) {
             uint u = t + 256u * k;
             if (u < n_pos) { float e = exp(s8[k] - mx); sh[sb + u] = float16_t(e); sum += e; }
@@ -145,7 +170,11 @@ void main() {
 #else
     for (uint t = lid; t < n_pos; t += 2048u) {
         float s8[8];
-        for (uint k = 0u; k < 8u; k++) s8[k] = SC(sb + min(t + 256u * k, n_pos - 1u));
+#if defined(MASK) && defined(GATHER)
+        for (uint k = 0u; k < 8u; k++) s8[k] = sc[sb + min(t + 256u * k, n_pos - 1u)];   // masked by the first pass
+#else
+        SC8(s8, t)
+#endif
         for (uint k = 0u; k < 8u; k++) {
             uint u = t + 256u * k;
             if (u < n_pos) { float e = exp(s8[k] - mx); sc[sb + u] = e; sum += e; }

@@ -8,10 +8,14 @@ What is open, roughly in the order it would be taken up.
    - Deep in a context, what depth still costs is the indexer
      ([item 26](lab-notes.md#item-26)): for a batch its scores, 512 queries against 7,500
      block keys at 30,000 tokens in single precision, a lane per block (7 ms of a 130 ms
-     batch); for a token 0.37 ms ([item 31](lab-notes.md#item-31)): the scores (9 us a
+     batch); for a token 0.26 ms ([item 31](lab-notes.md#item-31)): the scores (9 us a
      layer) and the choice of blocks (12), which the attention's products now run beside,
-     and the attention over the chosen positions (53). The 2-bit file's Q6_K query product
-     does not divide by rows; more column segments for its pieces are untried.
+     and the attention over the chosen positions (30). Of those, 13 are the attention's
+     scores reading a quarter of every line of the key cache they touch: a chosen block of
+     four positions is 16 bytes of a plane's 64. Interleaving four planes in the cache
+     would make that one line; the batch's scores over a tile's list read the same way.
+     The 2-bit file's Q6_K query product does not divide by rows; more column segments
+     for its pieces are untried.
      The scores are a matrix product and would go on the matrix instructions, but
      half-precision scores choose other blocks where the margins are narrow. The threshold
      from which a batch's attention goes by lists per tile of queries (three budgets of

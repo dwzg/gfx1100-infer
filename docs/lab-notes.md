@@ -1312,11 +1312,11 @@ lanes, so `q4_route_pick8` counts within the 32 first and the eight of each 32 a
 
 | | before | now |
 |---|---|---|
-| One token at the start, the pass alone (`UD-Q4_K_S` / `UD-IQ2_XXS`) | 186.4 / 203 tok/s | 190.5 / 210 |
-| 28,672 tokens into a text, the pass alone | 170.5 / 188.5 (with the old choice and dispatch) | 178.0 / 193.8 |
-| The same by the timeline | 5.99 ms | 5.69 |
-| `gfxi run` 28,772 tokens into the text | 166.4 | 177.0 (the same text) |
-| Over a zero cache at 30,000 (`--skip`) | 165.3 / 183.8 | 175.1 / 195.0 |
+| One token at the start, the pass alone (`UD-Q4_K_S` / `UD-IQ2_XXS`) | 186.4 / 203 tok/s | 190.5 / 212 |
+| 28,672 tokens into a text, the pass alone | 170.5 / 188.5 (with the old choice and dispatch) | 181.5 / 198.4 |
+| The same by the timeline | 5.99 ms | 5.58 |
+| `gfxi run` 28,772 tokens into the text | 166.4 | 180.3 (the same text) |
+| Over a zero cache at 30,000 (`--skip`) | 165.3 / 183.8 | 174.5 / 195.4 |
 | `gfxi run`, 400 tokens of code / prose / a rewrite | 178 to 180 | 183.7 / 185.3 / 182.7 |
 | the same with `--mtp` | 231.6 / 222.7 / 238.7 | 234.0 / 218.7 / 241.6 |
 
@@ -1372,10 +1372,53 @@ for its columns however few rows are dispatched (the decoder's chain is its time
 reading), so two pieces were 32 us where the whole takes 24. And nothing at the start of a
 context, where the indexer has no query to rotate and nothing to choose.
 
-**Deep, what is left** (per attention layer, us): the 45 above, of which the choice's 12 and
-the scores' 9 are now the floors, and after them the attention over the 2,048 chosen
-positions: 5.3 to prepare, 12.7 for the scores, 7.3 for the softmax, 12.1 for the value sum,
-4.1 to combine, 11.3 for the output product.
+**The attention over the chosen positions** is five steps in a row after the products, 41.5
+us a layer. Each was asked where its time goes by cutting it short or replacing its loads
+with constants:
+
+| us per attention layer, 28,672 tokens deep | before | now |
+|---|---|---|
+| prepare (normalise and rotate query and key, write the cache) | 5.3 | 4.2 |
+| scores | 12.7 | 12.9 |
+| softmax | 7.3 | 3.7 |
+| value sums | 12.1 | 6.7 |
+| adding them up | 4.1 | 2.8 |
+
+- *Softmax* (`attn_soft_g`). A score with a list is three loads in turn: the list's entry,
+  its block's word of the selection, the score. They sat behind the branches of a function
+  that returns early, so each was waited for by itself: 48 waits in the two passes, where a
+  softmax without a mask has two. Now eight entries are loaded together, then their words
+  and scores, the mask is a selection, and the first pass writes the masked scores back for
+  the second.
+- *Value sums* (`attn_vsum1_g`). A row's place is two loads in turn (the entry, its page of
+  the cache), then the row: three waits per step of eight positions. The entries are now
+  read two steps ahead and the pages one: 9.5 us. And 33 segments of 64 entries instead of
+  17 of 128: 6.6 (66 of 32: 6.2, but adding them up then takes 3.7).
+- *Adding up* (`attn_combine`) waited for one segment's sum per turn of its loop. Eight at a
+  time, added in the same order: 2.3 us with 17 segments, 2.8 with 33. Qwen 3.8 has the
+  same kernel and 118 segments 30,000 tokens deep.
+- *Prepare* (`attn_prep`) normalised and rotated the query, then the key, each with its
+  loads where they were used and seven barriers between them. Side by side, with all loads
+  first and three barriers: 4.2.
+- *Scores* (`attn_score1_g`) are not waits. With a quarter of the dimensions per workgroup
+  and four times the workgroups the step took the same 12.7 us; with a quarter of the work
+  done at all, 5.3; without the query's loads 13.1; without the keys' loads 6.4. It is the
+  keys: their cache is ordered by plane, `[head][plane][position]`, so that a wave of
+  neighbouring positions reads neighbouring words, and a chosen block of four positions is
+  16 bytes of each plane's 64-byte line. The 2 MB of keys a token needs come as 8 MB of
+  lines, which is 10 us at the card's bandwidth. Open: a cache that interleaves four planes,
+  so that a block's 16 bytes of four planes are one line. (At the start of a context the
+  step is waits, 64 of them for 11 us, but that is a context under 2,048 tokens only.)
+
+A token 28,672 tokens into the text is now 5.51 ms on the 4-bit file and 5.04 on the 2-bit
+one (5.62 and 5.16). A prompt of those tokens went from 3,702 to 3,759 tok/s: the batch's
+softmax over a tile's list (`attn_soft_hg`) has the same three loads. The 300 tokens after
+the text are the same on both files, with 17 segments and with 33; against the reference,
+six tokens after 2,400 of the text are 6e-4 to 1.3e-3 off with the same top token.
+
+**Deep, what is left** (per attention layer, us): the 45 before the attention, of which the
+choice's 12 and the scores' 9 are the floors; then the 30 above, 13 of them the scores'
+reading; the output product 11.
 
 <a id="rules"></a>
 

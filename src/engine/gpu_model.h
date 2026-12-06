@@ -273,6 +273,7 @@ class GpuModel {
     Buffer gather_list_, gather_cnt_, gather_sub_, gather_ind_;
     uint32_t gather_cap_ = 0, gather_cap1_ = 0;   // room of a tile's list and of a query's (0: not in use)
     uint32_t gather_seg_ = 64;   // entries of a query's list per workgroup of the value sums
+    uint32_t part_segs_ = 0;   // segments the value sums' partial results have room for at least (alloc_activations)
     Buffer table_for(const struct PackFormat *f);   // the codebook buffer of a format that needs one (loaded on first use)
     // What the steps of a pass share while it is recorded: the program, its tokens, whether every
     // token's logits are wanted (a guess), the attention sub-batches, and whether the

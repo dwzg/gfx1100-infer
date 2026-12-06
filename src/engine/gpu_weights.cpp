@@ -160,7 +160,7 @@ void GpuModel::alloc_activations() {
             dev_.fill_zero(c.second);
         }   // a tile reaches up to 15 positions past the last one written
     }
-    part_stride_ = (uint32_t)(n_seg_max * nh * hd);
+    part_stride_ = (uint32_t)(std::max<uint64_t>(n_seg_max, part_segs_) * nh * hd);
     a.scores = dev_.alloc(per_query * q_batch_);
     a.part = dev_.alloc(4ull * part_stride_ * q_batch_);
     if (C > 0) {
