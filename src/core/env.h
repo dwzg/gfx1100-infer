@@ -28,6 +28,7 @@ namespace gfx {
     X(SEG_TARGET,        "tuning",   "workgroups a single-token product is split for (default 320; three times that for table formats)") \
     X(SEG_Q8,            "tuning",   "the same for Q8_0 matrices alone") \
     X(Q4_GATHER_SEGS,    "tuning",   "Qwen 4: the most segments a query's list of positions is cut into for the value sums (40; 32 is what it was)") \
+    X(Q4_SCORE_PARTS,    "tuning",   "Qwen 4: the segments of a head's dimensions a single token's attention scores are computed in (4; 1: whole)") \
     X(Q4_QSPLIT,         "tuning",   "Qwen 4: the percent of a single token's attention query product recorded beside the indexer's query rotation (55)") \
     X(BSEG_TARGET,       "tuning",   "the same for the portable batched kernels: \"plain\" or \"plain,table\"") \
     X(TILE,              "tuning",   "tokens per workgroup of the portable batched kernels (2 to 8, or 16)") \
@@ -62,6 +63,7 @@ namespace gfx {
     X(Q4_NO_DENSE,       "fallback", "Qwen 4: the block selection's steps also while no query sees more blocks than its budget") \
     X(Q4_DRAFT_EXACT,    "fallback", "Qwen 4: the prediction block's guess from the whole output projection, not through a coarse one (Q6_K)") \
     X(Q4_SCORE_INDIRECT, "fallback", "Qwen 4: a single query's block scores dispatched with the count read from the host's buffer, not for the whole context") \
+    X(Q4_KEYS_BY_PLANE,  "fallback", "Qwen 4: the key cache ordered by plane as the other models', not four planes interleaved") \
     X(Q4_Q_WHOLE,        "fallback", "Qwen 4: a single token's attention products after the indexer's steps, not beside them") \
     X(Q4_PICK_SCAN,      "fallback", "Qwen 4: the choice of attention blocks reads the scores in every pass, not once into registers") \
     X(Q4_PICK_ALL,       "fallback", "Qwen 4: the choice of experts by counting among all of them, not within 32 lanes first") \

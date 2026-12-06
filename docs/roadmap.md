@@ -8,12 +8,9 @@ What is open, roughly in the order it would be taken up.
    - Deep in a context, what depth still costs is the indexer
      ([item 26](lab-notes.md#item-26)): for a batch its scores, 512 queries against 7,500
      block keys at 30,000 tokens in single precision, a lane per block (7 ms of a 130 ms
-     batch); for a token 0.26 ms ([item 31](lab-notes.md#item-31)): the scores (9 us a
+     batch); for a token 0.27 ms ([item 31](lab-notes.md#item-31)): the scores (9 us a
      layer) and the choice of blocks (12), which the attention's products now run beside,
-     and the attention over the chosen positions (30). Of those, 13 are the attention's
-     scores reading a quarter of every line of the key cache they touch: a chosen block of
-     four positions is 16 bytes of a plane's 64. Interleaving four planes in the cache
-     would make that one line; the batch's scores over a tile's list read the same way.
+     and the attention over the chosen positions (25).
      The 2-bit file's Q6_K query product does not divide by rows; more column segments
      for its pieces are untried.
      The scores are a matrix product and would go on the matrix instructions, but
@@ -40,12 +37,14 @@ What is open, roughly in the order it would be taken up.
      tokens; [item 27](lab-notes.md#item-27)). Only fewer reads would help: the table on the
      card fits beside the 2-bit file only.
    - Not measured: the other quantisations (`gfxi plan` only), the model behind `gfxi serve` with Claude Code.
-   - Generation (items [30](lab-notes.md#item-30), [31](lab-notes.md#item-31)): 5.25 ms a token where reading the weights
+   - Generation (items [30](lab-notes.md#item-30), [31](lab-notes.md#item-31)): 5.18 ms a token where reading the weights
      takes 3.5; the rest is about 680 steps at 2 to 3 us each. Steps that could be merged:
      the delta-net's three small steps; the mixer's four (its activation inside the up
      projection was slower). The output projection is 0.58 ms of
      every token; the draft's now goes through the weights' high bits (Q6_K only; the
-     2-bit file's Q5_K has one high bit, too few).
+     2-bit file's Q5_K has one high bit, too few). The logits' copy to the host is 52 us of
+     every token (1 MB at the bus's speed); a sampler that needs only the largest could be
+     given those.
    - The multi-token-prediction block gives one guess per step (`--mtp`,
      [item 29](lab-notes.md#item-29)): +18 to +32% generation. Open: a second guess from the
      block's own output where the first is nearly always right; guesses in `gfxi chat`;

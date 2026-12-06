@@ -1312,13 +1312,13 @@ lanes, so `q4_route_pick8` counts within the 32 first and the eight of each 32 a
 
 | | before | now |
 |---|---|---|
-| One token at the start, the pass alone (`UD-Q4_K_S` / `UD-IQ2_XXS`) | 186.4 / 203 tok/s | 190.5 / 212 |
-| 28,672 tokens into a text, the pass alone | 170.5 / 188.5 (with the old choice and dispatch) | 181.5 / 198.4 |
-| The same by the timeline | 5.99 ms | 5.58 |
-| `gfxi run` 28,772 tokens into the text | 166.4 | 180.3 (the same text) |
-| Over a zero cache at 30,000 (`--skip`) | 165.3 / 183.8 | 174.5 / 195.4 |
+| One token at the start, the pass alone (`UD-Q4_K_S` / `UD-IQ2_XXS`) | 186.4 / 203 tok/s | 193.0 / 214.7 |
+| 28,672 tokens into a text, the pass alone | 170.5 / 188.5 (with the old choice and dispatch) | 183.5 / 200.5 |
+| The same by the timeline | 5.99 ms | 5.52 |
+| `gfxi run` 28,772 tokens into the text | 166.4 | 182.5 (the same text) |
+| Over a zero cache at 30,000 (`--skip`) | 165.3 / 183.8 | 180.2 / 200.4 |
 | `gfxi run`, 400 tokens of code / prose / a rewrite | 178 to 180 | 183.7 / 185.3 / 182.7 |
-| the same with `--mtp` | 231.6 / 222.7 / 238.7 | 234.0 / 218.7 / 241.6 |
+| the same with `--mtp` | 231.6 / 222.7 / 238.7 | 235.1 / 220.4 / 242.8 |
 
 (The prose task's acceptance moved from 168 of 231 to 165 of 235 with the experts' weights
 summed in another order: its text has the near-ties of [item 30](#item-30).)
@@ -1379,7 +1379,7 @@ with constants:
 | us per attention layer, 28,672 tokens deep | before | now |
 |---|---|---|
 | prepare (normalise and rotate query and key, write the cache) | 5.3 | 4.2 |
-| scores | 12.7 | 12.9 |
+| scores | 12.7 | 12.9 (7.1 after what follows) |
 | softmax | 7.3 | 3.7 |
 | value sums | 12.1 | 6.7 |
 | adding them up | 4.1 | 2.8 |
@@ -1406,19 +1406,54 @@ with constants:
   keys: their cache is ordered by plane, `[head][plane][position]`, so that a wave of
   neighbouring positions reads neighbouring words, and a chosen block of four positions is
   16 bytes of each plane's 64-byte line. The 2 MB of keys a token needs come as 8 MB of
-  lines, which is 10 us at the card's bandwidth. Open: a cache that interleaves four planes,
-  so that a block's 16 bytes of four planes are one line. (At the start of a context the
-  step is waits, 64 of them for 11 us, but that is a context under 2,048 tokens only.)
+  lines, which is 10 us at the card's bandwidth. (At the start of a context the step is
+  waits, 64 of them for 11 us.)
 
-A token 28,672 tokens into the text is now 5.51 ms on the 4-bit file and 5.04 on the 2-bit
+A token 28,672 tokens into the text was then 5.51 ms on the 4-bit file and 5.04 on the 2-bit
 one (5.62 and 5.16). A prompt of those tokens went from 3,702 to 3,759 tok/s: the batch's
 softmax over a tile's list (`attn_soft_hg`) has the same three loads. The 300 tokens after
 the text are the same on both files, with 17 segments and with 33; against the reference,
 six tokens after 2,400 of the text are 6e-4 to 1.3e-3 off with the same top token.
 
+**The key cache, four planes interleaved.** Qwen 4's key cache is now
+`[plane / 4][position][plane % 4]` (`key_cache.glsl`, a specialisation constant of the three
+kernels that touch it; the other models keep theirs by plane and compile to what they had).
+A block of four positions is then one 64-byte line of each four planes, and a wave of
+neighbouring positions still reads neighbouring lines. The scores: 12.9 to 10.3 us, less
+than the fourth the reading became, because the 64 waits were next in line. A prompt of
+28,672 tokens 3,759 to 3,772 tok/s (its scores over a tile's list read the same blocks);
+prompts at the start of a context are level.
+
+**Then the scores in parts.** With the reading out of the way the split that had shown
+nothing before did: a workgroup per key head and quarter of the head's dimensions
+(`attn_score1_p`, `attn_score1_g_p`), each with 16 waits instead of 64, a row of scores per
+quarter. No step adds them up: the softmax reads four values where it read one, in the same
+wait, and writes the sum back in its first pass (`attn_soft_p`, `attn_soft_g_p`).
+
+| us per attention layer | scores | softmax |
+|---|---|---|
+| 28,672 tokens deep, whole | 10.3 | 3.7 |
+| in 2 / 4 / 8 parts | 7.3 / 7.1 / 7.4 | 3.7 / 4.0 / 4.4 |
+| at the start of a context, whole | 11.3 | 2.5 |
+| in 2 / 4 / 8 parts | 7.5 / 5.6 / 4.7 | 2.6 / 2.7 / 3.0 |
+
+Four parts. A token is 5.18 ms at the start of a context (5.25) and 5.45 deep in the text
+(5.51); on the 2-bit file 4.66 and 4.99 (4.72 and 5.04).
+
+**A text that parted, again.** The scores' sum in another order is a change in the last
+bit, and the 400 tokens of the rewrite task are no longer the same bytes (the code and prose
+tasks' are, and the 300 after the long text). The two ways give top logits 1e-4 apart for
+the first tokens and 1e-2 apart after fifty: the reference reports choices of experts decided
+by 5e-9, and an expert that falls the other way moves the logits by more than any rounding
+(0.55 at token 58). At token 76 the two best logits are 0.11 apart and the texts part.
+Against the reference, which takes the card's choices, 204 tokens one at a time are 5.54e-4
+off with the parts and 5.53e-4 without. With `--mtp` the rewrite is still the old text.
+
 **Deep, what is left** (per attention layer, us): the 45 before the attention, of which the
-choice's 12 and the scores' 9 are the floors; then the 30 above, 13 of them the scores'
-reading; the output product 11.
+choice's 12 and the indexer's scores' 9 are the floors; then the attention's five steps, 25
+(prepare 4.2, scores 7.1, softmax 4.0, value sums 6.6, adding up 2.8); the output product
+11. And once per token, at any depth: the logits' way to the host is 52 us (1 MB at the
+bus's speed) and the n-gram rows' way to the card 20.
 
 <a id="rules"></a>
 

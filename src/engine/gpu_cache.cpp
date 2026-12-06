@@ -135,9 +135,11 @@ void GpuModel::take_pages(uint32_t pos0, uint32_t n) {
 
 void GpuModel::copy_page(uint32_t from, uint32_t to) {
     Program p(dev_);
-    const uint64_t planes = (uint64_t)d_.n_head_kv * kv_words_, pb = 4ull * page_;
-    std::vector<VkBufferCopy> rk(planes);
-    for (uint64_t pl = 0; pl < planes; pl++) rk[pl] = {(pl * stride_ + (uint64_t)from * page_) * 4, (pl * stride_ + (uint64_t)to * page_) * 4, pb};
+    // a page of the keys: its positions in every group of 2^key_shift_ interleaved planes
+    const uint64_t planes = (uint64_t)d_.n_head_kv * kv_words_, pb = 4ull * page_, groups = (planes + (1ull << key_shift_) - 1) >> key_shift_;
+    std::vector<VkBufferCopy> rk(groups);
+    for (uint64_t g = 0; g < groups; g++)
+        rk[g] = {((g * stride_ + (uint64_t)from * page_) * 4) << key_shift_, ((g * stride_ + (uint64_t)to * page_) * 4) << key_shift_, pb << key_shift_};
     for (const auto &c : caches_) {
         p.copy_many(c.first, c.first, rk);
         p.copy_many(c.second, c.second, {{from * pb * planes, to * pb * planes, pb * planes}});
@@ -149,10 +151,10 @@ void GpuModel::copy_page(uint32_t from, uint32_t to) {
 // The parts of a key / value cache that hold the first n positions of a sequence, in order.
 GpuModel::Regions GpuModel::key_regions(const Seq &s, int n) const {
     Regions r;
-    const uint64_t planes = (uint64_t)d_.n_head_kv * kv_words_;
-    for (uint64_t pl = 0; pl < planes; pl++)
+    const uint64_t planes = (uint64_t)d_.n_head_kv * kv_words_, groups = (planes + (1ull << key_shift_) - 1) >> key_shift_;
+    for (uint64_t g = 0; g < groups; g++)
         for (uint64_t pi = 0; pi * page_ < (uint64_t)n; pi++)
-            r.emplace_back((pl * stride_ + (uint64_t)s.pages[pi] * page_) * 4, 4 * std::min<uint64_t>(page_, n - pi * page_));
+            r.emplace_back(((g * stride_ + (uint64_t)s.pages[pi] * page_) * 4) << key_shift_, (4 * std::min<uint64_t>(page_, n - pi * page_)) << key_shift_);
     return r;
 }
 

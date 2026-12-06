@@ -8,7 +8,7 @@ driver generates for a kernel on this device.
 
 Includes: `common.glsl` (extensions, activation functions), `coopmat.glsl` (the matrix
 instructions), `half.glsl` (half-precision packing), `kv8_quantise.glsl` (the 8-bit cache's
-quantiser), and, for `matvec_q.comp`, `matvec_acc.glsl` and `matvec_formats.glsl`.
+quantiser), `key_cache.glsl` (where a word of the key cache is: by plane, or with planes interleaved), and, for `matvec_q.comp`, `matvec_acc.glsl` and `matvec_formats.glsl`.
 
 ## Matrix products
 
@@ -42,8 +42,8 @@ quantiser), and, for `matvec_q.comp`, `matvec_acc.glsl` and `matvec_formats.glsl
 | File | Kernels | |
 |---|---|---|
 | `attn_prep.comp` | `attn_prep`, `attn_prep_kv8` | Normalises and rotates queries and keys, writes keys and values into the cache |
-| `attn_score.comp` | `attn_score`, `attn_score1`, each also `_g` and `_kv8` | Scores of each query against the cached positions; `1`: a single query through the scalar path; `_g`: against the positions of the query's list only (Qwen 4's sparse attention) |
-| `attn_soft.comp` | `attn_soft`, `attn_soft_h`, `attn_soft_hm`, `attn_soft_mask`, `attn_soft_g`, `attn_soft_hg`; `ink_soft`, `ink_soft_h`, `ink_wsoft` | Softmax over a query head's scores; `_h`: half-precision output for the matrix instructions; `_mask`: only the positions Qwen 4's indexer chose; `_hm`: both, for its batches on the matrix instructions; `_g`, `_hg`: the same two over rows that have an element per entry of a list of positions; `ink_`: with Inkling's sink (and position bias), `w`: a sliding window |
+| `attn_score.comp` | `attn_score`, `attn_score1`, each also `_g` and `_kv8`; `attn_score1_p`, `attn_score1_g_p`, each also `_kv8` | Scores of each query against the cached positions; `1`: a single query through the scalar path; `_g`: against the positions of the query's list only (Qwen 4's sparse attention); `_p`: a workgroup per segment of the head's dimensions, a row of scores each |
+| `attn_soft.comp` | `attn_soft`, `attn_soft_h`, `attn_soft_hm`, `attn_soft_mask`, `attn_soft_g`, `attn_soft_hg`, `attn_soft_p`, `attn_soft_g_p`; `ink_soft`, `ink_soft_h`, `ink_wsoft` | Softmax over a query head's scores; `_h`: half-precision output for the matrix instructions; `_mask`: only the positions Qwen 4's indexer chose; `_hm`: both, for its batches on the matrix instructions; `_g`, `_hg`: the same two over rows that have an element per entry of a list of positions; `_p`: a score is the sum of several rows (`attn_score1_p`); `ink_`: with Inkling's sink (and position bias), `w`: a sliding window |
 | `attn_vsum.comp` | `attn_vsum`, `attn_vsum1`, `ink_wvsum`, `ink_wvsum1`, each also `_kv8`; `attn_vsum_g`, `attn_vsum1_g` | Weighted sum of cached values, a page of positions per workgroup; `_g`: a segment of the query's list |
 | `attn_combine.comp` | `attn_combine`, `attn_combine_h` | Adds the pages' (or the list's segments') partial sums, applies the gate |
 | `attn_score_w.comp` | `attn_score_w`, `_kv8`, `_ring`; `attn_score_wg`, `_kv8` | Scores of a batch of queries on the matrix instructions; `_ring`: a sliding-window cache; `_wg`: against the positions a tile of 16 queries attends to between them (Qwen 4's sparse attention) |

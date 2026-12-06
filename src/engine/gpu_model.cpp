@@ -192,7 +192,9 @@ void GpuModel::init_context(uint64_t reserve_bytes, uint64_t fixed, int n_caches
     seqs_[0].live = true;
     write_page_table();
     for (int i = 0; i < n_caches; i++) {
-        uint64_t kbytes = per_pos_layer * stride_, vbytes = per_pos_layer * (uint64_t)n_ctx_;
+        // the keys' planes in whole groups of 2^key_shift_
+        const uint64_t planes = (uint64_t)d_.n_head_kv * kv_words_, group = 1ull << key_shift_;
+        uint64_t kbytes = 4ull * ((planes + group - 1) / group * group) * stride_, vbytes = per_pos_layer * (uint64_t)n_ctx_;
         caches_.emplace_back(dev_.alloc(kbytes), dev_.alloc(vbytes));
         state_bytes_ += kbytes + vbytes;
         cache_bytes_ += kbytes + vbytes;
@@ -283,7 +285,8 @@ uint32_t GpuModel::prep_batch(const int32_t *tokens, int n, uint32_t pos0) {
     uint32_t *ind = (uint32_t *)ind_.mapped;
     for (uint32_t q0 = 0, sub = 0; q0 < (uint32_t)n; q0 += q_batch_, sub++) {
         uint32_t nb = std::min<uint32_t>(q_batch_, n - q0), last_pos = pos0 + q0 + nb - 1;
-        uint32_t v[8] = {last_pos / 64 + 1, (uint32_t)d_.n_head_kv, nb, 0, last_pos / page_ + 1, (uint32_t)d_.n_head_kv, nb, 0};
+        // a single query's scores: a workgroup per key head and segment of its dimensions
+        uint32_t v[8] = {last_pos / 64 + 1, (uint32_t)d_.n_head_kv * (n == 1 ? score_parts_ : 1), nb, 0, last_pos / page_ + 1, (uint32_t)d_.n_head_kv, nb, 0};
         memcpy(ind + 8 * sub, v, sizeof v);
     }
     uint32_t attn_subs = 0;

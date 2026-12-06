@@ -33,12 +33,29 @@ layout(binding = 5) readonly buffer BL { uint ulist[]; };   // [query][n_ctx]
 layout(binding = 6) readonly buffer BC { uint ucnt[]; };    // [query]
 #endif
 layout(push_constant) uniform PC { uint hd; uint stride; uint n_ctx; float scale; uint nh; uint tq0; uint page_shift; } pc;
+#include "key_cache.glsl"
+// PARTS (with SCALAR_Q; attn_score1_p): the head's dimensions in SP segments, a workgroup each
+// (gl_WorkGroupID.y = key head + key heads * segment). A wave takes its query through the
+// scalar path 32 values at a time and waits for each set: 64 sets for a head of 256 with 8
+// query heads, which is the step's time (11 us) when the keys are not. A segment's scores go to
+// a row of their own, sp for all but the first; the softmax adds them as it reads (attn_soft_p).
+#ifdef PARTS
+layout(constant_id = 2) const uint SP = 4u;
+layout(binding = 7) writeonly buffer BSP { float sp[]; };   // [segment - 1][query head][n_ctx]
+#endif
 
 void main() {
     // Queries are scored in sub-batches: tq0 is the first query token of this one.
     // t: position in the token stream; ct: where it is cached. A page is a whole number of
     // workgroups, so the lanes still read adjacent words.
     uint t = gl_GlobalInvocationID.x, kvh = gl_WorkGroupID.y, lq = gl_WorkGroupID.z, tq = pc.tq0 + lq;
+#ifdef PARTS
+    uint ds = kvh / (pc.nh / G);
+    kvh %= pc.nh / G;
+#define SEG(n) ds * ((n) / SP), (ds + 1u) * ((n) / SP)
+#else
+#define SEG(n) 0u, (n)
+#endif
 #ifdef GATHER
     uint e = t;
     if (e >= ucnt[tq]) return;
@@ -65,14 +82,15 @@ void main() {
     }
 #ifdef KV8
     uint base = kvh * (pc.hd / 4u + pc.hd / 64u);
-    for (uint blk = 0u; blk < pc.hd / 32u; blk++) {
-        float bs = unpackHalf2x16(kc[(base + pc.hd / 4u + (blk >> 1)) * pc.stride + ct])[blk & 1u];
+    uvec2 br = uvec2(SEG(pc.hd / 32u));
+    for (uint blk = br.x; blk < br.y; blk++) {
+        float bs = unpackHalf2x16(kc[KIX(base + pc.hd / 4u + (blk >> 1), ct)])[blk & 1u];
         float a[G];
         for (uint g = 0u; g < G; g++) a[g] = 0.0;
         for (uint h = 0u; h < 2u; h++) {
             vec4 f[4];
             for (uint k = 0u; k < 4u; k++) {
-                int wv = int(kc[(base + blk * 8u + h * 4u + k) * pc.stride + ct]);
+                int wv = int(kc[KIX(base + blk * 8u + h * 4u + k, ct)]);
                 f[k] = vec4(float(bitfieldExtract(wv, 0, 8)), float(bitfieldExtract(wv, 8, 8)), float(bitfieldExtract(wv, 16, 8)), float(wv >> 24));
             }
             DOT16(a, f[0], f[1], f[2], f[3], blk * 32u + h * 16u)
@@ -81,10 +99,11 @@ void main() {
     }
 #else
     uint base = kvh * (pc.hd / 2u);
-    for (uint w = 0u; w < pc.hd / 2u; w += 8u) {
+    uvec2 wr = uvec2(SEG(pc.hd / 2u));
+    for (uint w = wr.x; w < wr.y; w += 8u) {
         vec4 f[4];
         for (uint k = 0u; k < 4u; k++)
-            f[k] = vec4(unpackHalf2x16(kc[(base + w + 2u * k) * pc.stride + ct]), unpackHalf2x16(kc[(base + w + 2u * k + 1u) * pc.stride + ct]));
+            f[k] = vec4(unpackHalf2x16(kc[KIX(base + w + 2u * k, ct)]), unpackHalf2x16(kc[KIX(base + w + 2u * k + 1u, ct)]));
         DOT16(s, f[0], f[1], f[2], f[3], 2u * w)
     }
 #endif
@@ -92,11 +111,11 @@ void main() {
     // planes per head: hd/4 words of four signed bytes, then hd/64 words of two half-precision scales
     uint base = kvh * (pc.hd / 4u + pc.hd / 64u);
     for (uint blk = 0u; blk < pc.hd / 32u; blk++) {
-        float bs = unpackHalf2x16(kc[(base + pc.hd / 4u + (blk >> 1)) * pc.stride + ct])[blk & 1u];
+        float bs = unpackHalf2x16(kc[KIX(base + pc.hd / 4u + (blk >> 1), ct)])[blk & 1u];
         float a[G];
         for (uint g = 0u; g < G; g++) a[g] = 0.0;
         for (uint k = 0u; k < 8u; k++) {
-            int wv = int(kc[(base + blk * 8u + k) * pc.stride + ct]);
+            int wv = int(kc[KIX(base + blk * 8u + k, ct)]);
             uint d = blk * 32u + k * 4u;
             float b0 = float(bitfieldExtract(wv, 0, 8)), b1 = float(bitfieldExtract(wv, 8, 8)), b2 = float(bitfieldExtract(wv, 16, 8)), b3 = float(wv >> 24);
             for (uint g = 0u; g < G; g++) a[g] += dot(vec4(b0, b1, b2, b3), q[(qb + g * pc.hd + d) >> 2]);
@@ -107,8 +126,14 @@ void main() {
     // planes per head: hd/2 words of two half-precision values
     uint base = kvh * (pc.hd / 2u);
     for (uint w = 0u; w < pc.hd / 2u; w += 2u) {
-        vec4 kk = vec4(unpackHalf2x16(kc[(base + w) * pc.stride + ct]), unpackHalf2x16(kc[(base + w + 1u) * pc.stride + ct]));
+        vec4 kk = vec4(unpackHalf2x16(kc[KIX(base + w, ct)]), unpackHalf2x16(kc[KIX(base + w + 1u, ct)]));
         for (uint g = 0u; g < G; g++) s[g] += dot(kk, q[(qb + g * pc.hd + 2u * w) >> 2]);
+    }
+#endif
+#ifdef PARTS
+    if (ds != 0u) {
+        for (uint g = 0u; g < G; g++) sp[((ds - 1u) * pc.nh + kvh * G + g) * pc.n_ctx + e] = s[g] * pc.scale;
+        return;
     }
 #endif
     for (uint g = 0u; g < G; g++) sc[(lq * pc.nh + kvh * G + g) * pc.n_ctx + e] = s[g] * pc.scale;

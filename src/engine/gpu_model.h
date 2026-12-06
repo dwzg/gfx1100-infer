@@ -373,6 +373,11 @@ class GpuModel {
     float ink_tau_alpha_ = 0, ink_tau_floor_ = 1, ink_softcap_ = 0;
     std::vector<std::pair<uint32_t, Buffer>> tables_;   // codebooks, by tensor type
     uint32_t stride_ = 0, kv_words_ = 0;   // cache plane stride (positions, padded) and words per head per position
+    // A single query's scores in so many segments of a head's dimensions (attn_score1_p), the
+    // segments after the first in score_parts_buf_; the softmax adds them (attn_soft_p). 1: whole.
+    uint32_t score_parts_ = 1;
+    Buffer score_parts_buf_;
+    uint32_t key_shift_ = 0;   // the key cache interleaves 2^key_shift_ planes (key_cache.glsl); set before init_context
     std::vector<std::pair<Buffer, Buffer>> caches_;   // paged key / value caches, one pair per layer that attends to everything
     std::vector<std::pair<Buffer, uint64_t>> row_caches_;   // other paged caches, a row of the given bytes per position (Qwen 4's indexer keys)
     std::vector<Buffer> state_bufs_;   // everything else that depends on the tokens processed (cleared by reset)

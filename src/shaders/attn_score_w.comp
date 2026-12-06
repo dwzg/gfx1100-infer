@@ -34,6 +34,7 @@ layout(binding = 6) readonly buffer BL { uint ulist[]; };     // [tile][pc.windo
 layout(binding = 7) readonly buffer BC { uint ucnt[]; };      // [tile]
 #endif
 layout(push_constant) uniform PC { uint hd; uint stride; uint nh; uint page_shift; uint sub; uint window; } pc;   // window: RING only
+#include "key_cache.glsl"
 #ifdef KV8
 shared f16vec4 kbuf[32 * 16];      // [position][64 dimensions], four values per element
 #else
@@ -79,15 +80,15 @@ void main() {
     for (uint j = 0u; j < 16u; j++) c[j] = CMACC(0.0);
     for (uint ch = 0u; ch < pc.hd / 64u; ch++) {
 #ifdef KV8
-        uint wb = (base + ch * 16u) * pc.stride + ct;
-        vec2 bs = unpackHalf2x16(kc[(base + pc.hd / 4u + ch) * pc.stride + ct]);   // the scales of this chunk's two blocks of 32
+        uint wp = base + ch * 16u;
+        vec2 bs = unpackHalf2x16(kc[KIX(base + pc.hd / 4u + ch, ct)]);   // the scales of this chunk's two blocks of 32
         for (uint w = 0u; w < 16u; w++) {
-            int wv = int(kc[wb + w * pc.stride]);
+            int wv = int(kc[KIX(wp + w, ct)]);
             kbuf[lane * 16u + w] = f16vec4(vec4(float(bitfieldExtract(wv, 0, 8)), float(bitfieldExtract(wv, 8, 8)), float(bitfieldExtract(wv, 16, 8)), float(wv >> 24)) * bs[w >> 3]);
         }
 #else
-        uint wb = (base + ch * 32u) * pc.stride + ct;
-        for (uint w = 0u; w < 16u; w++) kbuf[lane * 16u + w] = uvec2(kc[wb + (2u * w) * pc.stride], kc[wb + (2u * w + 1u) * pc.stride]);
+        uint wp = base + ch * 32u;
+        for (uint w = 0u; w < 16u; w++) kbuf[lane * 16u + w] = uvec2(kc[KIX(wp + 2u * w, ct)], kc[KIX(wp + 2u * w + 1u, ct)]);
 #endif
         barrier();
         CM(gl_MatrixUseB) b0, b1;

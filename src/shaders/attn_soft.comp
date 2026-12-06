@@ -69,6 +69,16 @@ layout(push_constant) uniform PC { uint n_ctx; uint nh; uint tq0; } pc;
 #define ROW pc.n_ctx
 #endif
 shared float red[2][32];   // per wave (of at least 8 lanes): the largest score, the sum
+// PARTS (one query, not HALF_OUT; attn_soft_p, attn_soft_g_p): a score is the sum of SP rows,
+// the first in sc and the others in sp (attn_score.comp, PARTS). The first pass adds them and
+// writes the sum to sc for the second, and for the value sums after it.
+#ifdef PARTS
+layout(constant_id = 0) const uint SP = 4u;
+layout(binding = 6) readonly buffer BSP { float sp[]; };   // [segment - 1][query head][n_ctx]
+#define PLUS_PARTS(v, u) for (uint sg = 1u; sg < SP; sg++) v += sp[((sg - 1u) * pc.nh + gl_WorkGroupID.x) * ROW + (u)];
+#else
+#define PLUS_PARTS(v, u)
+#endif
 #ifdef MASK
 uint g_sb, g_vis, g_row;   // the query's selection, the positions its whole blocks cover, its row of scores
 #ifdef GATHER
@@ -102,10 +112,11 @@ float score(uint i) {
     for (uint k = 0u; k < 8u; k++) { \
         uint b = min(p8[k], g_pos) / pc.kpool; \
         float v = sc[sb + min((t) + 256u * k, n_pos - 1u)]; \
+        PLUS_PARTS(v, min((t) + 256u * k, n_pos - 1u)) \
         s8[k] = p8[k] > g_pos || (p8[k] < g_vis && (w8[k] & (1u << (b & 31u))) == 0u) ? -3.0e38 : v; \
     } }
 #else
-#define SC8(s8, t) for (uint k = 0u; k < 8u; k++) s8[k] = SC(sb + min((t) + 256u * k, n_pos - 1u));
+#define SC8(s8, t) for (uint k = 0u; k < 8u; k++) { float v = SC(sb + min((t) + 256u * k, n_pos - 1u)); PLUS_PARTS(v, min((t) + 256u * k, n_pos - 1u)) s8[k] = v; }
 #endif
 
 void main() {
@@ -134,7 +145,14 @@ void main() {
     for (uint t = lid; t < n_pos; t += 2048u) {
         float s8[8];
         SC8(s8, t)
-#if defined(MASK) && defined(GATHER) && !defined(HALF_OUT)
+#ifdef PARTS
+        // the sums (masked) go back; an entry past the end is the last one read again, and by
+        // now that may hold its sum: it is left out
+        for (uint k = 0u; k < 8u; k++) {
+            if (t + 256u * k < n_pos) sc[sb + t + 256u * k] = s8[k];
+            else s8[k] = -3.0e38;
+        }
+#elif defined(MASK) && defined(GATHER) && !defined(HALF_OUT)
         // the masked scores go back, so that the second pass has one load per score (the entry
         // past the end that several lanes read again gets the same value from each)
         for (uint k = 0u; k < 8u; k++) sc[sb + min(t + 256u * k, n_pos - 1u)] = s8[k];
@@ -170,8 +188,8 @@ void main() {
 #else
     for (uint t = lid; t < n_pos; t += 2048u) {
         float s8[8];
-#if defined(MASK) && defined(GATHER)
-        for (uint k = 0u; k < 8u; k++) s8[k] = sc[sb + min(t + 256u * k, n_pos - 1u)];   // masked by the first pass
+#if (defined(MASK) && defined(GATHER)) || defined(PARTS)
+        for (uint k = 0u; k < 8u; k++) s8[k] = sc[sb + min(t + 256u * k, n_pos - 1u)];   // masked, and summed, by the first pass
 #else
         SC8(s8, t)
 #endif

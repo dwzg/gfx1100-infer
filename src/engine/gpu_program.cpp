@@ -177,7 +177,7 @@ void GpuModel::record_attention(Pass &pass, Layer &l) {
     // One query: the kernels that read the caches in waves of 64 like the single-token matrix
     // kernels (0 of 15 runs deviated with them at 64; deep in a context a token is 0.5 ms faster).
     const uint32_t wq = N == 1 ? wave_single() : 0;
-    const Pipeline *p_soft = dev_.pipeline("attn_soft", {}, wq);
+    const Pipeline *p_soft = dev_.pipeline("attn_soft", {}, wq);   // attn_soft_p below
     // A single query has kernels of its own, whose weights and query come through the scalar path.
     const std::string one = N == 1 && !env(Env::ATTN_OLD) ? "1" : "", k8 = kv8_ ? "_kv8" : "";
     // Qwen 4's sparse attention: scores and value sums only for the positions the indexer's
@@ -185,10 +185,13 @@ void GpuModel::record_attention(Pass &pass, Layer &l) {
     const bool attn_w = attn_wmma_ && N >= wmma_min_, masked = l.masked && !pass.dense;
     const bool gather = attn_w && masked && gather_cap_ != 0 && !pass.wide, gather1 = !attn_w && masked && gather_cap1_ != 0;
     const std::string g1 = gather1 ? "_g" : "";
-    const Pipeline *p_score = dev_.pipeline("attn_score" + one + g1 + k8, {G}, wq);
+    // one query, with lists or without a mask: its scores in segments of the dimensions (score_parts_)
+    const bool parts = score_parts_ > 1 && N == 1 && (gather1 || !masked);
+    const Pipeline *p_score = parts ? dev_.pipeline("attn_score1" + g1 + "_p" + k8, {G, key_shift_, score_parts_}, wq)
+                                    : dev_.pipeline("attn_score" + one + g1 + k8, {G, key_shift_}, wq);
     const Pipeline *p_vsum = dev_.pipeline("attn_vsum" + one + g1 + k8, {(uint32_t)(kv8_ ? hd / 4 : hd / 2), G}, wq);
     const Pipeline *p_combine = dev_.pipeline("attn_combine", {(uint32_t)hd});
-    const Pipeline *p_prep = dev_.pipeline(kv8_ ? "attn_prep_kv8" : "attn_prep", {(uint32_t)hd});
+    const Pipeline *p_prep = dev_.pipeline(kv8_ ? "attn_prep_kv8" : "attn_prep", {(uint32_t)hd, key_shift_});
     p.label("attn.q");
     if (pass.q_done == 0) matmul(p, l.wq, a.h, a.qfull, N);
     else matmul_groups(p, l.wq, a.h, a.qfull, pass.q_done, matmul_group_count(l.wq));   // the rest of a product begun beside earlier steps
@@ -251,11 +254,11 @@ void GpuModel::record_attention(Pass &pass, Layer &l) {
             uint32_t hd, stride, nh, page_shift, sub, window;
         } ps{(uint32_t)hd, stride_, (uint32_t)nh, page_shift_, sub, gather_cap_};
         if (gather)
-            p.dispatch_indirect(dev_.pipeline("attn_score_wg" + k8, {G}, 32),
+            p.dispatch_indirect(dev_.pipeline("attn_score_wg" + k8, {G, key_shift_}, 32),
                                 {R(a.qh), R(l.kc), R(ctl_), W(a.scores), R(pt_), R(subs), R(gather_list_), R(gather_cnt_)}, &ps, sizeof ps,
                                 inds.sub(64ull * sub, 12));
         else
-            p.dispatch_indirect(dev_.pipeline("attn_score_w" + k8, {G}, 32), {R(a.qh), R(l.kc), R(ctl_), W(a.scores), R(pt_), R(sub_)}, &ps, 20,
+            p.dispatch_indirect(dev_.pipeline("attn_score_w" + k8, {G, key_shift_}, 32), {R(a.qh), R(l.kc), R(ctl_), W(a.scores), R(pt_), R(sub_)}, &ps, 20,
                                 ind2_.sub(64ull * sub, 12));
         struct {
             uint32_t nh;
@@ -292,14 +295,24 @@ void GpuModel::record_attention(Pass &pass, Layer &l) {
         // With lists: rows of scores and weights as long as a list, the value sums in segments of the list.
         const uint32_t row = gather1 ? gather_cap1_ : stride_, n_seg = gather1 ? (gather_cap1_ + gather_seg_ - 1) / gather_seg_ : 0;
         PcScore ps{(uint32_t)hd, stride_, row, 1.0f / std::sqrt((float)hd), (uint32_t)nh, q0, page_shift_};
-        if (gather1) p.dispatch(p_score, {R(a.q), R(l.kc), R(ctl_), W(a.scores), R(pt_), R(gather_list_), R(gather_cnt_)}, &ps, sizeof ps, row / 64, nkv, nb);
+        const Buffer &sp = parts ? score_parts_buf_ : dummy_;
+        if (gather1)
+            p.dispatch(p_score, {R(a.q), R(l.kc), R(ctl_), W(a.scores), R(pt_), R(gather_list_), R(gather_cnt_), W(sp)}, &ps, sizeof ps, row / 64,
+                       nkv * (parts ? score_parts_ : 1), nb);
+        else if (parts)
+            p.dispatch_indirect(p_score, {R(a.q), R(l.kc), R(ctl_), W(a.scores), R(pt_), R(dummy_), R(dummy_), W(sp)}, &ps, sizeof ps,
+                                ind_.sub(32ull * sub, 12));
         else p.dispatch_indirect(p_score, {R(a.q), R(l.kc), R(ctl_), W(a.scores), R(pt_)}, &ps, sizeof ps, ind_.sub(32ull * sub, 12));
         if (gather1) {
             struct {
                 uint32_t n_ctx, nh, tq0, sel_stride, kpool;
             } pf{row, (uint32_t)nh, q0, mask_stride_, mask_kpool_};
-            p.dispatch(dev_.pipeline("attn_soft_g", {}, wq), {R(ctl_), W(a.scores), W(a.zsum), R(mask_sel_), R(gather_list_), R(gather_cnt_)}, &pf, sizeof pf,
-                       nh, nb);
+            if (parts)
+                p.dispatch(dev_.pipeline("attn_soft_g_p", {score_parts_}, wq),
+                           {R(ctl_), W(a.scores), W(a.zsum), R(mask_sel_), R(gather_list_), R(gather_cnt_), R(sp)}, &pf, sizeof pf, nh, nb);
+            else
+                p.dispatch(dev_.pipeline("attn_soft_g", {}, wq), {R(ctl_), W(a.scores), W(a.zsum), R(mask_sel_), R(gather_list_), R(gather_cnt_)}, &pf,
+                           sizeof pf, nh, nb);
         } else if (masked) {
             // Qwen 4's sparse attention: only the positions of the blocks the indexer chose (q4_idx_select.comp)
             struct {
@@ -308,7 +321,10 @@ void GpuModel::record_attention(Pass &pass, Layer &l) {
             p.dispatch(dev_.pipeline("attn_soft_mask", {}, wq), {R(ctl_), W(a.scores), W(a.zsum), R(mask_sel_)}, &pf, sizeof pf, nh, nb);
         } else {
             PcSoft pf{stride_, (uint32_t)nh, q0};
-            p.dispatch(p_soft, {R(ctl_), W(a.scores), W(a.zsum)}, &pf, sizeof pf, nh, nb);
+            if (parts)
+                p.dispatch(dev_.pipeline("attn_soft_p", {score_parts_}, wq), {R(ctl_), W(a.scores), W(a.zsum), R(dummy_), R(dummy_), R(dummy_), R(sp)}, &pf,
+                           sizeof pf, nh, nb);
+            else p.dispatch(p_soft, {R(ctl_), W(a.scores), W(a.zsum)}, &pf, sizeof pf, nh, nb);
         }
         PcVsum pv{(uint32_t)hd, (uint32_t)nh, (uint32_t)nkv, stride_, page_, part_stride_, q0};
         if (gather1) {

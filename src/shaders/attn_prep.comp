@@ -28,6 +28,7 @@ layout(binding = 9) readonly buffer BPT { uint pt[]; };
 shared int sq[gl_WorkGroupSize.x];
 #endif
 layout(push_constant) uniform PC { uint hd; uint nh; uint nkv; uint qw; uint rope_dim; uint flags; float eps; uint stride; uint page_shift; } pc;
+#include "key_cache.glsl"
 // flags: 1 = normalise q and k, 2 = q carries a gate, 4 = rotation pairs are (i, i + rope_dim/2)
 // Shared: the query's and the key's elements for the rotation's other half (sv, sk); the waves'
 // sums of squares (red, red2), and after those are read the key and the value for packing.
@@ -84,8 +85,8 @@ void main() {
     barrier();
     uint pk8 = pc.hd / 4u + pc.hd / 64u, vrow = pos * pc.nkv * pk8 + g * pk8;
     quantise8(kv);
-    if (has_kv && (d & 3u) == 0u) kc[(g * pk8 + (d >> 2)) * pc.stride + pos] = packed4(d);
-    if (has_kv && (d & 63u) == 0u) kc[(g * pk8 + pc.hd / 4u + (d >> 6)) * pc.stride + pos] = packHalf2x16(vec2(block_scale(d >> 5), block_scale((d >> 5) + 1u)));
+    if (has_kv && (d & 3u) == 0u) kc[KIX(g * pk8 + (d >> 2), pos)] = packed4(d);
+    if (has_kv && (d & 63u) == 0u) kc[KIX(g * pk8 + pc.hd / 4u + (d >> 6), pos)] = packHalf2x16(vec2(block_scale(d >> 5), block_scale((d >> 5) + 1u)));
     barrier();
     quantise8(vv);
     if (has_kv && (d & 3u) == 0u) vc[vrow + (d >> 2)] = packed4(d);
@@ -95,7 +96,7 @@ void main() {
     red[d] = kv; red2[d] = vv;
     barrier();
     if (has_kv && (d & 1u) == 0u) {
-        kc[(g * pw + (d >> 1)) * pc.stride + pos] = packHalf2x16(vec2(red[d], red[d + 1u]));
+        kc[KIX(g * pw + (d >> 1), pos)] = packHalf2x16(vec2(red[d], red[d + 1u]));
         vc[pos * pc.nkv * pw + g * pw + (d >> 1)] = packHalf2x16(vec2(red2[d], red2[d + 1u]));
     }
 #endif

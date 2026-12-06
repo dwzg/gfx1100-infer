@@ -456,6 +456,9 @@ GpuModel::GpuModel(Device &dev, const GGUF &g, const Qwen4Desc &desc, int n_ctx,
         4 * places * (ffe + ffe / 16 + n + (grouped ? 2 * ffe + 1 : 0)) + (xw_bufs ? 2 * places * (n + ffe + 2ull * k_hpad) : 0) + 4 * B * (16 * 256 + 3 * U);
     const uint64_t fixed = 4ull * B * (8 * hcn + 6 * n + 4 * (uint64_t)d_.n_ff + 8 * (uint64_t)nh * hd + 4 * C + id * (D.idx_heads + 1)) + expert_bytes +
                            4ull * D.n_vocab + 2 * k_scores_budget + (32ull << 20) + (mtp_ ? 4ull * D.n_vocab + B * hcn * (4 + 8 + 5) : 0);
+    // The sparse attention reads the keys of chosen blocks of q.kp positions: with four planes of
+    // the key cache interleaved a block of four is whole 64-byte lines, not a quarter of each.
+    key_shift_ = q.kp != 0 && q.kp % 4 == 0 && !env(Env::Q4_KEYS_BY_PLANE) ? 2 : 0;
     init_context(reserve_bytes, fixed, D.n_attn_layers() + (mtp_ ? 1 : 0), n_sparse * (idx_row + pool_row) + (q.kp ? 4ull * B / q.kp : 0));
     if (q.kp && page_ % q.kp) throw std::runtime_error("internal: pages must hold whole indexer blocks");
     size_t ci = 0;
@@ -487,6 +490,13 @@ GpuModel::GpuModel(Device &dev, const GGUF &g, const Qwen4Desc &desc, int n_ctx,
     // 2.3, with 33 of 64 6.6 and 2.8, with 66 of 32 6.2 and 3.7.
     part_segs_ = env(Env::Q4_GATHER_SEGS) ? (uint32_t)atoi(env(Env::Q4_GATHER_SEGS)) : 40;
     alloc_activations();
+    // A single token's attention scores in four segments of a head's dimensions (two where the
+    // 8-bit cache's blocks of 32 leave no more), when its attention goes by lists.
+    if (!env(Env::Q4_NO_GATHER) && !env(Env::ATTN_OLD) && D.head_dim % 64 == 0) {
+        score_parts_ = kv8_ && D.head_dim % 128 != 0 ? 2 : 4;
+        if (const char *e = env(Env::Q4_SCORE_PARTS)) score_parts_ = (uint32_t)atoi(e);
+        if (score_parts_ > 1) score_parts_buf_ = dev_.alloc(4ull * (score_parts_ - 1) * D.n_head * stride_);
+    }
     if (mtp_) {
         const uint64_t rows = B * hc, count = rows * 2 * n;
         q.mres = scratch(B * hcn);
