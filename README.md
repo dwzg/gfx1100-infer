@@ -37,7 +37,7 @@ prompts, and level at batches of 2 to 8 tokens:
 | Load, file in the page cache | 3.2 s | 4.0 s |
 | **Qwen 4 35B-A3B** (`UD-Q4_K_S`, 20.3 GiB of weights) | | |
 | Generation | 190 | 127 |
-| Generation, 30,000 tokens in | 175 | 116 |
+| Generation, 30,000 tokens in | 178 | 116 |
 | Prompt, a 5,476-token text, batches of 512 (the default of both) | 3,884 | 3,444 |
 | The same, each engine at its best batch size | 4,278 (batches of 1,024) | 4,194 (batches of 2,048) |
 | Prompt of 30,000 tokens | 3,711 | 2,812 |

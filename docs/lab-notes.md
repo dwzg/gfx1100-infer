@@ -1313,10 +1313,10 @@ lanes, so `q4_route_pick8` counts within the 32 first and the eight of each 32 a
 | | before | now |
 |---|---|---|
 | One token at the start, the pass alone (`UD-Q4_K_S` / `UD-IQ2_XXS`) | 186.4 / 203 tok/s | 190.5 / 210 |
-| 28,672 tokens into a text, the pass alone | 170.5 / 188.5 (with the old choice and dispatch) | 175.4 / 193.8 |
-| The same by the timeline | 5.99 ms | 5.74 |
-| `gfxi run` 28,772 tokens into the text | 166.4 | 174.6 (the same text) |
-| Over a zero cache at 30,000 (`--skip`) | 165.3 / 183.8 | 170.5 / 195.0 |
+| 28,672 tokens into a text, the pass alone | 170.5 / 188.5 (with the old choice and dispatch) | 178.0 / 193.8 |
+| The same by the timeline | 5.99 ms | 5.69 |
+| `gfxi run` 28,772 tokens into the text | 166.4 | 177.0 (the same text) |
+| Over a zero cache at 30,000 (`--skip`) | 165.3 / 183.8 | 175.1 / 195.0 |
 | `gfxi run`, 400 tokens of code / prose / a rewrite | 178 to 180 | 183.7 / 185.3 / 182.7 |
 | the same with `--mtp` | 231.6 / 222.7 / 238.7 | 234.0 / 218.7 / 241.6 |
 
@@ -1341,13 +1341,41 @@ from shared memory instead of through the scalar path: 6.2 us where the two step
 counting without a branch per score, adding 0 for those that do not count (slower: the
 additions are what costs).
 
-**Deep, what is left** (per attention layer, us): the indexer's products 4.8 and their sums
-1.9, the query's rotation 6.7 (one lane per head walks its 128 values), the scores 9.4, then
-the three products 26 with the choice beside them, and after them the attention over the
-2,048 chosen positions: 5.3 to prepare, 12.7 for the scores, 7.3 for the softmax, 12.1 for
-the value sum, 4.1 to combine, 11.3 for the output product. The 23 us before the products
-are steps that hardly use the memory; the query's product (18 MB) could run beside them in
-pieces, which needs dispatches that start at a given workgroup.
+**The attention's products beside the indexer.** With the choice out of the way, a layer's
+indexer was five steps in a row (its products 4.8 us, their sums 1.9, the keys' pooling and
+the query's rotation 6.8, the scores 9.4, the choice with the attention's three products
+beside it 26.4), and the first four hardly read memory. The attention's products wait for
+none of them. So the key and value products (1.1 MB each) are recorded with the indexer's
+two, and their sums are one step with its sums. The query's product is 18 MB and 22 us, as
+long as its reading, and can be cut by rows: `vkCmdDispatchBase` starts a dispatch at a
+given workgroup (`Program::dispatch_base`, `GpuModel::matmul_groups`; the pieces write the
+same partial results, summed after the last). 55% of its rows go beside the rotation, the
+rest beside the choice, which takes 12 us alone:
+
+| us per attention layer | before | now |
+|---|---|---|
+| the indexer's products (now with keys' and values') | 4.8 | 7.0 |
+| their sums | 1.9 | 2.0 |
+| pooling and rotation (now with 55% of the query's product) | 6.8 | 12.9 |
+| the scores | 9.4 | 9.1 |
+| the choice (was: with the three products; now: with the rest of the query's) | 26.4 | 12.9 |
+| the attention's sums | 1.5 | 1.2 |
+
+A token there is 5.62 ms instead of 5.70. A piece beside the indexer's products (2.4 us
+is too short for it) or beside the scores (which read 3.7 MB of block keys themselves) made
+the pass slower, and so did all of it beside the rotation. The logits are the same bits as
+with the products in their old place (`GFX_Q4_Q_WHOLE=1`): the same kernels sum the same
+parts.
+
+Not for the 2-bit file, whose query matrix is Q6_K: a workgroup of that product takes 16 us
+for its columns however few rows are dispatched (the decoder's chain is its time, not the
+reading), so two pieces were 32 us where the whole takes 24. And nothing at the start of a
+context, where the indexer has no query to rotate and nothing to choose.
+
+**Deep, what is left** (per attention layer, us): the 45 above, of which the choice's 12 and
+the scores' 9 are now the floors, and after them the attention over the 2,048 chosen
+positions: 5.3 to prepare, 12.7 for the scores, 7.3 for the softmax, 12.1 for the value sum,
+4.1 to combine, 11.3 for the output product.
 
 <a id="rules"></a>
 

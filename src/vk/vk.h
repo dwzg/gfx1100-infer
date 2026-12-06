@@ -67,6 +67,8 @@ class Program {
     // Bindings are pushed in order to binding points 0, 1, ...
     void dispatch(const Pipeline *p, const std::vector<Binding> &bindings, const void *pc, size_t pc_bytes, uint32_t gx, uint32_t gy = 1, uint32_t gz = 1);
     // Like dispatch, with the group counts (three uint32) read from `args` at submission time.
+    // The workgroups from base_x on in x (vkCmdDispatchBase): for a pipeline made with base = true.
+    void dispatch_base(const Pipeline *p, const std::vector<Binding> &bindings, const void *pc, size_t pc_bytes, uint32_t base_x, uint32_t gx, uint32_t gy = 1);
     void dispatch_indirect(const Pipeline *p, const std::vector<Binding> &bindings, const void *pc, size_t pc_bytes, const Buffer &args);
     void copy(const Buffer &src, const Buffer &dst);
     // Several ranges in one command; each region is {offset in src, offset in dst, bytes}.
@@ -150,7 +152,7 @@ class Device {
 
     // Compute pipeline for an embedded kernel. `spec` are specialization constants with ids 0, 1, ...
     // `subgroup` (0, 32 or 64) requests a wave size where the driver allows choosing one.
-    const Pipeline *pipeline(const std::string &shader, const std::vector<uint32_t> &spec = {}, uint32_t subgroup = 0);
+    const Pipeline *pipeline(const std::string &shader, const std::vector<uint32_t> &spec = {}, uint32_t subgroup = 0, bool base = false);
     // Statistics and disassembly the driver reports for a kernel (RADV: RDNA machine code).
     std::string describe_pipeline(const std::string &shader, const std::vector<uint32_t> &spec, uint32_t subgroup, bool with_code);
 

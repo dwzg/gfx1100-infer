@@ -17,7 +17,7 @@ expert, and each of the merged tensors llama.cpp may write in some layers and no
 Needs only numpy.
 
 With --gpu it also writes a second tiny model, with the sizes the GPU kernels need (heads of 64,
-delta-net heads of 128, widths that are multiples of 64, Q8_0 experts), and checks the GPU engine
+delta-net heads of 128, widths that are multiples of 64, Q8_0 experts and attention matrices), and checks the GPU engine
 against the C++ reference on it with `gfxi compare` (on any Vulkan device; GFX_DEVICE picks one),
 in batches, one token at a time and with the 8-bit cache.
 """
@@ -120,16 +120,20 @@ PLE_OFFSET = [0, 97, 186, 269]
 EPS = 1e-6
 RECURRENT = [(i + 1) % 4 != 0 for i in range(N_LAYER)]
 EXPERT_TYPE = T_F16
+ATTN_TYPE = T_F16   # of the attention's separate query, key and value matrices
 
 
 def configure_gpu():
     """The sizes of the model for the GPU check (see the head of the file)."""
-    global N_EMBD, HEAD_DIM, ROPE_DIM, DN_S, RANK, IDX_H, IDX_D, N_EXP, N_USED, FF_EXP, FF_SH, PLE_HD, EXPERT_TYPE
+    global N_EMBD, HEAD_DIM, ROPE_DIM, DN_S, RANK, IDX_H, IDX_D, N_EXP, N_USED, FF_EXP, FF_SH, PLE_HD, EXPERT_TYPE, ATTN_TYPE
     N_EMBD, HEAD_DIM, ROPE_DIM, DN_S, RANK = 256, 64, 16, 128, 16
     IDX_H, IDX_D = 4, 64
     N_EXP, N_USED, FF_EXP, FF_SH = 16, 4, 64, 64
     PLE_HD = N_EMBD // PLE_HEADS
     EXPERT_TYPE = T_Q8_0
+    # Q8_0: a single token's products are then recorded beside the indexer's steps, the query's in pieces
+    ATTN_TYPE = T_Q8_0
+
 
 SPECIALS = ["<|endoftext|>", "<|im_start|>", "<|im_end|>"]
 
@@ -160,6 +164,8 @@ def make_model(seed=20261204, mtp=False):
         a = (rng.standard_normal((n_out, n_in)) * scale / np.sqrt(n_in)).astype(np.float32)
         if t == T_F16:
             a = a.astype(np.float16).astype(np.float32)
+        if t == T_Q8_0:
+            a = q8_0(a)[1]
         W[name] = (a, t)
 
     def experts(name, *shape, scale):
@@ -215,9 +221,9 @@ def make_model(seed=20261204, mtp=False):
             if il == 3:
                 mat(p + "attn_qkv.weight", q_out + 2 * kv_out, N_EMBD)
             else:
-                mat(p + "attn_q.weight", q_out, N_EMBD)
-                mat(p + "attn_k.weight", kv_out, N_EMBD)
-                mat(p + "attn_v.weight", kv_out, N_EMBD)
+                mat(p + "attn_q.weight", q_out, N_EMBD, ATTN_TYPE)
+                mat(p + "attn_k.weight", kv_out, N_EMBD, ATTN_TYPE)
+                mat(p + "attn_v.weight", kv_out, N_EMBD, ATTN_TYPE)
             mat(p + "attn_output.weight", N_EMBD, N_HEAD * HEAD_DIM)
             vec(p + "attn_q_norm.weight", HEAD_DIM)
             vec(p + "attn_k_norm.weight", HEAD_DIM)

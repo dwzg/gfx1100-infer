@@ -213,6 +213,10 @@ class GpuModel {
     std::vector<PendingSum> sums_;
     std::vector<Buffer> part_pool_, bpart_pool_;   // partial results: single-token products; batched ones
     size_t part_next_ = 0, bpart_next_ = 0;
+    // A single-token product in pieces (matmul_groups): the window of row workgroups the next
+    // matmul dispatches, and the partial-result buffer its pieces share.
+    uint32_t mm_g0_ = 0, mm_g1_ = UINT32_MAX;
+    Buffer mm_part_;
     static constexpr uint32_t k_wmma_waves =
         960;   // waves a matrix-instruction product is spread over (measured: 160 waves run at half the speed; 1,280 is 1% slower in the model, 640 3%)
     bool seg_ = false, flushing_ = false;   // segmenting allowed (while recording a program that watches its steps)
@@ -225,6 +229,11 @@ class GpuModel {
         Buffer buf;
         uint32_t segs, stride;
     };
+    // Row workgroups [g0, g1) of a single token's product, to spread a large product over steps
+    // that wait for other things; the pieces must cover the rows in order, the last one ending at
+    // matmul_group_count. Its partial results are summed after the last.
+    void matmul_groups(Program &p, const Matrix &m, const Vec &x, const Buffer &y, uint32_t g0, uint32_t g1);
+    static uint32_t matmul_group_count(const Matrix &m) { return (m.n_out + 63) / 64; }
     Parts take_parts(const Buffer &y);   // for a kernel that adds up the partial results itself: y's pending sum (then removed), or y as a single part
     bool use_wmma(const Matrix &m, uint32_t n_tokens) const;
     void dispatch_wmma(Program &p, const Matrix &m, size_t chunk, uint32_t row0, const Buffer &xh, const Buffer &y, uint32_t n_tokens, bool may_split = false);
@@ -276,6 +285,8 @@ class GpuModel {
         bool halves;
         uint64_t n16;
         bool dense = false;   // Qwen 4: no query of the batch sees more blocks than its budget, so the sparse attention is not masked
+        bool kv_done = false;   // Qwen 4: the attention's key and value products are already recorded (beside the indexer's)
+        uint32_t q_done = 0;   // Qwen 4: row workgroups of the attention's query product already dispatched (beside the indexer's steps)
         bool lists = false;   // Qwen 4: the block selection wrote each query's list of positions itself (q4_idx_pick_l)
         bool wide = false;   // Qwen 4: the batch's attention on the matrix instructions scores every position and masks, no lists per tile
     };

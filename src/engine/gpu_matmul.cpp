@@ -122,6 +122,15 @@ void GpuModel::dispatch_batched(Program &p, const Matrix &m, size_t c, uint32_t 
     if (bsegs > 1) sums_.push_back({b[3].buf, y.sub(0, 4ull * n_tokens * m.n_out), n_tokens * m.n_out, bsegs, n_tokens * m.n_out});
 }
 
+void GpuModel::matmul_groups(Program &p, const Matrix &m, const Vec &x, const Buffer &y, uint32_t g0, uint32_t g1) {
+    if (g0 >= g1) return;
+    mm_g0_ = g0;
+    mm_g1_ = g1;
+    matmul(p, m, x, y, 1);
+    mm_g0_ = 0;
+    mm_g1_ = UINT32_MAX;
+}
+
 void GpuModel::matmul(Program &p, const Matrix &m, const Vec &x, const Buffer &y, uint32_t n_tokens) {
     const Buffer &bias = m.bias.valid() ? m.bias : dummy_;
     const bool batched = n_tokens > 1;
@@ -145,9 +154,13 @@ void GpuModel::matmul(Program &p, const Matrix &m, const Vec &x, const Buffer &y
             if (part_pool_.empty())
                 for (int i = 0; i < 8; i++) part_pool_.push_back(dev_.alloc(4 * part_floats));
             if ((uint64_t)segs * m.n_out > part_floats) throw std::runtime_error("internal: partial-sum buffer too small");
-            part = part_pool_[part_next_++ % part_pool_.size()].sub(0, 4ull * segs * m.n_out);
+            if (mm_g1_ != UINT32_MAX && mm_g0_ > 0) part = mm_part_;   // a later piece of a product in pieces
+            else part = mm_part_ = part_pool_[part_next_++ % part_pool_.size()].sub(0, 4ull * segs * m.n_out);
         }
     }
+    const bool window = mm_g1_ != UINT32_MAX;
+    if (window && (batched || !m.fmt || m.chunks.size() != 1 || use_wmma(m, n_tokens)))
+        throw std::runtime_error("internal: this product cannot be dispatched in pieces");
     // Half-precision matrices have batched kernels for tiles of 2 and 4 tokens.
     const uint32_t Tf = batch_tile(n_tokens) == 2 ? 2 : 4, tiles_f = (n_tokens + Tf - 1) / Tf;
     const std::string batched_f16 = Tf == 2 ? "matmat2_f16" : "matmat_f16";
@@ -167,13 +180,16 @@ void GpuModel::matmul(Program &p, const Matrix &m, const Vec &x, const Buffer &y
             } else if (segs > 1) {
                 PcMatvecQ pc{m.n_in / m.fmt->sb_cols, stride, rows, row0, flags, 0, 0, seg_sb, m.n_out};
                 b[3] = W(part);
-                p.dispatch(dev_.pipeline(m.fmt->kernel, {}, wave_single()), b, &pc, sizeof pc, groups, segs);
-                sums_.push_back({part, y.sub(0, 4ull * m.n_out), m.n_out, segs, m.n_out});
+                if (window)
+                    p.dispatch_base(dev_.pipeline(m.fmt->kernel, {}, wave_single(), true), b, &pc, sizeof pc, mm_g0_, std::min(mm_g1_, groups) - mm_g0_, segs);
+                else p.dispatch(dev_.pipeline(m.fmt->kernel, {}, wave_single()), b, &pc, sizeof pc, groups, segs);
+                if (!window || mm_g1_ >= groups) sums_.push_back({part, y.sub(0, 4ull * m.n_out), m.n_out, segs, m.n_out});
             } else {
                 PcMatvecQ pc{m.n_in / m.fmt->sb_cols, stride, rows, row0, flags};
                 const char *kernel = m.fmt->kernel;
                 if (coarse_ && m.fmt->type == T_Q6_K) kernel = "coarse_q6_k";
-                p.dispatch(dev_.pipeline(kernel, {}, wave_single()), b, &pc, sizeof pc, groups);
+                if (window) p.dispatch_base(dev_.pipeline(kernel, {}, wave_single(), true), b, &pc, sizeof pc, mm_g0_, std::min(mm_g1_, groups) - mm_g0_);
+                else p.dispatch(dev_.pipeline(kernel, {}, wave_single()), b, &pc, sizeof pc, groups);
             }
         } else if (batched) {
             PcMatmat pc{m.n_in, rows, row0, flags, n_tokens, m.n_out};

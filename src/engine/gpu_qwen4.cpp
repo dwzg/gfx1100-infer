@@ -1012,6 +1012,25 @@ void GpuModel::q4_layer(Pass &pass, int il, const Buffer &res, bool &normed, con
             // the queries' product beside the keys', so that their sums are one step and the keys'
             // pooling and the queries' rotation another (in turn they were five)
             if (!dense) matmul(p, ql.idx_q, a.h, q.iq, N);
+            // A single token: the indexer's steps hardly read memory and each is waited for, while
+            // the attention's own products wait for nothing but the layer's input. So the key and
+            // value products go beside the indexer's (their sums are then one step with its sums),
+            // and of the query's product, 18 MB, the first rows go beside the query's rotation
+            // (7 us with nothing else to do) and the rest beside the choice of blocks (12 us):
+            // 28,672 tokens into a text the five steps before the attention take 45 us, not 51.
+            // More of the product beside the indexer's products or beside the scores, which read
+            // the block keys, was slower. For Q8_0 only, whose product is as long as its reading:
+            // a Q6_K workgroup (the 2-bit file's) takes 16 us for its columns however few rows are
+            // dispatched, so two pieces took 32 us where the whole takes 24.
+            const bool early = N == 1 && l.wq.fmt && l.wq.fmt->type == T_Q8_0 && l.wq.chunks.size() == 1 && !env(Env::Q4_Q_WHOLE);
+            if (early) {
+                p.label("attn.k/v");
+                matmul(p, l.wk, a.h, a.kraw, N);
+                matmul(p, l.wv, a.h, a.vraw, N);
+                pass.kv_done = true;
+                p.label("indexer");
+                flush_sums(p);
+            }
             struct {
                 uint32_t d, kp, rope_dim, page_shift;
                 float eps;
@@ -1033,6 +1052,15 @@ void GpuModel::q4_layer(Pass &pass, int il, const Buffer &res, bool &normed, con
                     float eps;
                 } pq{ps.heads, ps.d, ps.kp, ps.n_top, ps.rope_dim, ps.eps};
                 p.dispatch(dev_.pipeline("q4_idx_query"), {R(ctl_), W(q.iq), R(ql.idx_q_norm), R(q.rot)}, &pq, sizeof pq, N);
+                if (early) {
+                    uint32_t share = 55;
+                    if (const char *e = env(Env::Q4_QSPLIT)) share = (uint32_t)atoi(e);
+                    const uint32_t groups = matmul_group_count(l.wq), g1 = std::min(groups - 1, groups * share / 100);
+                    p.label("attn.q");
+                    matmul_groups(p, l.wq, a.h, a.qfull, 0, g1);
+                    pass.q_done = g1;
+                    p.label("indexer");
+                }
                 struct {
                     uint32_t kp, n_top, page_shift, scr_stride;
                     float scale;

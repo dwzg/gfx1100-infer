@@ -544,7 +544,7 @@ VkPipeline Device::build_pipeline(const std::string &shader, const std::vector<u
     return pipe;
 }
 
-const Pipeline *Device::pipeline(const std::string &shader, const std::vector<uint32_t> &spec, uint32_t subgroup) {
+const Pipeline *Device::pipeline(const std::string &shader, const std::vector<uint32_t> &spec, uint32_t subgroup, bool base) {
     // Waves of 32 unless a kernel asks otherwise. RADV's own choice for compute on these cards is
     // 64, and with it an undervolted 7900 XTX did not always compute the same thing twice: the
     // portable batched kernels gave a different result in 55 of 144 runs of a 1,513-token prompt,
@@ -566,13 +566,13 @@ const Pipeline *Device::pipeline(const std::string &shader, const std::vector<ui
             }
         }
     }
-    std::string key = shader + "/" + std::to_string(subgroup);
+    std::string key = shader + "/" + std::to_string(subgroup) + (base ? "b" : "");
     for (uint32_t s : spec) key += ":" + std::to_string(s);
     auto &slot = pipelines_[key];
     if (!slot) {
         slot = std::make_unique<Pipeline>();
         slot->name = shader;
-        slot->handle = build_pipeline(shader, spec, subgroup, 0);
+        slot->handle = build_pipeline(shader, spec, subgroup, base ? VK_PIPELINE_CREATE_DISPATCH_BASE_BIT : 0);
     }
     return slot.get();
 }
@@ -785,6 +785,16 @@ void Program::dispatch(const Pipeline *p, const std::vector<Binding> &bindings, 
     prepare(p, bindings, pc, pc_bytes);
     stamp(label_ + " " + p->name);
     vkCmdDispatch(cmd_, gx, gy, gz);
+    if (profile_) next_segment(label_ + " " + p->name);
+}
+
+void Program::dispatch_base(const Pipeline *p, const std::vector<Binding> &bindings, const void *pc, size_t pc_bytes, uint32_t base_x, uint32_t gx,
+                            uint32_t gy) {
+    if (gx == 0 || gy == 0) return;
+    if (skipped(label_ + "_" + p->name)) return;
+    prepare(p, bindings, pc, pc_bytes);
+    stamp(label_ + " " + p->name);
+    vkCmdDispatchBase(cmd_, base_x, 0, 0, gx, gy, 1);
     if (profile_) next_segment(label_ + " " + p->name);
 }
 

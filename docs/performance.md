@@ -82,7 +82,7 @@ b13004, the first that loads the model.
 | `UD-Q4_K_S` | gfxi | llama.cpp, Vulkan (b13004) |
 |---|---|---|
 | Generation, start of a context | 190.5 tok/s (5.25 ms per token; 173.0 before items [30](lab-notes.md#item-30) and [31](lab-notes.md#item-31)) | 126.9 |
-| Generation, 30,000 tokens in | 175.4 tok/s 28,672 tokens into a text (5.70 ms; `--deep`); 170.5 over an all-zero cache (`--skip`), where every block scores the same ([item 31](lab-notes.md#item-31)) | 115.6 (8.65 ms; from a 30,000-token prompt with and without 256 generated tokens) |
+| Generation, 30,000 tokens in | 178.0 tok/s 28,672 tokens into a text (5.62 ms; `--deep`); 175.1 over an all-zero cache (`--skip`), where every block scores the same ([item 31](lab-notes.md#item-31)) | 115.6 (8.65 ms; from a 30,000-token prompt with and without 256 generated tokens) |
 | Prompt, batches of 2 / 4 / 8, logits after each | 318.1 / 538.9 / 816.0 (240.3 / 425.4 / 587.5 before [item 28](lab-notes.md#item-28)) | 241.5 / 418.3 / 579.2 |
 | Prompt, batches of 16 / 32 / 64 | 1,128 / 1,550 / 2,074 (763.5 / 1,348 / 2,070 before) | 655.5 / 1,025 / 1,518 |
 | Prompt, batches of 128 / 256 / 512 | 2,848 / 3,698 / 4,445 | 2,234 / 2,962 / 3,867 |
@@ -101,7 +101,7 @@ b13004, the first that loads the model.
 The rows without the word text feed both engines arbitrary tokens (`gfxi bench`,
 `llama-bench -p 512 -n 0 -b <batch>`); the text rows are `gfxi run` and `llama-completion` on
 the same file, the logits after the last token only. Generation is 50% ahead on the 4-bit
-file and 38% on the 2-bit one; with 30,000 tokens of context, 52%. Prompts are level at
+file and 38% on the 2-bit one; with 30,000 tokens of context, 54%. Prompts are level at
 batches of 2 to 8 (2 is 0.5% behind), 16% ahead at 16, 25 to 36% from 32 to 256 and 15% at 512. On
 text: 13% and 23% ahead at 512, and with each engine at its best batch size 2% (4,278
 against 4,194) and 13% (4,416 against 3,901). A 30,000-token prompt: 32% ahead in batches
@@ -129,7 +129,7 @@ What to know about these numbers:
   query for single tokens, and for prompt batches, once a context is longer than 6,144
   tokens, from a list of what the 16 queries of a tile chose between them, about a quarter
   of a 30,000-token context ([item 26](lab-notes.md#item-26)). Deep in a text a token costs
-  0.45 ms more than at the start ([item 31](lab-notes.md#item-31)), and a prompt batch 13%
+  0.37 ms more than at the start ([item 31](lab-notes.md#item-31)), and a prompt batch 13%
   more (it was 2.0 ms and 72%). `GFX_Q4_NO_GATHER=1` scores every position and masks.
 
 ## Where the limits are

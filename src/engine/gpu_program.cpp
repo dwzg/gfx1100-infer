@@ -190,10 +190,15 @@ void GpuModel::record_attention(Pass &pass, Layer &l) {
     const Pipeline *p_combine = dev_.pipeline("attn_combine", {(uint32_t)hd});
     const Pipeline *p_prep = dev_.pipeline(kv8_ ? "attn_prep_kv8" : "attn_prep", {(uint32_t)hd});
     p.label("attn.q");
-    matmul(p, l.wq, a.h, a.qfull, N);
-    p.label("attn.k/v");
-    matmul(p, l.wk, a.h, a.kraw, N);
-    matmul(p, l.wv, a.h, a.vraw, N);
+    if (pass.q_done == 0) matmul(p, l.wq, a.h, a.qfull, N);
+    else matmul_groups(p, l.wq, a.h, a.qfull, pass.q_done, matmul_group_count(l.wq));   // the rest of a product begun beside earlier steps
+    pass.q_done = 0;
+    if (!pass.kv_done) {
+        p.label("attn.k/v");
+        matmul(p, l.wk, a.h, a.kraw, N);
+        matmul(p, l.wv, a.h, a.vraw, N);
+    }
+    pass.kv_done = false;
     p.label("attn");
     flush_sums(p);
     PcAttnPrep pp{(uint32_t)hd,
