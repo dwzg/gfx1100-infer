@@ -26,6 +26,10 @@ namespace gfx {
     X(ATTN_OLD,          "fallback", "a single query on the multi-query attention kernels") \
     X(NO_SEG,            "fallback", "matrix products not split into column segments") \
     X(SEG_TARGET,        "tuning",   "workgroups a single-token product is split for (default 320; three times that for table formats)") \
+    X(SEG_Q8,            "tuning",   "the same for Q8_0 matrices alone") \
+    X(Q4_GATHER_SEGS,    "tuning",   "Qwen 4: the most segments a query's list of positions is cut into for the value sums (40; 32 is what it was)") \
+    X(Q4_SCORE_PARTS,    "tuning",   "Qwen 4: the segments of a head's dimensions a single token's attention scores are computed in (4; 1: whole)") \
+    X(Q4_QSPLIT,         "tuning",   "Qwen 4: the percent of a single token's attention query product recorded beside the indexer's query rotation (55)") \
     X(BSEG_TARGET,       "tuning",   "the same for the portable batched kernels: \"plain\" or \"plain,table\"") \
     X(TILE,              "tuning",   "tokens per workgroup of the portable batched kernels (2 to 8, or 16)") \
     X(TILE_POW2,         "fallback", "tiles of 2, 4, 8 and 16 tokens only, as before every size had its kernel") \
@@ -42,10 +46,42 @@ namespace gfx {
     X(VSUM_REPEAT,       "testing",  "run the attention value sum this many times (measurement)") \
     X(PAGE,              "testing",  "tokens per page of the attention cache") \
     X(PAGE_REVERSE,      "testing",  "hand cache pages out from the top") \
+    X(Q4_NO_FAR,         "fallback", "Qwen 4: the choice of blocks without q4_idx_far: in registers for queries that see up to 131,072 positions, q4_idx_pick beyond") \
+    X(Q4_FAR_WIDE,       "testing",  "Qwen 4: the choice of blocks by q4_idx_far with at least N words of blocks a lane (2, 4, 8), also where the registers would do") \
+    X(KV_HOST,           "testing",  "the paged key and value caches in system memory, not on the card") \
+    X(CARD_PAGES,        "testing",  "count only the first N cache pages as on the card: the others are treated as the part of a context in system memory") \
+    X(TIER_CARD,         "testing",  "split the cache buffers of a context that was asked for even if it fits, with at most N positions on the card") \
+    X(TIER_KEEP,         "tuning",   "a context partly in system memory: the first N pages of a sequence never leave the card (default 0)") \
+    X(NO_ZERO_AHEAD,     "fallback", "batches on the matrix instructions: the value rows from a batch's end to the next multiple of 16 positions are left as they are, not written as zeros") \
+    X(TIER_NO_RETURN,    "fallback", "a context partly in system memory: a conversation that is returned to keeps its pages where they are") \
+    X(NO_TIER,           "fallback", "a context that does not fit on the card is an error, not put partly in system memory") \
     X(NO_VERIFY,         "testing",  "skip the check of uploaded weights and of the matrix-instruction kernels at start-up") \
     X(INK_NO_XW,         "fallback", "Inkling: expert products on the portable tile kernels") \
-    X(INK_XW_MIN,        "tuning",   "Inkling: tiles of 16 pairs from which an expert takes the matrix instructions (default 2)") \
-    X(INK_XW_NOPAD,      "fallback", "Inkling: leftover pairs of an expert on the portable kernels instead of a padded tile") \
+    X(INK_XW_MIN,        "tuning",   "Inkling, Qwen 4: tiles of 16 pairs from which an expert takes the matrix instructions (default 2, Qwen 4: 1)") \
+    X(INK_XW_NOPAD,      "fallback", "Inkling, Qwen 4: leftover pairs of an expert on the portable kernels instead of a padded tile") \
+    X(Q4_GROUP_MIN,      "tuning",   "Qwen 4: tokens in a batch from which its expert products go sorted by expert (default 48)") \
+    X(Q4_NO_GROUP,       "fallback", "Qwen 4: a batch's expert products one (token, expert) pair at a time") \
+    X(Q4_NO_MIXUP,       "fallback", "Qwen 4: a single token's stream mixing as a step after the up projection") \
+    X(Q4_NO_RESNORM,     "fallback", "Qwen 4: the residual and the next mixer's norm as two steps") \
+    X(Q4_ROUTE_OLD,      "fallback", "Qwen 4: expert routing in one workgroup per token (ink_route)") \
+    X(Q4_IDX_OLD,        "fallback", "Qwen 4: the sparse attention's blocks scored and chosen in one workgroup per query") \
+    X(Q4_TABLE_LAZY,     "fallback", "Qwen 4: the n-gram table is not read into memory in the background after loading") \
+    X(Q4_TABLE_AROUND,   "fallback", "Qwen 4: page faults in the n-gram table read the pages around them as well (no MADV_RANDOM)") \
+    X(Q4_FILL_SERIAL,    "fallback", "Qwen 4: a batch's n-gram rows fetched from the table by one thread") \
+    X(Q4_NO_GATHER,      "fallback", "Qwen 4: the sparse attention scored over every position, the unchosen ones masked") \
+    X(Q4_NO_DENSE,       "fallback", "Qwen 4: the block selection's steps also while no query sees more blocks than its budget") \
+    X(Q4_DRAFT_EXACT,    "fallback", "Qwen 4: the prediction block's guess from the whole output projection, not through a coarse one (Q6_K)") \
+    X(Q4_SCORE_INDIRECT, "fallback", "Qwen 4: a single query's block scores dispatched with the count read from the host's buffer, not for the whole context") \
+    X(Q4_KEYS_BY_PLANE,  "fallback", "Qwen 4: the key cache ordered by plane as the other models', not four planes interleaved") \
+    X(NO_TOP,            "fallback", "every position's logits to the host (a megabyte each), not only the blocks of 64 that hold the sampler's candidates") \
+    X(Q4_COMBINE,        "fallback", "Qwen 4: a residual that no mixer follows at once by q4_combine, for single tokens and small batches too") \
+    X(Q4_Q_WHOLE,        "fallback", "Qwen 4: a single token's attention products after the indexer's steps, not beside them") \
+    X(Q4_PICK_SCAN,      "fallback", "Qwen 4: the choice of attention blocks reads the scores in every pass, not once into registers") \
+    X(Q4_PICK_ALL,       "fallback", "Qwen 4: the choice of experts by counting among all of them, not within 32 lanes first") \
+    X(Q4_PAIR_WHOLE,     "fallback", "Qwen 4: the experts' gate and up projection of a single token with one lane per row, not four") \
+    X(Q4_RESNORM16,      "fallback", "Qwen 4: a small batch's residual and norm with 16 elements per lane, as large batches have it, not 4") \
+    X(Q4_SHEXP_AFTER,    "fallback", "Qwen 4: the shared expert of a single token or a small batch after the routed ones, not step by step beside them") \
+    X(Q4_NO_XW,          "fallback", "Qwen 4: expert products on the portable tile kernels") \
     X(INK_NO_FULL_WMMA,  "fallback", "Inkling: full-context layers' batch attention on the portable kernels") \
     X(INK_NO_ATTN_WMMA,  "fallback", "Inkling: window layers' batch attention on the portable kernels") \
     X(INK_TABLE_OLD,     "fallback", "Inkling: position-bias tables computed in the prepare kernel") \
@@ -53,7 +89,7 @@ namespace gfx {
     X(INK_DEBUG,         "debug",    "Inkling CPU reference: print intermediate values") \
     X(XW_TRACE,          "debug",    "print the start-up check of the expert kernels") \
     X(TRACE,             "debug",    "name every dispatch before it runs (the last name before a GPU reset is the kernel that hung)") \
-    X(SKIP,              "debug",    "comma-separated kernel names whose dispatches are left out") \
+    X(SKIP,              "debug",    "comma-separated parts of step names (label_kernel, label_copy) whose dispatches and copies are left out") \
     X(LOAD_TIMES,        "debug",    "print where the load time goes")
 // clang-format on
 

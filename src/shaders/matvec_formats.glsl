@@ -163,7 +163,15 @@ void superblock(uint xb, uint p_lo, uint p_hi) {
 #endif
                 for (uint k4 = 0u; k4 < 4u; k4++) {
                     uint kk = 4u * is + k4;
+#ifdef COARSE
+                    // COARSE: the two high bits and the scales only, the low nibble taken as 7 or 8: two
+                    // fifths of the bytes, for a product of which only the largest entries are wanted,
+                    // to be computed exactly afterwards (Qwen 4's draft of the token after the next).
+                    // Q5_K has one high bit; with it the draft lost more guesses than it saved time.
+                    WT lo = WT(0x87878787u), h = LW(32u + 8u * n + kk);
+#else
                     WT lo = LW(16u * n + 8u * (q & 1u) + kk), h = LW(32u + 8u * n + kk);
+#endif
                     WT nib = q >= 2u ? (lo >> 4) & M4 : lo & M4;
 #ifdef TOK16
                     cw[k4] = nib | (((h >> (2u * q)) & 0x03030303u) << 4);
@@ -287,6 +295,15 @@ void superblock(uint xb, uint p_lo, uint p_hi) {
 #endif
         acc_end(g_tot, db, a); acc_bias32(g_tot, db, sx + 2u * blk);
     }
+}
+#elif defined(FMT_FP16)
+#define SB 64u
+#define NW 32u
+// Half-precision weights, two to a word: nothing to decode.
+void superblock(uint xb, uint p_lo, uint p_hi) {
+    ACC a = acc_begin(1.0, 0.0);
+    for (uint k = 0u; k < 16u; k++) acc_mul4(a, vec4(unpackHalf2x16(LW(2u * k)), unpackHalf2x16(LW(2u * k + 1u))), xb + 4u * k);
+    acc_end(g_tot, 1.0, a);
 }
 #elif defined(FMT_NVFP4)
 #define SB 64u

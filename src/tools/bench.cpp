@@ -42,11 +42,16 @@ using namespace gfx;
 // Device benchmark: achievable memory bandwidth, the throughput of each quantised matvec kernel
 // relative to it, and the fixed cost of a dispatch. With a model: tokens per second.
 int cmd_bench(int argc, char **argv) {
-    std::string device, model;
+    std::string device, model, text;
     uint64_t mib = 2048;
     uint32_t wave = 0;
     int n_tokens = 512, batch = GpuModel::k_default_batch, n_ctx_opt = 0, skip = 0;
+    bool deep = false;
+    bool blocks = false;
     bool kv8 = false, no_wmma = false, profile = false, wmma_sweep = false, shapes = false, each_logits = false;
+    int guess = 0;
+    bool mtp = false, timeline = false;
+    int top = -1;
     for (int i = 0; i < argc; i++) {
         std::string a = argv[i];
         auto next = [&]() -> const char * {
@@ -62,11 +67,20 @@ int cmd_bench(int argc, char **argv) {
         else if (a == "--no-wmma") no_wmma = true;
         else if (a == "--tile") setenv("GFX_TILE", next(), 1);   // tokens per workgroup in the batched kernels: 2 or 4
         else if (a == "--profile") profile = true;
+        else if (a == "--timeline") profile = timeline = true;   // the same table from the device's clock inside one submission
         else if (a == "--wmma") wmma_sweep = true;
         else if (a == "--shapes") shapes = true;
         else if (a == "--each-logits") each_logits = true;
+        else if (a == "--guess" && i + 1 < argc) guess = atoi(argv[++i]);   // the time of a guess of N tokens (eval_guess), all right and wrong from the second
+        else if (a == "--mtp") mtp = true;   // Qwen 4: with the model's prediction block loaded, which every pass then runs too
+        else if (a == "--blocks") blocks = true;   // Qwen 4: how far the queries of the last batch agree on the blocks they attend to
         else if (a == "--ctx") n_ctx_opt = atoi(next());
         else if (a == "--skip") skip = atoi(next());
+        // The K blocks of 64 logits a sampler with K candidates reads go to the host (GpuModel::top_blocks). Default: 1, what
+        // `gfxi run` asks for, where the engine can; 0: all the logits.
+        else if (a == "--top" && i + 1 < argc) top = atoi(argv[++i]);
+        else if (a == "--deep") deep = true;   // generation in the context the prompt left (with --text: a real one), not in an empty one
+        else if (a == "--text") text = read_arg_text((std::string("@") + next()).c_str());   // tokens of this file instead of the arbitrary ones
         else model = a;
     }
     Device dev(device);
@@ -77,56 +91,163 @@ int cmd_bench(int argc, char **argv) {
         g.open(model);
         int n_ctx = n_ctx_opt > 0 ? n_ctx_opt : skip + 4 * n_tokens + 2 * batch + 64;
         auto t0 = std::chrono::steady_clock::now();
-        std::unique_ptr<GpuModel> engine = make_engine(dev, g, n_ctx, kv8, 0.25, batch, !no_wmma);
+        std::unique_ptr<GpuModel> engine = make_engine(dev, g, n_ctx, kv8, 0.25, batch, !no_wmma, mtp);
         GpuModel &gpu = *engine;
+        if (top > gpu.top_max()) throw std::runtime_error("--top: this model's passes send at most " + std::to_string(gpu.top_max()) + " blocks of logits");
+        gpu.top_blocks(top < 0 ? std::min(1, gpu.top_max()) : top);
         printf("%s: loaded in %.1f s, weights %.2f GiB, %zu dispatches and %zu sync points per token\n", g.get_str("general.name").c_str(), seconds_since(t0),
                gpu.weight_bytes() / 1073741824.0, gpu.dispatches_per_token(), gpu.barriers_per_token());
         if (dev.caps().coop_matrix)
             printf("matrix-instruction kernels verified for: %s\n", gpu.wmma_report().empty() ? "(disabled)" : gpu.wmma_report().c_str());
         std::vector<int32_t> toks(n_tokens);
         for (int i = 0; i < n_tokens; i++) toks[i] = (int32_t)((1000003ull * (i + 1)) % (uint64_t)gpu.logits().size());
+        if (!text.empty()) {
+            // Text matters for a mixture of experts: its tokens share experts, arbitrary ones do not.
+            const std::vector<int32_t> ids = Tokenizer(g).encode(text, true, true);
+            if (ids.empty()) throw std::runtime_error("--text: no tokens");
+            for (int i = 0; i < n_tokens; i++) toks[i] = ids[i % ids.size()];
+        }
         // Prompt speed: whole batches.
         int np = std::max(1, n_tokens / gpu.batch()) * gpu.batch();
         if (np <= n_tokens && gpu.batch() > 1) {
             gpu.set_logits_every_batch(each_logits);
-            gpu.eval(toks.data(), gpu.batch());
+            gpu.eval_view(toks.data(), gpu.batch());
             gpu.reset();   // warm-up: builds the batch program
             if (skip > 0) gpu.skip_to(skip);
             t0 = std::chrono::steady_clock::now();
-            gpu.eval(toks.data(), np);
+            if (blocks) gpu.trace_experts(true);
+            gpu.eval_view(toks.data(), np);
             double dt = seconds_since(t0);
             printf("prompt speed:     %.1f tok/s  (%d tokens in batches of %d%s)\n", np / dt, np, gpu.batch(),
                    skip > 0 ? (", " + std::to_string(skip) + " tokens deep, where batches may be cut shorter").c_str() : "");
-            gpu.reset();
+            if (blocks) {
+                // The last batch: per sparse layer, the blocks a query chose, those any query of a tile of 16
+                // chose, those any query of the batch chose, and the groups of 8 blocks a tile touches.
+                const int nb = gpu.batch();
+                std::vector<std::vector<std::vector<int>>> of(nb);
+                for (int i = 0; i < nb; i++) of[i] = gpu.blocks_of(i);
+                uint64_t sum = 1469598103934665603ull;   // of every query's choice in every layer: the same for another way of choosing
+                for (int i = 0; i < nb; i++)
+                    for (const auto &layer : of[i]) {
+                        sum = (sum ^ layer.size()) * 1099511628211ull;
+                        for (int b : layer) sum = (sum ^ (uint64_t)b) * 1099511628211ull;
+                    }
+                printf("blocks chosen in the last batch (%d queries ending at position %d; checksum %016llx):\n", nb, np, (unsigned long long)sum);
+                for (size_t il = 0; il < of[0].size(); il++) {
+                    if (of[nb - 1][il].empty()) continue;
+                    double per_q = 0, per_tile = 0, groups = 0;
+                    int tiles = 0;
+                    std::vector<char> all;
+                    for (int t0 = 0; t0 < nb; t0 += 16, tiles++) {
+                        std::vector<char> u;
+                        for (int i = t0; i < std::min(nb, t0 + 16); i++) {
+                            per_q += of[i][il].size();
+                            for (int b : of[i][il]) {
+                                if ((size_t)b >= u.size()) u.resize(b + 1, 0);
+                                u[b] = 1;
+                            }
+                        }
+                        if (u.size() > all.size()) all.resize(u.size(), 0);
+                        for (size_t b = 0; b < u.size(); b++) {
+                            per_tile += u[b];
+                            all[b] |= u[b];
+                        }
+                        for (size_t b = 0; b < u.size(); b += 8) {
+                            bool any = false;
+                            for (size_t j = b; j < std::min(u.size(), b + 8); j++) any |= u[j] != 0;
+                            groups += any;
+                        }
+                    }
+                    size_t n_all = 0;
+                    for (char c : all) n_all += c;
+                    printf("  layer %2zu: %.0f per query, %.0f per tile of 16 queries (%.0f groups of 8 blocks), %zu in the batch, of %zu blocks\n", il,
+                           per_q / nb, per_tile / tiles, groups / tiles, n_all, all.size());
+                    // where in the context the choices fall: by fifths, oldest first, and the newest 4,096 positions
+                    double fifth[5] = {0, 0, 0, 0, 0}, recent = 0, first[3] = {0, 0, 0}, total = 0;
+                    for (int i = 0; i < nb; i++)
+                        for (int b : of[i][il]) {
+                            const double at = std::min(1.0, (4.0 * b + 2) / std::max(1, np));
+                            fifth[std::min(4, (int)(at * 5))]++;
+                            recent += 4 * b + 4096 >= np;
+                            for (int k = 0; k < 3; k++) first[k] += 4 * b < (4096 << (2 * k));
+                            total++;
+                        }
+                    if (total > 0)
+                        printf("            by fifths of the context, oldest first: %.0f %.0f %.0f %.0f %.0f %%; in the newest 4,096 positions %.0f %%, in the "
+                               "oldest 4,096 / 16,384 / 65,536 %.0f / %.0f / %.0f %%\n",
+                               100 * fifth[0] / total, 100 * fifth[1] / total, 100 * fifth[2] / total, 100 * fifth[3] / total, 100 * fifth[4] / total,
+                               100 * recent / total, 100 * first[0] / total, 100 * first[1] / total, 100 * first[2] / total);
+                }
+            }
+            if (!deep) gpu.reset();
         }
         // Generation speed: one token per submission.
         int ng = std::min(n_tokens, 34);
         if (skip > 0) gpu.skip_to(skip);
-        for (int i = 0; i < 8; i++) gpu.eval(toks.data() + i % 2, 1);   // warm-up; the card also needs a moment to raise its clocks
+        for (int i = 0; i < 8; i++) gpu.eval_view(toks.data() + i % 2, 1);   // warm-up; the card also needs a moment to raise its clocks
         t0 = std::chrono::steady_clock::now();
-        for (int i = 2; i < ng; i++) gpu.eval(toks.data() + i, 1);
+        for (int i = 2; i < ng; i++) gpu.eval_view(toks.data() + i, 1);
         double dt = seconds_since(t0) / (ng - 2);
-        printf("generation speed: %.2f ms per token = %.1f tok/s  (reads %.2f GiB per token -> %.0f GB/s effective)\n", dt * 1e3, 1.0 / dt,
-               gpu.weight_bytes() / 1073741824.0, gpu.weight_bytes() / dt / 1e9);
+        // A mixture of experts reads a few of its experts per token, so its weights' size says nothing about the memory's rate.
+        if (is_inkling(g) || is_qwen4(g)) printf("generation speed: %.2f ms per token = %.1f tok/s\n", dt * 1e3, 1.0 / dt);
+        else
+            printf("generation speed: %.2f ms per token = %.1f tok/s  (reads %.2f GiB per token -> %.0f GB/s effective)\n", dt * 1e3, 1.0 / dt,
+                   gpu.weight_bytes() / 1073741824.0, gpu.weight_bytes() / dt / 1e9);
+        if (guess > 1 && guess <= gpu.guess_max() && (int)toks.size() > guess + 1) {
+            std::vector<int32_t> out;
+            const int32_t nv = (int32_t)gpu.logits().size();
+            for (int wrong = 0; wrong < 2; wrong++) {
+                const int rounds = 24;
+                double sum = 0;
+                for (int r = -4; r < rounds; r++) {
+                    const int j = (r + 4) % ((int)toks.size() - guess - 1);
+                    int k = 0;
+                    auto t1 = std::chrono::steady_clock::now();
+                    const int kept = gpu.eval_guess(&toks[j], guess, [&](const LogitView &) { return wrong ? (toks[j + 1] + 1) % nv : toks[j + ++k]; }, out);
+                    if (r >= 0) sum += seconds_since(t1);
+                    if (kept != (wrong ? 1 : guess)) throw std::runtime_error("the guess kept " + std::to_string(kept) + " tokens");
+                }
+                printf("a guess of %d tokens, %s: %.2f ms\n", guess, wrong ? "wrong from the second" : "all right", sum / rounds * 1e3);
+            }
+        }
+        if (gpu.has_draft()) {
+            // The prediction block's guess for the token after the next, as generation asks for it:
+            // one small pass, and the largest of its logits.
+            const int rounds = 64;
+            for (int whole = 0; whole < 2; whole++) {
+                double sum = 0;
+                for (int r = -8; r < rounds; r++) {
+                    auto t1 = std::chrono::steady_clock::now();
+                    const int32_t tk = toks[(r + 8) % (int)toks.size()];
+                    volatile int32_t best = whole ? argmax(gpu.draft(tk), (int)gpu.logits().size()) : gpu.draft_top(tk);
+                    (void)best;
+                    if (r >= 0) sum += seconds_since(t1);
+                }
+                printf("the block's guess%s: %.2f ms\n", whole ? ", from the whole projection" : "", sum / rounds * 1e3);
+            }
+        }
         if (profile) {
             // Every dispatch as its own submission, timed until it has finished.
             auto run_profile = [&](const char *what, int n_eval, int n_each) {
-                dev.set_profile(true);
+                dev.set_profile(!timeline);
+                dev.set_timeline(timeline);
                 gpu.clear_programs();
                 dev.profile_clear();
-                gpu.eval(toks.data(), n_each);
+                gpu.eval_view(toks.data(), n_each);
                 dev.profile_clear();
-                for (int i = 0; i < n_eval; i++) gpu.eval(toks.data() + i * n_each % std::max(1, n_tokens - n_each), n_each);
+                for (int i = 0; i < n_eval; i++) gpu.eval_view(toks.data() + i * n_each % std::max(1, n_tokens - n_each), n_each);
                 dev.set_profile(false);
+                dev.set_timeline(false);
                 gpu.clear_programs();
-                const double ovh = dev.profile_overhead();
+                const double ovh = timeline ? 0 : dev.profile_overhead();
                 double total = 0, total_net = 0;
                 for (auto &e : dev.profile()) {
                     total += e.seconds;
                     total_net += e.seconds - e.count * ovh;
                 }
                 printf("\nprofile, %s: %.2f ms per pass in %s separate submissions (%.1f us each when empty); net of that %.2f ms\n", what,
-                       total / n_eval * 1e3, "its dispatches as", ovh * 1e6, total_net / n_eval * 1e3);
+                       total / n_eval * 1e3, timeline ? "one submission, by the device's clock; not" : "its dispatches as", ovh * 1e6,
+                       total_net / n_eval * 1e3);
                 printf("  %-34s %7s %10s %10s %7s\n", "step", "calls", "ms/pass", "net ms", "share");
                 for (auto &e : dev.profile()) {
                     const double net = (e.seconds - e.count * ovh) / n_eval * 1e3;

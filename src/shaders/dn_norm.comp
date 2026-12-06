@@ -3,7 +3,7 @@
 #extension GL_KHR_shader_subgroup_basic : require
 #extension GL_KHR_shader_subgroup_arithmetic : require
 // Second half of the delta-net read-out (see dn_step.comp), for all tokens at once: RMS
-// normalisation over each head, scaled by w and gated by silu(z), with the sums over blocks of 16
+// normalisation over each head, scaled by w and gated by silu(z) (flags 2: sigmoid(z), Qwen 4), with the sums over blocks of 16
 // for the matrix product that follows. One workgroup per (head, token); one lane per dimension.
 // The gate may still be the partial results of a product whose columns were split over
 // workgroups (segs > 1, `stride` elements apart); they are added up here.
@@ -21,13 +21,17 @@ layout(push_constant) uniform PC { uint hv_total; float eps; uint segs; uint str
 void main() {
     uint j = gl_LocalInvocationID.x, S = gl_WorkGroupSize.x, ob = (gl_WorkGroupID.y * pc.hv_total + gl_WorkGroupID.x) * S + j;
     float v = raw[ob], zv = 0.0;
-    for (uint g = 0u; g < pc.segs; g++) zv += z[g * pc.stride + ob];
+    for (uint k = 0u; k < pc.segs; k += 8u) {   // eight loads at a time (see psum.comp)
+        float p[8];
+        for (uint i = 0u; i < 8u; i++) p[i] = z[min(k + i, pc.segs - 1u) * pc.stride + ob];
+        for (uint i = 0u; i < 8u; i++) zv = k + i < pc.segs ? zv + p[i] : zv;
+    }
     float part = subgroupAdd(v * v);
     if (gl_SubgroupInvocationID == 0u) red[gl_SubgroupID] = part;
     barrier();
     float t = 0.0;
     for (uint i = 0u; i < gl_NumSubgroups; i++) t += red[i];
-    v *= inversesqrt(t / float(S) + pc.eps) * w[j] * silu(zv);
+    v *= inversesqrt(t / float(S) + pc.eps) * w[j] * ((pc.flags & 2u) != 0u ? sigmoid(zv) : silu(zv));
     barrier();
     o[ob] = v;
     if ((pc.flags & 1u) != 0u) oh[ob + gl_WorkGroupID.y * H_PAD] = float16_t(clamp(v, -65504.0, 65504.0));

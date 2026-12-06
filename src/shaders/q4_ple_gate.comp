@@ -1,0 +1,53 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+// Qwen 4's n-gram embedding, per stream (see Qwen4Ref::ngram): the normalised key of the stream
+// against the normalised stream itself gives a gate, sigmoid of the signed square root of the
+// scaled dot product; the value times that gate is `gated`, and its normalisation `normed`, which
+// the convolution reads (q4_ple_conv.comp). One workgroup per (stream, token).
+#include "common.glsl"
+layout(local_size_x = 256) in;
+layout(binding = 0) readonly buffer BK { float key[]; };      // [token][hc][n]
+layout(binding = 1) readonly buffer BR { float res[]; };      // [token][hc][n]
+layout(binding = 2) readonly buffer BV { float val[]; };      // [token][n]
+layout(binding = 3) readonly buffer BWK { float wk[]; };      // [hc][n]
+layout(binding = 4) readonly buffer BWQ { float wq[]; };      // [hc][n]
+layout(binding = 5) readonly buffer BWC { float wc[]; };      // [hc][n]
+layout(binding = 6) writeonly buffer BG { float gated[]; };   // [token][hc][n]
+layout(binding = 7) writeonly buffer BN { float normed[]; };  // [token][hc][n]
+layout(push_constant) uniform PC { uint n; uint hc; float eps; } pc;
+shared float red[3][32];
+
+vec3 total(vec3 v) {
+    v = vec3(subgroupAdd(v.x), subgroupAdd(v.y), subgroupAdd(v.z));
+    if (gl_SubgroupInvocationID == 0u) { red[0][gl_SubgroupID] = v.x; red[1][gl_SubgroupID] = v.y; red[2][gl_SubgroupID] = v.z; }
+    barrier();
+    vec3 s = vec3(0.0);
+    for (uint k = 0u; k < gl_NumSubgroups; k++) s += vec3(red[0][k], red[1][k], red[2][k]);
+    barrier();
+    return s;
+}
+
+void main() {
+    uint s = gl_WorkGroupID.x, t = gl_WorkGroupID.y, lid = gl_LocalInvocationID.x;
+    uint row = (t * pc.hc + s) * pc.n, w0 = s * pc.n;
+    vec3 acc = vec3(0.0);
+    for (uint i = lid; i < pc.n; i += 256u) {
+        float k = key[row + i], q = res[row + i];
+        acc += vec3(k * k, q * q, k * wk[w0 + i] * q * wq[w0 + i]);
+    }
+    vec3 tot = total(acc);
+    float fn = float(pc.n);
+    float sc = tot.z * inversesqrt(tot.x / fn + pc.eps) * inversesqrt(tot.y / fn + pc.eps) / sqrt(fn);
+    float sg = sc > 0.0 ? 1.0 : sc < 0.0 ? -1.0 : 0.0;
+    float gate = sigmoid(sg * sqrt(max(abs(sc), 1.0e-6)));
+    float sq = 0.0;
+    for (uint i = lid; i < pc.n; i += 256u) {
+        float v = val[t * pc.n + i] * gate;
+        gated[row + i] = v;
+        sq += v * v;
+    }
+    float r = inversesqrt(total(vec3(sq, 0.0, 0.0)).x / fn + pc.eps);
+    for (uint i = lid; i < pc.n; i += 256u) normed[row + i] = val[t * pc.n + i] * gate * r * wc[w0 + i];
+}

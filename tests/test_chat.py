@@ -111,6 +111,12 @@ CASES = {
         {'role': 'user', 'content': 'Fix the bug in main.cpp'},
         {'role': 'assistant', 'content': [{'type': 'text', 'text': 'Reading.'}, CALL1]},
         {'role': 'user', 'content': [RES1, {'type': 'text', 'text': '<system-reminder>The user opened main.cpp.</system-reminder>'}]}]},
+    'results in another order than the calls': {'system': 'You are a coding agent.', 'tools': TOOLS, 'messages': [
+        {'role': 'user', 'content': 'Fix the bug in main.cpp'},
+        {'role': 'assistant', 'content': [{'type': 'thinking', 'thinking': 'Both at once.', 'signature': 'x'}, CALL1, CALL2]},
+        {'role': 'user', 'content': [RES2, RES1]},
+        {'role': 'assistant', 'content': [{'type': 'thinking', 'thinking': 'Done.', 'signature': 'x'}, {'type': 'text', 'text': 'Fixed.'}]},
+        {'role': 'user', 'content': 'Thanks.'}]},
 }
 
 
@@ -124,28 +130,32 @@ def main():
             print(f'{os.path.basename(model)}: not a supported template, skipped'); continue
         # What the template itself does with reasoning from earlier turns, and whether it has effort levels.
         keeps = 'preserve_thinking' in text
-        modes = [(False, None), (True, None)]
-        if 'reasoning_effort' in text: modes += [(True, 'low'), (True, 'medium')]
+        # (thinking, effort, keep the reasoning of earlier replies)
+        modes = [(False, None, keeps), (True, None, keeps)]
+        if 'reasoning_effort' in text: modes += [(True, 'low', keeps), (True, 'medium', keeps)]
+        if "'xhigh'" in text: modes += [(True, 'xhigh', keeps)]
+        if keeps: modes += [(True, None, False)]
         for name, req in CASES.items():
             if 'tools' in req and '<tool_call>' not in text and not inkling: continue
             if 'messages[0].content +' in text and any(not isinstance(m['content'], str) and m['role'] == 'user' and len(m['content']) > 1 for m in req['messages']): pass
-            for think, effort in modes:
+            for think, effort, keep in modes:
                 messages, tools = to_openai(req)
                 kw = {'enable_thinking': think}
                 if effort: kw['reasoning_effort'] = effort
+                if keeps and not keep: kw['preserve_thinking'] = False
                 if inkling and not think: kw['reasoning_effort'] = 'none'
                 try: want = run_template(text, messages, tools, **kw)
                 except jinja2.exceptions.TemplateError as e:
                     print(f'  (template rejects "{name}": {e})'); continue
                 with tempfile.NamedTemporaryFile('w', suffix='.json', delete=False) as f:
                     json.dump(req, f, ensure_ascii=False)
-                cmd = [gfxi, 'render', model, f.name] + (['--think'] if think else []) + (['--effort', effort] if effort else []) + ([] if keeps else ['--drop-thinking'])
+                cmd = [gfxi, 'render', model, f.name] + (['--think'] if think else []) + (['--effort', effort] if effort else []) + ([] if keep else ['--drop-thinking'])
                 got = subprocess.run(cmd, capture_output=True)
                 os.unlink(f.name)
                 total += 1
                 if got.returncode != 0 or got.stdout.decode() != want:
                     failed += 1
-                    print(f'FAIL {os.path.basename(model)}: {name} (thinking {think}, effort {effort})')
+                    print(f'FAIL {os.path.basename(model)}: {name} (thinking {think}, effort {effort}, earlier reasoning {"kept" if keep else "dropped"})')
                     g = got.stdout.decode() if got.returncode == 0 else got.stderr.decode()
                     i = next((k for k in range(min(len(g), len(want))) if g[k] != want[k]), min(len(g), len(want)))
                     print(f'  first difference at byte {i}:\n    template: {want[max(0, i - 60):i + 80]!r}\n    gfxi:     {g[max(0, i - 60):i + 80]!r}')

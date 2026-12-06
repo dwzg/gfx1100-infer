@@ -1,5 +1,6 @@
 #include "gguf.h"
 
+#include <cstdio>
 #include <cstring>
 #include <stdexcept>
 
@@ -186,10 +187,52 @@ struct Cursor {
 }  // namespace
 
 GGUF::~GGUF() {
-    if (map_) munmap((void *)map_, map_size_);
+    for (auto &[m, n] : maps_) munmap((void *)m, n);
 }
 
 void GGUF::open(const std::string &path, bool allow_truncated) {
+    open_part(path, allow_truncated, true);
+    // A model split into parts (llama.cpp's gguf-split): <name>-00001-of-0000N.gguf holds the
+    // metadata and some tensors, the others only tensors.
+    const int64_t n_split = get_int("split.count", 1);
+    if (n_split <= 1) return;
+    if (n_split > 9999) throw std::runtime_error("gguf: implausible split count");
+    if (get_int("split.no", 0) != 0) throw std::runtime_error(path + " is not the first part of a split model: open the one named ...-00001-of-...");
+    char suffix[32];
+    snprintf(suffix, sizeof suffix, "-00001-of-%05d.gguf", (int)n_split);
+    const size_t ls = strlen(suffix);
+    const bool named = path.size() >= ls && path.compare(path.size() - ls, ls, suffix) == 0;
+    // A header alone (allow_truncated) is read without the other parts: the metadata is all here.
+    if (!named && allow_truncated) return;
+    if (!named)
+        throw std::runtime_error(path + " is one of " + std::to_string(n_split) + " parts, but its name does not end in " + suffix +
+                                 ", so the others cannot be found");
+    const std::string prefix = path.substr(0, path.size() - ls);
+    for (int64_t i = 1; i < n_split; i++) {
+        snprintf(suffix, sizeof suffix, "-%05d-of-%05d.gguf", (int)i + 1, (int)n_split);
+        if (allow_truncated) {
+            FILE *f = fopen((prefix + suffix).c_str(), "rb");
+            if (!f) return;
+            fclose(f);
+        }
+        open_part(prefix + suffix, allow_truncated, false);
+    }
+    const int64_t n_expected = get_int("split.tensors.count", -1);
+    if (n_expected >= 0 && (uint64_t)n_expected != tensors.size())
+        throw std::runtime_error("gguf: the parts hold " + std::to_string(tensors.size()) + " tensors, the first part says " + std::to_string(n_expected));
+}
+
+bool GGUF::locate(const TensorInfo &t, std::string &path, uint64_t &offset) const {
+    for (size_t i = 0; i < maps_.size(); i++)
+        if (t.data && t.data >= maps_[i].first && t.data + t.nbytes <= maps_[i].first + maps_[i].second) {
+            path = paths_[i];
+            offset = (uint64_t)(t.data - maps_[i].first);
+            return true;
+        }
+    return false;
+}
+
+void GGUF::open_part(const std::string &path, bool allow_truncated, bool first) {
     int fd = ::open(path.c_str(), O_RDONLY);
     if (fd < 0) throw std::runtime_error("cannot open " + path + ": " + strerror(errno));
     struct stat st;
@@ -197,24 +240,30 @@ void GGUF::open(const std::string &path, bool allow_truncated) {
         close(fd);
         throw std::runtime_error("cannot stat " + path);
     }
-    file_size = (uint64_t)st.st_size;
-    void *m = mmap(nullptr, file_size, PROT_READ, MAP_PRIVATE, fd, 0);
+    const uint64_t part_size = (uint64_t)st.st_size;
+    void *m = mmap(nullptr, part_size, PROT_READ, MAP_PRIVATE, fd, 0);
     close(fd);
     if (m == MAP_FAILED) throw std::runtime_error("cannot mmap " + path);
-    map_ = (const uint8_t *)m;
-    map_size_ = file_size;
+    const uint8_t *map = (const uint8_t *)m;
+    maps_.emplace_back(map, (size_t)part_size);
+    paths_.push_back(path);
+    file_size += part_size;
 
-    Cursor c{map_, map_size_};
+    Cursor c{map, (size_t)part_size};
     if (c.rd<uint32_t>() != 0x46554747u) throw std::runtime_error(path + " is not a GGUF file");
-    version = c.rd<uint32_t>();
-    if (version < 2 || version > 3) throw std::runtime_error("unsupported GGUF version " + std::to_string(version));
+    const uint32_t part_version = c.rd<uint32_t>();
+    if (part_version < 2 || part_version > 3) throw std::runtime_error("unsupported GGUF version " + std::to_string(part_version));
+    if (first) version = part_version;
     uint64_t n_tensors = c.rd<uint64_t>(), n_kv = c.rd<uint64_t>();
     if (n_tensors > (1u << 24) || n_kv > (1u << 24)) throw std::runtime_error("gguf: implausible header counts");
     // A key-value pair is at least 12 bytes of the file and a tensor's description 24: counts the
     // file cannot hold are refused before anything is allocated for them.
-    if (n_kv > map_size_ / 12 || n_tensors > map_size_ / 24) throw std::runtime_error("gguf: header counts larger than the file");
+    if (n_kv > part_size / 12 || n_tensors > part_size / 24) throw std::runtime_error("gguf: header counts larger than the file");
 
-    meta.reserve(n_kv);
+    // The later parts of a split model repeat a few keys (split.*); only the first part's are kept.
+    std::vector<std::pair<std::string, MetaValue>> part_meta;
+    auto &out_meta = first ? meta : part_meta;
+    out_meta.reserve(n_kv);
     for (uint64_t k = 0; k < n_kv; k++) {
         std::string key(c.str());
         MetaValue v;
@@ -229,31 +278,43 @@ void GGUF::open(const std::string &path, bool allow_truncated) {
             v.elem_type = (MetaType)et;
             v.count = c.rd<uint64_t>();
             if (v.elem_type == M_STR) {
-                if (v.count > map_size_ / 8) throw std::runtime_error("gguf: bad array length for key " + key);
+                if (v.count > part_size / 8) throw std::runtime_error("gguf: bad array length for key " + key);
                 v.strs.reserve(v.count);
                 for (uint64_t j = 0; j < v.count; j++) v.strs.push_back(c.str());
             } else {
                 uint64_t es = k_meta_size[v.elem_type];
-                if (v.count > map_size_ / es) throw std::runtime_error("gguf: bad array length for key " + key);
+                if (v.count > part_size / es) throw std::runtime_error("gguf: bad array length for key " + key);
                 c.need(v.count * es);
-                v.raw = map_ + c.pos;
+                v.raw = map + c.pos;
                 c.pos += v.count * es;
             }
         } else {
             c.need(k_meta_size[v.type]);
-            v.f = load_num(map_ + c.pos, v.type, &v.i);
+            v.f = load_num(map + c.pos, v.type, &v.i);
             v.u = (uint64_t)v.i;
             c.pos += k_meta_size[v.type];
         }
-        meta_index_[key] = meta.size();
-        meta.emplace_back(std::move(key), std::move(v));
+        if (first) meta_index_[key] = meta.size();
+        out_meta.emplace_back(std::move(key), std::move(v));
     }
-    architecture = get_str("general.architecture");
-    alignment = (uint64_t)get_int("general.alignment", 32);
-    if (alignment == 0 || (alignment & (alignment - 1))) throw std::runtime_error("gguf: bad alignment");
+    uint64_t part_alignment = 32;
+    if (first) {
+        architecture = get_str("general.architecture");
+        alignment = part_alignment = (uint64_t)get_int("general.alignment", 32);
+    } else {
+        int64_t no = -1;
+        for (const auto &[key, v] : part_meta) {
+            if (key == "general.alignment" && v.is_int()) part_alignment = (uint64_t)v.as_int();
+            if (key == "split.no" && v.is_int()) no = v.as_int();
+        }
+        if (no != (int64_t)maps_.size() - 1) throw std::runtime_error(path + " is not part " + std::to_string(maps_.size()) + " of the model");
+    }
+    if (part_alignment == 0 || (part_alignment & (part_alignment - 1))) throw std::runtime_error("gguf: bad alignment");
 
-    tensors.resize(n_tensors);
-    for (auto &t : tensors) {
+    const size_t t_first = tensors.size();
+    tensors.resize(t_first + n_tensors);
+    for (size_t k = t_first; k < tensors.size(); k++) {
+        auto &t = tensors[k];
         t.name = std::string(c.str());
         uint32_t nd = c.rd<uint32_t>();
         if (nd > 8) throw std::runtime_error("gguf: tensor " + t.name + " has too many dimensions");
@@ -266,17 +327,18 @@ void GGUF::open(const std::string &path, bool allow_truncated) {
         t.type = c.rd<uint32_t>();
         t.offset = c.rd<uint64_t>();
     }
-    data_offset = (c.pos + alignment - 1) / alignment * alignment;
-    for (size_t k = 0; k < tensors.size(); k++) {
+    const uint64_t part_data = (c.pos + part_alignment - 1) / part_alignment * part_alignment;
+    if (first) data_offset = part_data;
+    for (size_t k = t_first; k < tensors.size(); k++) {
         auto &t = tensors[k];
         const TypeInfo *ti = type_info(t.type);
         if (!ti) throw std::runtime_error("tensor " + t.name + " has unknown type id " + std::to_string(t.type));
         if (t.nelems % ti->block_elems) throw std::runtime_error("tensor " + t.name + ": size not a multiple of the block size");
         t.nbytes = t.nelems / ti->block_elems * ti->block_bytes;
-        bool present = data_offset <= file_size && t.offset <= file_size - data_offset && t.nbytes <= file_size - data_offset - t.offset;
+        bool present = part_data <= part_size && t.offset <= part_size - part_data && t.nbytes <= part_size - part_data - t.offset;
         if (!present && !allow_truncated) throw std::runtime_error("tensor " + t.name + " extends past the end of the file (truncated download?)");
-        t.data = present ? map_ + data_offset + t.offset : nullptr;
-        tensor_index_[t.name] = k;
+        t.data = present ? map + part_data + t.offset : nullptr;
+        if (!tensor_index_.emplace(t.name, k).second) throw std::runtime_error("gguf: tensor " + t.name + " appears twice");
     }
 }
 

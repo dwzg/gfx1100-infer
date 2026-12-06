@@ -26,7 +26,15 @@ layout(binding = 4) readonly buffer BPT { uint pt[]; };      // page of the cach
 // rows get longer), so it is not in the recorded pass: `subs` has, for each sub-batch, its first
 // query, its number of queries, the length of a score row and the size of a query's partial sums.
 layout(binding = 5) readonly buffer BSB { uvec4 subs[]; };
+// GATHER (Qwen 4's sparse attention): the lanes' positions are not consecutive ones but entries
+// of the list of positions the tile of queries attends to (q4_idx_union.comp), and a score row
+// has an element per entry. pc.window is the room a tile's list has.
+#ifdef GATHER
+layout(binding = 6) readonly buffer BL { uint ulist[]; };     // [tile][pc.window]
+layout(binding = 7) readonly buffer BC { uint ucnt[]; };      // [tile]
+#endif
 layout(push_constant) uniform PC { uint hd; uint stride; uint nh; uint page_shift; uint sub; uint window; } pc;   // window: RING only
+#include "key_cache.glsl"
 #ifdef KV8
 shared f16vec4 kbuf[32 * 16];      // [position][64 dimensions], four values per element
 #else
@@ -51,6 +59,12 @@ void main() {
         uint d = (t0 + pc.stride - lo % pc.stride) % pc.stride;   // how far this workgroup's first place is into the run
         if (d >= pl - lo + 1u && d <= pc.stride - 32u) return;
     }
+#elif defined(GATHER)
+    uint tile = (tq0 + lq0) / 16u;
+    if (lq0 >= n_q || t0 >= ucnt[tile]) return;
+    t = ulist[tile * pc.window + t];
+    if (t == 0xFFFFFFFFu) t = 0u;                                              // padding: any position, its weight will be zero
+    uint ct = (pt[t >> pc.page_shift] << pc.page_shift) | (t & ((1u << pc.page_shift) - 1u));
 #else
     if (lq0 >= n_q || t0 > ctl.pos + tq0 + min(lq0 + 15u, n_q - 1u)) return;   // beyond the last of these queries
     // t: position in the token stream; ct: where it is cached. A page is a whole number of workgroups.
@@ -66,15 +80,15 @@ void main() {
     for (uint j = 0u; j < 16u; j++) c[j] = CMACC(0.0);
     for (uint ch = 0u; ch < pc.hd / 64u; ch++) {
 #ifdef KV8
-        uint wb = (base + ch * 16u) * pc.stride + ct;
-        vec2 bs = unpackHalf2x16(kc[(base + pc.hd / 4u + ch) * pc.stride + ct]);   // the scales of this chunk's two blocks of 32
+        uint wp = base + ch * 16u;
+        vec2 bs = unpackHalf2x16(kc[KIX(base + pc.hd / 4u + ch, ct)]);   // the scales of this chunk's two blocks of 32
         for (uint w = 0u; w < 16u; w++) {
-            int wv = int(kc[wb + w * pc.stride]);
+            int wv = int(kc[KIX(wp + w, ct)]);
             kbuf[lane * 16u + w] = f16vec4(vec4(float(bitfieldExtract(wv, 0, 8)), float(bitfieldExtract(wv, 8, 8)), float(bitfieldExtract(wv, 16, 8)), float(wv >> 24)) * bs[w >> 3]);
         }
 #else
-        uint wb = (base + ch * 32u) * pc.stride + ct;
-        for (uint w = 0u; w < 16u; w++) kbuf[lane * 16u + w] = uvec2(kc[wb + (2u * w) * pc.stride], kc[wb + (2u * w + 1u) * pc.stride]);
+        uint wp = base + ch * 32u;
+        for (uint w = 0u; w < 16u; w++) kbuf[lane * 16u + w] = uvec2(kc[KIX(wp + 2u * w, ct)], kc[KIX(wp + 2u * w + 1u, ct)]);
 #endif
         barrier();
         CM(gl_MatrixUseB) b0, b1;

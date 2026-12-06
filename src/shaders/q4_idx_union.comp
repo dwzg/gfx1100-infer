@@ -1,0 +1,61 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+// Qwen 4's sparse attention, the positions a tile of queries attends to between them (see
+// q4_idx_select.comp for one query's choice): the members of every block that one of the tile's
+// queries chose, then the positions from the first query's last whole block to the last query,
+// which each of them attends to as far as it has got. The attention kernels (GATHER) compute
+// scores and value sums for these positions only: deep in a context a tile of 16 queries shares
+// about 1,900 blocks (measured on text at 30,000 tokens) where the context has 7,500.
+// One workgroup per tile; `per` queries to a tile (16, or 1 for kernels that take the queries
+// one at a time). The list is padded with PAD to a multiple of 32 entries; its length without
+// the padding goes to ucnt.
+#include "common.glsl"
+#define PAD 0xFFFFFFFFu
+layout(local_size_x = 256) in;
+layout(binding = 0) readonly buffer BCTL { uint pos; } ctl;
+layout(binding = 1) readonly buffer BSEL { uint sel[]; };      // per query: whole blocks it sees (0: it attends to all), then one bit per block
+layout(binding = 2) writeonly buffer BL { uint ulist[]; };     // [tile][ucap]
+layout(binding = 3) writeonly buffer BC { uint ucnt[]; };      // [tile]
+layout(push_constant) uniform PC { uint n; uint per; uint kp; uint sel_stride; uint ucap; } pc;
+shared uint cnt[256];
+
+uint q0, nq, b0;
+// the blocks below b0 that some query of the tile attends to, 32 to a word
+uint word(uint w) {
+    uint u = 0u;
+    for (uint q = 0u; q < nq; q++) {
+        uint sb = (q0 + q) * pc.sel_stride;
+        u |= sel[sb] == 0u ? 0xFFFFFFFFu : sel[sb + 1u + w];
+    }
+    return 32u * w + 32u <= b0 ? u : u & ((1u << (b0 - 32u * w)) - 1u);
+}
+
+void main() {
+    uint tile = gl_WorkGroupID.x, lid = gl_LocalInvocationID.x;
+    q0 = tile * pc.per;
+    nq = min(pc.per, pc.n - q0);
+    uint first = ctl.pos + q0, last = first + nq - 1u;
+    b0 = (first + 1u) / pc.kp;                                  // whole blocks the first query sees
+    uint n_w = (b0 + 31u) / 32u, w0 = lid * n_w / 256u, w1 = (lid + 1u) * n_w / 256u;
+    uint c = 0u;
+    for (uint w = w0; w < w1; w++) c += bitCount(word(w));
+    cnt[lid] = c;
+    barrier();
+    uint r = 0u, base = tile * pc.ucap;
+    for (uint k = 0u; k < lid; k++) r += cnt[k];
+    for (uint w = w0; w < w1; w++) {
+        uint u = word(w);
+        while (u != 0u) {
+            uint b = 32u * w + uint(findLSB(u));
+            u &= u - 1u;
+            for (uint m = 0u; m < pc.kp; m++) ulist[base + r * pc.kp + m] = b * pc.kp + m;
+            r++;
+        }
+    }
+    if (lid != 255u) return;
+    // r: all the blocks. The tail, the padding and the count.
+    uint n_e = r * pc.kp;
+    for (uint p = b0 * pc.kp; p <= last; p++) ulist[base + n_e++] = p;
+    ucnt[tile] = n_e;
+    for (; (n_e & 31u) != 0u; n_e++) ulist[base + n_e] = PAD;
+}

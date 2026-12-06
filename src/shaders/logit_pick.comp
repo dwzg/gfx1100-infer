@@ -1,0 +1,126 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+// The blocks of 64 logits that hold a position's n_top largest logits: the n_top blocks with the
+// largest maxima (logit_bmax.comp's keys), of equal maxima the lower blocks first. That is the
+// choice the host's sampler makes from all the logits (sampler.cpp: a logit in any other block
+// has n_top larger ones before it), so what it samples from these blocks is what it sampled
+// from the megabyte. All the blocks where there are no more than n_top.
+// The method is q4_idx_take.comp's, for the sparse attention's choice of blocks: a lane keeps
+// 32 keys in registers; the n_top-th largest by its bits, 8 at a time, the counts in shared
+// memory; equal keys ranked only where not all of them are taken. Up to 8,192 blocks.
+// One workgroup per position. Result: the count and the blocks, ascending.
+#include "common.glsl"
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+layout(local_size_x = 256) in;
+layout(binding = 0) readonly buffer BK { uint key[]; };       // [position][nb]
+layout(binding = 1) writeonly buffer BB { uint blk[]; };      // [position][1 + n_top]
+layout(push_constant) uniform PC { uint nb; uint n_top; } pc;
+shared uint hist[2][256];
+shared uint s_prefix, s_need, s_bin;
+shared uint tot[3][gl_WorkGroupSize.x / 4u];   // a sum per subgroup, for each of the three uses
+
+// Sums over the lanes in their order, from the subgroup's own (its lanes are taken to be
+// consecutive and in order, as the clustered sums of other kernels take them) and the totals of
+// the other subgroups, eight loads at a time. A barrier inside.
+// The sum of c over the lanes before this one:
+uint below(uint c, uint use) {
+    uint lid = gl_LocalInvocationID.x, w = lid / gl_SubgroupSize, nw = gl_WorkGroupSize.x / gl_SubgroupSize;
+    uint e = subgroupExclusiveAdd(c), all = subgroupAdd(c);
+    if (gl_SubgroupInvocationID == 0u) tot[use][w] = all;
+    barrier();
+    for (uint k0 = 0u; k0 < w; k0 += 8u) {
+        uint tt[8];
+        for (uint j = 0u; j < 8u; j++) tt[j] = tot[use][min(k0 + j, nw - 1u)];
+        for (uint j = 0u; j < 8u; j++) e += k0 + j < w ? tt[j] : 0u;
+    }
+    return e;
+}
+// The sum of c over the lanes after this one, of the first 256 lanes (c is 0 in the others):
+uint above256(uint c, uint use) {
+    uint lid = gl_LocalInvocationID.x, w = lid / gl_SubgroupSize, nw = 256u / gl_SubgroupSize;
+    uint e = subgroupExclusiveAdd(c), all = subgroupAdd(c);
+    if (gl_SubgroupInvocationID == 0u) tot[use][w] = all;
+    barrier();
+    uint a = all - e - c;
+    for (uint k0 = 0u; k0 < nw; k0 += 8u) {
+        uint tt[8];
+        for (uint j = 0u; j < 8u; j++) tt[j] = tot[use][min(k0 + j, nw - 1u)];
+        for (uint j = 0u; j < 8u; j++) a += k0 + j > w && k0 + j < nw ? tt[j] : 0u;
+    }
+    return a;
+}
+
+void main() {
+    uint t = gl_WorkGroupID.x, lid = gl_LocalInvocationID.x, n_vis = pc.nb, s0 = t * pc.nb, o0 = t * (pc.n_top + 1u);
+    // this lane's 32 keys
+    uint n_words = (n_vis + 31u) / 32u, b0 = 32u * lid;
+    bool own = lid < n_words;
+    uint v[32];
+    for (uint j = 0u; j < 32u; j++) v[j] = key[s0 + min((own ? b0 : 0u) + j, n_vis - 1u)];
+    uint valid = !own ? 0u : b0 + 32u <= n_vis ? 0xFFFFFFFFu : (1u << (n_vis - b0)) - 1u;
+    uint bits = valid;
+    if (n_vis > pc.n_top) {
+        if (lid < 256u) { hist[0][lid] = 0u; hist[1][lid] = 0u; }
+        barrier();
+        // the n_top-th largest key, 8 bits at a time
+        // cand: this lane's keys that share the bits found so far. While they are many, every key is
+        // tried in turn; once they are few, a lane walks its own and most waves have nothing to do.
+        uint prefix = 0u, mask = 0u, need = pc.n_top, in_bin = n_vis, cand = valid;
+        for (uint p = 0u; p < 4u; p++) {
+            uint shift = 24u - 8u * p, h = p & 1u;
+            if (in_bin * 8u >= n_vis) {
+                for (uint j = 0u; j < 32u; j++)
+                    if (((cand >> j) & 1u) != 0u) atomicAdd(hist[h][(v[j] >> shift) & 255u], 1u);
+            } else {
+                uint c = cand;
+                while (c != 0u) {
+                    uint j = uint(findLSB(c));
+                    c &= c - 1u;
+                    atomicAdd(hist[h][(v[j] >> shift) & 255u], 1u);
+                }
+            }
+            barrier();
+            uint mine = lid < 256u ? hist[h][lid] : 0u, above = above256(mine, 0u);
+            if (lid < 256u) {
+                // the bin of the need-th largest: the one lane with fewer than `need` above its bin and at least that many with it
+                uint upto = above + mine;
+                if ((above < need && upto >= need) || (lid == 0u && upto < need)) {
+                    s_prefix = prefix | (lid << shift);
+                    s_need = need - above;
+                    s_bin = mine;
+                }
+                hist[h ^ 1u][lid] = 0u;   // for the pass after this one
+            }
+            barrier();
+            prefix = s_prefix; need = s_need; in_bin = s_bin;
+            mask |= 255u << shift;
+            // every key of the bin is taken: the bits below do not matter
+            if (need >= in_bin) break;
+            uint m = 0u;
+            for (uint j = 0u; j < 32u; j++) m |= uint((v[j] & mask) == prefix) << j;
+            cand &= m;
+        }
+        // taken: the keys above `prefix`, and of those equal to it `need`, the lowest blocks first
+        // (all of them unless ties is set)
+        bool ties = need < in_bin;
+        uint gt = 0u, eq = 0u;
+        for (uint j = 0u; j < 32u; j++) {
+            gt |= uint(v[j] > prefix) << j;
+            eq |= uint(v[j] == prefix) << j;
+        }
+        gt &= valid; eq &= valid;
+        bits = gt | eq;
+        if (ties) {
+            uint rank = below(uint(bitCount(eq)), 1u);
+            bits = gt;
+            for (uint j = 0u; j < 32u; j++)
+                if (((eq >> j) & 1u) != 0u) { if (rank < need) bits |= 1u << j; rank++; }
+        }
+    }
+    // each lane's blocks after those of the lanes before it
+    uint r = below(uint(bitCount(bits)), 2u);
+    for (uint j = 0u; j < 32u; j++)
+        if (((bits >> j) & 1u) != 0u) blk[o0 + 1u + r++] = b0 + j;
+    if (lid == 0u) blk[o0] = min(n_vis, pc.n_top);
+}

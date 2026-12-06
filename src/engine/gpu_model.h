@@ -12,6 +12,8 @@
 #include "core/env.h"
 #include "core/inkling.h"
 #include "core/model.h"
+#include "core/qwen4.h"
+#include "core/sampler.h"
 #include "vk/vk.h"
 
 namespace gfx {
@@ -32,12 +34,20 @@ class GpuModel {
     GpuModel(Device &dev, const GGUF &g, const InklingDesc &desc, int n_ctx, bool kv8 = false, uint64_t reserve_bytes = 256ull << 20,
              int batch = k_default_batch, bool allow_wmma = true, const ExpertFilter &want_expert = {});
     static uint64_t bytes_per_token(const InklingDesc &d, bool kv8);
+    // Qwen 4 models (gpu_qwen4.cpp).
+    // mtp: load the file's multi-token-prediction block too, if it has one (see draft()).
+    GpuModel(Device &dev, const GGUF &g, const Qwen4Desc &desc, int n_ctx, bool kv8 = false, uint64_t reserve_bytes = 256ull << 20, int batch = k_default_batch,
+             bool allow_wmma = true, int mtp = k_mtp_off);
+    static uint64_t bytes_per_token(const Qwen4Desc &d, bool kv8);
     // The experts the last token used, per cache slot (Inkling; for tests).
     std::vector<std::vector<int>> last_experts();
-    // Inkling, for tests: keep the experts every token of a batch is given in every cache slot
-    // (set before the first eval), and read them for token `token` of the last batch.
+    // Inkling and Qwen 4, for tests: keep the experts every token of a batch is given in every
+    // cache slot (Qwen 4: layer; set before the first eval), and read them for token `token` of
+    // the last batch.
     void trace_experts(bool on);
     std::vector<std::vector<int>> experts_of(int token);
+    // With trace_experts on, Qwen 4: the blocks the sparse attention chose for that token, per layer (empty: none chosen, it saw everything).
+    std::vector<std::vector<int>> blocks_of(int token) { return q4_ ? q4_blocks_of(token) : std::vector<std::vector<int>>{}; }
     int batch() const { return batch_; }
     // The most tokens one submission should process when `n_past` tokens are already in the
     // context: the kernel driver resets the GPU when a submission runs for more than 2 s (amdgpu's
@@ -48,6 +58,11 @@ class GpuModel {
     const std::string &wmma_report() const { return wmma_report_; }
     // GPU bytes one token of context costs, for a given cache type.
     static uint64_t bytes_per_token(const ModelDesc &d, bool kv8);
+    // What an engine allocates on the card on first use, and sets aside when it sizes a context
+    // to the memory that is left: the pool for the partial results of batched products, and what
+    // a guess needs: n_logits per guessed token, a copy of the recurrent `state`, and the
+    // recurrent layers' inputs for the replay.
+    static uint64_t first_use_bytes(uint64_t n_logits, uint64_t state, uint64_t replay = 0);
     ~GpuModel();
 
     // ---- Token streams ----
@@ -88,14 +103,33 @@ class GpuModel {
     void skip_to(int n);
     int n_past() const { return seqs_[active_].len; }
     int n_ctx() const { return n_ctx_; }     // longest sequence; also the positions all sequences share
+    // A context asked for that does not fit on the card (Qwen 4, whose attention reads only the
+    // positions it chose): the positions whose caches are on the card, the newest of a sequence;
+    // the others are in system memory. n_ctx() when all of it is on the card.
+    int card_ctx() const { return (int)std::min<uint64_t>((uint64_t)card_pages_ * page_, (uint64_t)n_ctx_); }
     // Process tokens at the next positions. Returns the logits for the last one.
     const std::vector<float> &eval(const int32_t *tokens, int n);
+    // The logits' way to the host in parts. With top_blocks(k), k > 0, a pass sends, instead of
+    // each position's logits (a megabyte across the bus, 52 us, and as much again for the host to
+    // read), the k blocks of 64 logits that hold its largest (LogitView), chosen on the card: for
+    // a sampler that keeps k candidates. top_max(): the most blocks, 0 where this model's passes
+    // always send the logits. eval_view is eval with the view for a result; eval() and logits()
+    // still give all the logits of the last token, which are then fetched from the card when
+    // asked for (a submission of its own).
+    int top_max() const;
+    void top_blocks(int k);
+    int top_blocks() const { return top_k_; }
+    LogitView eval_view(const int32_t *tokens, int n);
+    LogitView view();   // of the last token evaluated
+    // Test aid: the card's choice (top_blocks(k) set) for n rows of logits the host gives, at most
+    // guess_max() of them; the views hold until the next pass.
+    std::vector<LogitView> top_of(const float *rows, int n);
     // Compute the last token's logits after every batch of a prompt, not only after the last one
     // (what llama-bench measures; `gfxi bench --each-logits`).
     void set_logits_every_batch(bool on) { logits_every_batch_ = on; }
 
     // Guessed tokens: tokens[0] is certain, tokens[1..n) are guesses at what follows it (n at most
-    // guess_max()). `next` is called with the logits after each token in turn and returns the
+    // guess_max()). `next` is called with the logits (a view of them) after each token in turn and returns the
     // token that really follows (or a negative value to stop); the first one that differs from
     // the guess ends the run. Returns how many of the tokens were kept, at least 1, and leaves
     // the sequence, the state and logits() as if exactly those had been evaluated. `out` receives
@@ -104,7 +138,31 @@ class GpuModel {
     // looks back, and the linear-attention state is brought back to before the guess and
     // updated again for the kept tokens from what each layer fed it.
     int guess_max() const;
-    int eval_guess(const int32_t *tokens, int n, const std::function<int32_t(const float *logits)> &next, std::vector<int32_t> &out);
+    // A model with a multi-token-prediction block (Qwen 4, loaded with it): the block's logits for
+    // the token after `next`, where `next` is the token that follows what has been evaluated and
+    // is evaluated next. A guess from the model itself, for eval_guess: {next, the draft's first
+    // choice}. The block has caches of its own and runs over every position along with the
+    // trunk, so this is one layer and the output projection, 0.9 ms.
+    bool has_draft() const { return mtp_; }
+    // The block's `mtp` argument. k_mtp_auto: loaded if the context asked for still fits beside
+    // it, or, of a context that fills the card, at least k_mtp_min_ctx tokens are left with it
+    // (the block is 0.55 GiB and one more cache; it makes generation a third faster).
+    enum { k_mtp_off = 0, k_mtp_on = 1, k_mtp_auto = 2 };
+    static constexpr int k_mtp_min_ctx = 40960;
+    // What k_mtp_auto decided, as a line for the user; empty when it was not asked or the file has no block.
+    std::string draft_note() const;
+    // Qwen 4: the bytes of the weights on the card, the trunk's or (block) what the prediction block adds.
+    static uint64_t planned_bytes(const Qwen4Desc &d, bool block, uint64_t *fallback = nullptr);
+    // coarse: the output projection from the two high bits of its weights only (Q6_K): logits to
+    // choose candidates by, at two fifths of the bytes.
+    const float *draft(int32_t next, bool coarse = false);
+    // The block's first choice alone, as generation wants it: the coarse projection, the largest of
+    // every 1,024 of its logits as candidates, and their rows exactly. The same token as from
+    // draft()'s logits unless the largest is not its 1,024's largest in the coarse ones.
+    int32_t draft_top(int32_t next);
+    bool draft_coarse() const;   // whether draft_top goes that way (a Q6_K output matrix), or takes the largest of draft()'s logits
+    void draft_choices(std::vector<int> &experts, std::vector<int> &blocks);   // with trace_experts: what the block chose in the last draft()
+    int eval_guess(const int32_t *tokens, int n, const std::function<int32_t(const LogitView &logits)> &next, std::vector<int32_t> &out);
 
     // Save / restore the selected sequence with its state in a file, so a long prompt is only
     // paid for once. The file is tied to the model and cache type it was written with.
@@ -113,7 +171,7 @@ class GpuModel {
     // The tokens a saved context holds, without loading it; empty if the file is not a saved
     // context of this model and cache type.
     std::vector<int32_t> saved_tokens(const std::string &path) const;
-    const std::vector<float> &logits() const { return logits_; }
+    const std::vector<float> &logits();
 
     uint64_t weight_bytes() const { return weight_bytes_; }
     uint64_t state_bytes() const { return state_bytes_; }
@@ -126,6 +184,10 @@ class GpuModel {
         256;                 // tokens per prompt batch: two passes of the matrix kernels; 1,219 tok/s against 1,157 at 128 (27B model, stock 7900 XTX)
     static constexpr int k_default_batch_ink =
         2048;   // for an Inkling model: its experts are shared among a batch's tokens, the more tokens the more (text, stock 7900 XTX: 1,631 tok/s at 256, 2,417 at 1,024, 2,659 at 2,048)
+    // For a Qwen 4 model, for the same reason: a 5,476-token text on a stock 7900 XTX at 3,240 tok/s in batches of 256, 3,911 at 512, 4,278 at
+    // 1,024 and 3,829 at 2,048 (UD-Q4_K_S; the 2-bit file, with half the weights on the card, does 4,416 at 2,048). The working buffers grow
+    // with the batch: on 24 GB the 4-bit file has room for 98,000 tokens of context at 256, 90,000 at 512, 76,000 at 1,024 and 47,000 at 2,048.
+    static constexpr int k_default_batch_q4 = 512;
     static constexpr uint32_t k_hpad = 64;   // unused elements after each token's row of half-precision activations (H_PAD in common.glsl)
     static constexpr uint32_t k_wmma_group = 128;   // tokens per workgroup of the matrix-instruction kernels (16 * NTT in matvec_q.comp)
 
@@ -164,6 +226,7 @@ class GpuModel {
         Buffer conv_w, dt, a, ssm_norm, state, hist;
         Buffer g_mixed, g_qkv, g_alpha, g_beta;   // a guess's inputs to this layer's state update, per token (see eval_guess)
         bool has_qk_norm = false;
+        bool masked = false;   // sparse attention (Qwen 4): the softmax skips the positions the indexer left out (mask_sel_)
     };
     Matrix load_matrix(const TensorInfo *w, const TensorInfo *bias = nullptr);
     Buffer load_vector(const TensorInfo *t);
@@ -184,36 +247,76 @@ class GpuModel {
     std::vector<PendingSum> sums_;
     std::vector<Buffer> part_pool_, bpart_pool_;   // partial results: single-token products; batched ones
     size_t part_next_ = 0, bpart_next_ = 0;
+    // A single-token product in pieces (matmul_groups): the window of row workgroups the next
+    // matmul dispatches, and the partial-result buffer its pieces share.
+    uint32_t mm_g0_ = 0, mm_g1_ = UINT32_MAX;
+    Buffer mm_part_;
     static constexpr uint32_t k_wmma_waves =
         960;   // waves a matrix-instruction product is spread over (measured: 160 waves run at half the speed; 1,280 is 1% slower in the model, 640 3%)
     bool seg_ = false, flushing_ = false;   // segmenting allowed (while recording a program that watches its steps)
+    uint32_t seg_target_q8_ = 320;   // workgroups a single-token product of a Q8_0 matrix is split for
     void flush_sums(Program &p);
     void watch_sums(Program &p);   // from here on, a step that touches a pending sum's result gets it summed first
-    uint64_t batch_part_bytes() const;
+    static uint64_t batch_part_bytes();
     Buffer batch_part(uint64_t bytes);
     struct Parts {
         Buffer buf;
         uint32_t segs, stride;
     };
+    // Row workgroups [g0, g1) of a single token's product, to spread a large product over steps
+    // that wait for other things; the pieces must cover the rows in order, the last one ending at
+    // matmul_group_count. Its partial results are summed after the last.
+    void matmul_groups(Program &p, const Matrix &m, const Vec &x, const Buffer &y, uint32_t g0, uint32_t g1);
+    static uint32_t matmul_group_count(const Matrix &m) { return (m.n_out + 63) / 64; }
     Parts take_parts(const Buffer &y);   // for a kernel that adds up the partial results itself: y's pending sum (then removed), or y as a single part
     bool use_wmma(const Matrix &m, uint32_t n_tokens) const;
     void dispatch_wmma(Program &p, const Matrix &m, size_t chunk, uint32_t row0, const Buffer &xh, const Buffer &y, uint32_t n_tokens, bool may_split = false);
     void to_half(Program &p, const Vec &x, uint64_t row, uint64_t tokens);
     std::vector<const Matrix *> ink_matrices() const;
+    std::vector<const Matrix *> q4_matrices() const;   // a Qwen 4 model's own matrices, for verify_wmma
     std::vector<Buffer> ink_guess_state() const;   // what eval_guess keeps a copy of for an Inkling model
     void verify_xw();   // the on-device check of the experts' matrix-instruction kernels
+    bool xw_check(const struct PackFormat *fmt, const Buffer &w, const Buffer &scale, uint32_t n_in, uint32_t rows, uint32_t expert, uint32_t used,
+                  uint32_t seed, double *diff);
+    void q4_verify_xw();
+    void q4_trace_experts(bool on);
+    std::vector<std::vector<int>> q4_experts_of(int token);
+    std::vector<std::vector<int>> q4_blocks_of(int token);
     bool ink_guess_keep();   // sets up what a guess's pass keeps for ink_guess_fix; false: wrong guesses are run again
     void ink_guess_fix(int kept, const Buffer &shadow);   // an Inkling model's matrices for verify_wmma
     void verify_wmma();
     void alloc_activations();
     void init_batching(int batch, bool allow_wmma);
-    void init_context(uint64_t reserve_bytes, uint64_t fixed, int n_caches);
+    // movable: the bytes of extra_per_pos that may be in system memory with the caches, if may_tier.
+    void init_context(uint64_t reserve_bytes, uint64_t fixed, int n_caches, uint64_t extra_per_pos = 0, uint64_t movable = 0, bool may_tier = false);
+    Buffer alloc_rows(uint64_t row_bytes, bool movable);   // a cache of n_ctx rows, the card's pages first
+    uint32_t free_page(size_t first_new);
+    void move_page(uint32_t from, uint32_t to);   // a page's contents and every sequence's use of it, to a page nobody uses
+    void pages_to_card();   // the selected sequence's newest pages, where part of the context is in system memory
+    uint64_t first_use_bytes() const;
+    // The largest context for `freeb` bytes of free card memory (0: none).
+    uint64_t context_fit(uint64_t freeb, uint64_t reserve_bytes, uint64_t fixed, int n_caches, uint64_t extra_per_pos) const;
     void finish_init();
     // all_logits: the logits of every token, not only the last. attn_subs: how many sub-batches the
     // matrix-instruction attention kernels are recorded with (0: as many as 16 queries each need).
-    Program &program(int n_tokens, bool all_logits = false, uint32_t attn_subs = 0, bool no_logits = false);
+    Program &program(int n_tokens, bool all_logits = false, uint32_t attn_subs = 0, bool no_logits = false, bool dense = false, bool wide = false, int far = 0);
     struct Ink;   // everything specific to Inkling 2 models (gpu_inkling.cpp)
     std::shared_ptr<Ink> ink_;
+    struct Q4;   // everything specific to Qwen 4 models (gpu_qwen4.cpp)
+    std::shared_ptr<Q4> q4_;
+    struct Q4Mix;
+    bool dn_sigmoid_ = false;   // the delta-net read-out's gate is a sigmoid (Qwen 4), not SiLU
+    Buffer mask_sel_;   // the sparse attention's choice of blocks, per query (q4_idx_select.comp)
+    uint32_t mask_stride_ = 0, mask_kpool_ = 0;
+    // Scores and value sums for the chosen positions only: the list of positions a query attends
+    // to and its length (q4_idx_union.comp); on the matrix instructions one list per tile of 16
+    // queries, what they attend to between them, and the sub-batches that follow from the
+    // lengths (q4_attn_plan.comp).
+    Buffer gather_list_, gather_cnt_, gather_sub_, gather_ind_;
+    uint32_t gather_cap_ = 0, gather_cap1_ = 0;   // room of a tile's list and of a query's (0: not in use)
+    uint32_t gather_seg_ = 64;   // entries of a query's list per workgroup of the value sums
+    uint32_t part_segs_ = 0;   // segments the value sums' partial results have room for at least (alloc_activations)
+    Buffer table_for(const struct PackFormat *f);   // the codebook buffer of a format that needs one (loaded on first use)
     // What the steps of a pass share while it is recorded: the program, its tokens, whether every
     // token's logits are wanted (a guess), the attention sub-batches, and whether the
     // matrix-instruction kernels get half-precision inputs (for n16 tokens: whole tiles).
@@ -224,14 +327,37 @@ class GpuModel {
         uint32_t attn_subs;
         bool halves;
         uint64_t n16;
+        bool dense = false;   // Qwen 4: no query of the batch sees more blocks than its budget, so the sparse attention is not masked
+        bool kv_done = false;   // Qwen 4: the attention's key and value products are already recorded (beside the indexer's)
+        uint32_t q_done = 0;   // Qwen 4: row workgroups of the attention's query product already dispatched (beside the indexer's steps)
+        bool lists = false;   // Qwen 4: the block selection wrote each query's list of positions itself (q4_idx_pick_l)
+        bool wide = false;   // Qwen 4: the batch's attention on the matrix instructions scores every position and masks, no lists per tile
+        int far = 0;   // Qwen 4: a query sees more than 32,768 blocks (1), 65,536 (2), 131,072 (3): which kernel chooses among them (q4_far)
     };
     bool record_norm(Pass &pass, const Buffer &xin, const Buffer &add, const Buffer &w, const Buffer &gt, const Vec &y, uint32_t len, uint32_t groups,
                      bool half = false);
     void record_delta_net(Pass &pass, Layer &l);
     void record_attention(Pass &pass, Layer &l);
     void record_ffn(Pass &pass, Layer &l);
+    // record_ffn without its norm: from act_.h into act_.a. `stages`: the products (1), the
+    // activation (2) and the down projection (4), for a caller that records other steps between
+    // them. `split`: a single token's gate and up product in column segments with the activation
+    // as a step of its own, instead of one kernel that does both.
+    void record_swiglu(Pass &pass, Layer &l, uint32_t stages = 7, bool split = false);
     void record_output(Pass &pass, bool no_logits);
     void record_inkling(Program &p, uint32_t N, bool all_logits, uint32_t attn_subs);
+    void record_qwen4(Program &p, uint32_t N, bool all_logits, uint32_t attn_subs, bool no_logits, bool dense, bool wide, int far);
+    // One layer of a Qwen 4 pass on the streams `res` (il = n_layer: the prediction block's).
+    void q4_layer(Pass &pass, int il, const Buffer &res, bool &normed, const Q4Mix *after);
+    void run_draft(int32_t next, int which);
+    void q4_mtp_input(Pass &pass);   // the prediction block's streams from the tokens' embeddings and the trunk's streams one position back
+    uint32_t prep_batch(const int32_t *tokens, int n, uint32_t pos0);   // a batch's host inputs; returns its attention sub-batches
+    void q4_guess_replay(Program &p, int kept);   // the n-gram history again for the kept tokens of a guess
+    void q4_mix(Pass &pass, const Buffer &res, uint32_t T, const Q4Mix &m, const Vec &out, bool halves, bool normed);
+    bool q4_dense(uint32_t pos0, int n) const;   // whether a Qwen 4 batch at that position chooses no blocks (its pass then leaves the choosing out)
+    int q4_far(uint32_t pos0, int n) const;   // how far it sees, for the choice of blocks (see Pass::far)
+    bool q4_wide(uint32_t pos0, int n) const;   // whether its tiles of queries would attend to most of the context between them (see Pass::wide)
+    void q4_fill(const int32_t *tokens, int n, uint32_t pos0);   // a Qwen 4 batch's host inputs (eval_batch)
     // The parts of an Inkling pass (gpu_inkling.cpp).
     struct InkPass;
     void ink_half(InkPass &ctx, const Vec &y);
@@ -245,14 +371,33 @@ class GpuModel {
     void ink_layer(InkPass &ctx, int slot, int ip, std::vector<Buffer> &blocks, const Buffer &block_store, const Buffer *messages);
     void eval_batch(const int32_t *tokens, int n, bool all_logits = false, bool no_logits = false);   // no_logits: more of the prompt follows
     Buffer logits_all_, logits_all_host_;   // [token][vocabulary], for eval_guess
+    // top_blocks: the blocks' maxima as keys [token][blocks], the chosen blocks [token][1 + k],
+    // their logits [token][k][64]; on the host the logits, then the blocks. logits_stale_: the
+    // last pass sent blocks, logits_ is not the last token's, whose logits are logits_at_ on the
+    // card and whose view is the view_at_-th of the pass.
+    static constexpr int k_top_cap = 64;
+    int top_k_ = 0, view_at_ = 0;
+    bool logits_stale_ = false;
+    Buffer top_keys_, top_blk_, top_val_, top_host_, logits_at_, top_rows_;
+    bool top_active() const { return top_k_ > 0; }
+    void record_top(Program &p, const Buffer &logits, uint32_t N, uint32_t stride);
+    LogitView top_view(int at) const;
+    void eval_run(const int32_t *tokens, int n);
     Buffer shadow_;   // GPU copy of the linear-attention state, to take a guess back
     std::unique_ptr<Program> shadow_save_, shadow_load_;
+    bool mtp_ = false;   // Qwen 4: the prediction block is loaded and runs with every pass
+    int mtp_auto_ = 0, n_ctx_req_ = 0;   // k_mtp_auto: 1 loaded, 2 left out; the context that was asked for (0: what fits)
+    uint64_t mtp_fit_ = 0;   // k_mtp_auto: the context that fits (or would fit) beside the block
+    bool coarse_ = false;   // while recording: single-token products of Q5_K and Q6_K matrices read the high bits only
+    std::unique_ptr<Program> drafts_[6];   // draft(): the block alone for one token, without and with the choice of blocks
+    Buffer draft_logits_, draft_logits_host_, draft_cand_, draft_exact_, draft_top_host_;
     std::map<int, std::unique_ptr<Program>> replays_;   // by number of tokens: the state update again, for the kept tokens of a guess
     Program &guess_replay(int kept);
     struct Seq {
         bool live = false;
         int len = 0;
         std::vector<uint32_t> pages;
+        std::vector<int32_t> toks;   // Qwen 4: the tokens, for the n-gram embedding
     };
     void take_pages(uint32_t pos0, uint32_t n);
     void release_pages(Seq &s, size_t keep);
@@ -263,12 +408,14 @@ class GpuModel {
     void write_regions(const Buffer &b, const Regions &r, const uint8_t *data);
     Regions key_regions(const Seq &s, int n) const;
     Regions value_regions(const Seq &s, int n) const;
+    Regions row_regions(const Seq &s, int n, uint64_t row) const;   // a cache with `row` bytes per position, page after page
 
     Device &dev_;
     const GGUF &g_;
     ModelDesc d_;
     int n_ctx_;
     bool force_fp16_ = false, kv8_ = false;
+    bool half_native_ = false;   // F16 and BF16 matrices in the layout of the quantised formats (pack_format_half), so that they get those kernels
     std::vector<Layer> layers_;
     Buffer output_norm_;
     Matrix output_;
@@ -276,6 +423,8 @@ class GpuModel {
     std::vector<Seq> seqs_;
     int active_ = 0;
     uint32_t page_ = 1024, page_shift_ = 10;   // cache positions per page
+    uint32_t card_pages_ = UINT32_MAX;   // pages below this are on the card, the others in system memory
+    bool tiered_ = false;   // the cache buffers are split that way (not only counted so, GFX_CARD_PAGES)
     std::vector<uint32_t> page_ref_, free_pages_;   // sequences using each page; unused pages
     Buffer pt_;   // page table of the selected sequence, read by the attention kernels
     Buffer snap_, xfer_;   // host copies: linear-attention state; transfers
@@ -284,7 +433,13 @@ class GpuModel {
     float ink_tau_alpha_ = 0, ink_tau_floor_ = 1, ink_softcap_ = 0;
     std::vector<std::pair<uint32_t, Buffer>> tables_;   // codebooks, by tensor type
     uint32_t stride_ = 0, kv_words_ = 0;   // cache plane stride (positions, padded) and words per head per position
+    // A single query's scores in so many segments of a head's dimensions (attn_score1_p), the
+    // segments after the first in score_parts_buf_; the softmax adds them (attn_soft_p). 1: whole.
+    uint32_t score_parts_ = 1;
+    Buffer score_parts_buf_;
+    uint32_t key_shift_ = 0;   // the key cache interleaves 2^key_shift_ planes (key_cache.glsl); set before init_context
     std::vector<std::pair<Buffer, Buffer>> caches_;   // paged key / value caches, one pair per layer that attends to everything
+    std::vector<std::pair<Buffer, uint64_t>> row_caches_;   // other paged caches, a row of the given bytes per position (Qwen 4's indexer keys)
     std::vector<Buffer> state_bufs_;   // everything else that depends on the tokens processed (cleared by reset)
     // Activations for up to batch_cap_ tokens (one vector per token, consecutive).
     struct Act {
@@ -307,9 +462,10 @@ class GpuModel {
     bool wmma_emu_ = false;   // testing: run that path with the matrix calls emulated
     std::vector<uint32_t> wmma_ok_;   // tensor types whose kernel passed the on-device check
     std::string wmma_report_;
-    std::map<int, std::unique_ptr<Program>> programs_;   // by number of tokens (plus k_all_logits for the variant with every token's logits)
-    static constexpr int k_no_logits = 1 << 19, k_all_logits = 1 << 20, k_attn_subs = 1 << 21,
-                         k_guess_max = 16;   // k_attn_subs: times the number of attention sub-batches
+    std::map<int64_t, std::unique_ptr<Program>> programs_;   // by number of tokens (plus k_all_logits for the variant with every token's logits)
+    static constexpr int k_top = 1 << 16, k_wide = 1 << 17, k_dense = 1 << 18, k_no_logits = 1 << 19, k_all_logits = 1 << 20, k_far = 1 << 21,
+                         k_attn_subs = 1 << 24,
+                         k_guess_max = 16;   // k_far: times q4_far's 0 to 4; k_attn_subs: times the number of attention sub-batches
     std::vector<float> logits_;
     uint64_t weight_bytes_ = 0, state_bytes_ = 0;
     uint64_t cache_bytes_ = 0;   // the paged caches, all layers

@@ -19,6 +19,7 @@
 #include "core/chat.h"
 #include "core/gguf.h"
 #include "core/inkling.h"
+#include "core/qwen4.h"
 #include "core/lookup.h"
 #include "core/model.h"
 #include "core/quant.h"
@@ -42,19 +43,25 @@ using namespace gfx;
 int cmd_run(int argc, char **argv) {
     if (argc < 1) {
         fprintf(stderr,
-                "usage: gfxi run <model.gguf> -p <prompt | @file> [-n tokens] [--chat [--system S] [--no-think]] [--temp T] [--top-k K] [--top-p P]\n"
-                "                [--seed S] [--ctx N|max] [--reserve GiB] [--threads N] [--device gpu|cpu|<name>] [--kv8] [--batch N] [--logits out.f32]\n"
+                "usage: gfxi run <model.gguf> -p <prompt | @file> [-n tokens] [--chat [--system S] [--no-think] [--effort xhigh|high|low|off]]\n"
+                "                [--temp T] [--top-k K] [--top-p P] [--seed S] [--ctx N|max] [--reserve GiB] [--threads N]\n"
+                "                [--device gpu|cpu|<name>] [--kv8] [--batch N] [--logits out.f32]\n"
                 "                [--save-state file] [--load-state file]   keep / reuse a processed prompt\n"
                 "                [--lookup N]   guess the next tokens where the last N repeat something in the context (GPU; same output, faster on copied "
-                "text)\n");
+                "text)\n"
+                "                [--mtp | --no-mtp]  Qwen 4: guess the token after the next with the model's own prediction block (GPU; faster).\n"
+                "                               Default: on where the context still fits beside the block (0.55 GiB)\n"
+                "                [--near X]     report tokens whose two largest logits are closer than X\n");
         return 2;
     }
-    std::string prompt, logits_path, save_path, load_path, system_prompt, device = "gpu";
+    std::string prompt, logits_path, save_path, load_path, system_prompt, effort, device = "gpu";
     bool think = true;
     int n_predict = 64, n_ctx = 0, threads = (int)std::thread::hardware_concurrency();
+    float near = 0;
     bool chat = false, kv8 = false, ctx_max = false;
     double reserve_gib = 0.25;
     int batch = 0, lookup_n = 0;
+    int mtp = GpuModel::k_mtp_auto;   // guesses from the model's own multi-token-prediction block (Qwen 4): where the memory allows, unless told
     SamplerParams sp;
     sp.temperature = 0;
     for (int i = 1; i < argc; i++) {
@@ -68,7 +75,11 @@ int cmd_run(int argc, char **argv) {
         else if (a == "--chat") chat = true;
         else if (a == "--system") system_prompt = read_arg_text(next());
         else if (a == "--no-think") think = false;
-        else if (a == "--temp") sp.temperature = (float)atof(next());
+        else if (a == "--effort") {
+            effort = next();
+            check_effort(effort);
+            think = effort != "off";
+        } else if (a == "--temp") sp.temperature = (float)atof(next());
         else if (a == "--top-k") sp.top_k = atoi(next());
         else if (a == "--top-p") sp.top_p = (float)atof(next());
         else if (a == "--seed") sp.seed = strtoull(next(), nullptr, 10);
@@ -85,17 +96,24 @@ int cmd_run(int argc, char **argv) {
         else if (a == "--save-state") save_path = next();
         else if (a == "--load-state") load_path = next();
         else if (a == "--lookup") lookup_n = atoi(next());
+        else if (a == "--near") near = (float)atof(next());   // report tokens whose two largest logits are closer than this
+        else if (a == "--mtp") mtp = GpuModel::k_mtp_on;
+        else if (a == "--no-mtp") mtp = GpuModel::k_mtp_off;
         else throw std::runtime_error("unknown option " + a);
     }
     if ((!save_path.empty() || !load_path.empty()) && device == "cpu") throw std::runtime_error("saved contexts need the GPU path");
     GGUF g;
     g.open(argv[0]);
-    const bool inkling = is_inkling(g);
+    const bool inkling = is_inkling(g), qwen4 = is_qwen4(g);
     ModelDesc desc;
     InklingDesc idesc;
+    Qwen4Desc qdesc;
     if (inkling) {
         idesc = describe_inkling(g);
         desc.name = idesc.name;
+    } else if (qwen4) {
+        qdesc = describe_qwen4(g);
+        desc.name = qdesc.name;
     } else desc = describe_model(g);
     Tokenizer tok(g);
     if (chat && inkling) {
@@ -106,7 +124,7 @@ int cmd_run(int argc, char **argv) {
     } else if (chat) {
         ChatFormat cf = detect_chat_format(g);
         if (!cf.supported) throw std::runtime_error("this model's chat template (" + cf.name + ") is not supported; pass the full prompt with -p instead");
-        prompt = (system_prompt.empty() ? "" : cf.message("system", system_prompt)) + cf.message("user", prompt) + cf.reply_start(think);
+        prompt = cf.start(system_prompt, think, effort) + cf.message("user", prompt) + cf.reply_start(think);
     }
     // When continuing a saved context the prompt is appended to it, so no start-of-text token.
     std::vector<int32_t> ids = tok.encode(prompt, load_path.empty(), true);
@@ -115,10 +133,16 @@ int cmd_run(int argc, char **argv) {
     if (n_ctx <= 0) n_ctx = (int)ids.size() + n_predict + 1;
     std::unique_ptr<RefModel> ref;
     std::unique_ptr<InklingRef> iref;
+    std::unique_ptr<Qwen4Ref> qref;
     std::unique_ptr<Device> dev;
     std::unique_ptr<GpuModel> gpu;
     std::function<const std::vector<float> &(const int32_t *, int)> eval;
-    if (inkling && device == "cpu") {
+    if (qwen4 && device == "cpu") {
+        fprintf(stderr, "[reference CPU path] %s: %d layers (%d attention), %d residual streams, %d of %d experts per token, %d prompt tokens\n",
+                qdesc.name.c_str(), qdesc.n_layer, qdesc.n_attn_layers(), qdesc.n_stream, qdesc.n_expert_used, qdesc.n_expert, (int)ids.size());
+        qref = std::make_unique<Qwen4Ref>(g, qdesc, n_ctx, threads);
+        eval = [&](const int32_t *t, int n) -> const std::vector<float> & { return qref->eval(t, n); };
+    } else if (inkling && device == "cpu") {
         fprintf(stderr, "[reference CPU path] %s: %d layers in %d cache slots (%d attend to everything), %d of %d experts per token, %d prompt tokens\n",
                 idesc.name.c_str(), idesc.n_layer, idesc.n_slots(), idesc.n_full_slots(), idesc.n_expert_used, idesc.n_expert, (int)ids.size());
         iref = std::make_unique<InklingRef>(g, idesc, n_ctx, threads);
@@ -131,7 +155,12 @@ int cmd_run(int argc, char **argv) {
     } else {
         dev = std::make_unique<Device>(device == "gpu" ? "" : device);
         fprintf(stderr, "[%s] loading %s ...\n", dev->caps().name.c_str(), desc.name.c_str());
-        gpu = make_engine(*dev, g, ctx_max ? 0 : n_ctx, kv8, reserve_gib, batch);
+        gpu = make_engine(*dev, g, ctx_max ? 0 : n_ctx, kv8, reserve_gib, batch, true, mtp);
+        if (mtp == GpuModel::k_mtp_on && !gpu->has_draft()) fprintf(stderr, "[--mtp: this model has no multi-token-prediction block]\n");
+        if (!gpu->draft_note().empty()) fprintf(stderr, "[%s]\n", gpu->draft_note().c_str());
+        if (gpu->card_ctx() < gpu->n_ctx())
+            fprintf(stderr, "[of the context, the caches of %d tokens are on the card (the newest) and of %d in system memory: slower the deeper]\n",
+                    gpu->card_ctx(), gpu->n_ctx() - gpu->card_ctx());
         if (dev->caps().coop_matrix)
             fprintf(stderr, "[matrix instructions verified for: %s]\n", gpu->wmma_report().empty() ? "(disabled)" : gpu->wmma_report().c_str());
         if ((int)ids.size() >= gpu->n_ctx())
@@ -142,6 +171,18 @@ int cmd_run(int argc, char **argv) {
         eval = [&](const int32_t *t, int n) -> const std::vector<float> & { return gpu->eval(t, n); };
     }
     Sampler sampler(sp);
+    // The logits as the sampler reads them: from the card only the blocks that hold its candidates
+    // (two for --near's second largest), where the engine can send those.
+    const std::vector<float> *cpu_logits = nullptr;
+    auto eval_view = [&](const int32_t *t, int n) -> LogitView {
+        if (gpu) return gpu->eval_view(t, n);
+        cpu_logits = &eval(t, n);
+        return {(int)cpu_logits->size(), cpu_logits->data()};
+    };
+    if (gpu) {
+        const int need = sampler.blocks_needed() == 0 ? 0 : std::max(sampler.blocks_needed(), near > 0 ? 2 : 1);
+        if (need > 0 && need <= gpu->top_max()) gpu->top_blocks(need);
+    }
     std::vector<int32_t> history;
     if (!load_path.empty()) {
         auto tl = std::chrono::steady_clock::now();
@@ -150,7 +191,7 @@ int cmd_run(int argc, char **argv) {
         if (gpu->n_past() + (int)ids.size() >= gpu->n_ctx()) throw std::runtime_error("the saved context plus the prompt does not fit the context");
     }
     auto t0 = std::chrono::steady_clock::now();
-    const std::vector<float> *logits = ids.empty() ? &gpu->logits() : &eval(ids.data(), (int)ids.size());
+    const LogitView first = ids.empty() ? gpu->view() : eval_view(ids.data(), (int)ids.size());
     auto t1 = std::chrono::steady_clock::now();
     if (!save_path.empty()) {
         history.insert(history.end(), ids.begin(), ids.end());
@@ -158,8 +199,9 @@ int cmd_run(int argc, char **argv) {
         fprintf(stderr, "[saved %d tokens of context to %s]\n", gpu->n_past(), save_path.c_str());
     }
     if (!logits_path.empty()) {
+        const std::vector<float> &all = gpu ? gpu->logits() : *cpu_logits;
         FILE *f = fopen(logits_path.c_str(), "wb");
-        if (!f || fwrite(logits->data(), 4, logits->size(), f) != logits->size()) throw std::runtime_error("cannot write " + logits_path);
+        if (!f || fwrite(all.data(), 4, all.size(), f) != all.size()) throw std::runtime_error("cannot write " + logits_path);
         fclose(f);
     }
     std::string pending;
@@ -181,9 +223,30 @@ int cmd_run(int argc, char **argv) {
         if (save_path.empty())
             for (int32_t t : ids) lookup.push(t);
     }
-    const int nv = (int)logits->size();
+    // The same with the model's own guess, where lookup has none: the prediction block's first
+    // choice for the token after the one just sampled, checked together with it.
+    const bool drafting = gpu && gpu->has_draft() && gpu->guess_max() > 1;
+    int n_drafts = 0, n_drafts_right = 0;
     int run_len = 4;   // tokens per guess: 4, then twice as many after every guess that held, up to what the engine takes
-    for (int32_t t = sampler.sample(logits->data(), nv); n_gen < n_predict && !tok.is_eog(t);) {
+    // --near: where a text can go another way. A pass of several tokens rounds differently from a
+    // pass of one, and of two logits this close either can be the larger.
+    int n_picked = 0;
+    auto pick = [&](const LogitView &lg) {
+        const int32_t t = sampler.sample(lg);
+        if (near > 0) {
+            const int32_t a = argmax(lg);
+            const float second = runner_up(lg, a);
+            float la = 0;
+            if (lg.all) la = lg.all[a];
+            else
+                for (int i = 0; i < lg.n_blocks; i++)
+                    if (lg.block[i] == a / k_logit_block) la = lg.value[i * k_logit_block + a % k_logit_block];
+            if (la - second < near) fprintf(stderr, "[near: token %d, the two largest logits %.4f and %.4f, %.1e apart]\n", n_picked, la, second, la - second);
+        }
+        n_picked++;
+        return t;
+    };
+    for (int32_t t = pick(first); n_gen < n_predict && !tok.is_eog(t);) {
         emit(t);
         if (n_gen >= n_predict) break;
         int32_t group[16] = {t};
@@ -197,12 +260,30 @@ int cmd_run(int argc, char **argv) {
                 }
             lookup.push(t);
         }
+        bool from_block = false;
+        if (n == 1 && drafting && n_gen + 1 <= n_predict && gpu->n_past() + 2 <= gpu->n_ctx()) {
+            group[1] = gpu->draft_top(t);
+            if (!tok.is_eog(group[1])) {
+                n = 2;
+                from_block = true;
+            }
+        }
         if (n == 1) {
-            t = sampler.sample(eval(&t, 1).data(), nv);
+            t = pick(eval_view(&t, 1));
             continue;
         }
         std::vector<int32_t> out;
-        const int kept = gpu->eval_guess(group, n, [&](const float *lg) { return sampler.sample(lg, nv); }, out);
+        const int kept = gpu->eval_guess(group, n, pick, out);
+        if (from_block) {
+            n_drafts++;
+            n_drafts_right += kept - 1;
+            if (kept > 1) {
+                emit(group[1]);
+                lookup.push(group[1]);
+            }
+            t = out[kept - 1];
+            continue;
+        }
         n_guesses++;
         n_guessed += n - 1;
         n_right += kept - 1;
@@ -215,6 +296,7 @@ int cmd_run(int argc, char **argv) {
         t = out[kept - 1];
     }
     if (guessing) fprintf(stderr, "[lookup: %d guesses of %d tokens in all, %d right]\n", n_guesses, n_guessed, n_right);
+    if (drafting) fprintf(stderr, "[mtp: %d guesses, %d right]\n", n_drafts, n_drafts_right);
     fwrite(pending.data(), 1, pending.size(), stdout);
     printf("\n");
     auto t2 = std::chrono::steady_clock::now();
@@ -227,7 +309,8 @@ int cmd_run(int argc, char **argv) {
 // Interactive chat: one line of input per turn, the context is kept between turns.
 int cmd_chat(int argc, char **argv) {
     if (argc < 1) {
-        fprintf(stderr, "usage: gfxi chat <model.gguf> [--system S] [--no-think] [-n max reply tokens] [--ctx N|max] [--reserve GiB] [--kv8]\n"
+        fprintf(stderr, "usage: gfxi chat <model.gguf> [--system S] [--no-think] [--effort xhigh|high|low|off] [-n max reply tokens]\n"
+                        "                 [--ctx N|max] [--reserve GiB] [--kv8]\n"
                         "                 [--temp T] [--top-k K] [--top-p P] [--seed S] [--batch N] [--device name]\n"
                         "                 [--load-state file]   start from a saved context (for example a long document)\n");
         return 2;
@@ -240,7 +323,7 @@ int cmd_chat(int argc, char **argv) {
     ChatFormat cf = detect_chat_format(g);
     if (!cf.supported && !inkling) throw std::runtime_error("this model's chat template (" + cf.name + ") is not supported");
     const ChatTemplate tmpl = ChatTemplate::detect(g);   // used to read Inkling's replies
-    std::string system_prompt, device, load_path;
+    std::string system_prompt, effort, device, load_path;
     bool think = true, kv8 = false, ctx_max = false;
     int n_reply = 2048, n_ctx = 8192, batch = 0;
     double reserve_gib = 0.25;
@@ -257,7 +340,11 @@ int cmd_chat(int argc, char **argv) {
         };
         if (a == "--system") system_prompt = read_arg_text(next());
         else if (a == "--no-think") think = false;
-        else if (a == "-n") n_reply = atoi(next());
+        else if (a == "--effort") {
+            effort = next();
+            check_effort(effort);
+            think = effort != "off";
+        } else if (a == "-n") n_reply = atoi(next());
         else if (a == "--ctx") {
             std::string v = next();
             if (v == "max") ctx_max = true;
@@ -282,6 +369,7 @@ int cmd_chat(int argc, char **argv) {
     if (dev.caps().coop_matrix)
         fprintf(stderr, "[matrix instructions verified for: %s]\n", gpu.wmma_report().empty() ? "(disabled)" : gpu.wmma_report().c_str());
     Sampler sampler(sp);
+    if (const int need = sampler.blocks_needed(); need > 0 && need <= gpu.top_max()) gpu.top_blocks(need);
     bool first = true;
     if (!load_path.empty()) {
         gpu.load_state(load_path);
@@ -310,7 +398,7 @@ int cmd_chat(int argc, char **argv) {
             text += "<|message_user|><|content_text|>" + line + "<|end_message|>";
         } else {
             text = reply_open ? cf.reply_end() : "";
-            if (first && !system_prompt.empty()) text += cf.message("system", system_prompt);
+            if (first) text += cf.start(system_prompt, think, effort);
             text += cf.message("user", line) + cf.reply_start(think);
         }
         std::vector<int32_t> ids = tok.encode(text, first && !inkling, true);
@@ -320,7 +408,7 @@ int cmd_chat(int argc, char **argv) {
             break;
         }
         auto t0 = std::chrono::steady_clock::now();
-        const std::vector<float> *logits = &gpu.eval(ids.data(), (int)ids.size());
+        LogitView logits = gpu.eval_view(ids.data(), (int)ids.size());
         double t_prompt = seconds_since(t0);
         std::string pending;
         int n_gen = 0;
@@ -340,7 +428,7 @@ int cmd_chat(int argc, char **argv) {
             fflush(stdout);
         };
         while (n_gen < n_reply && gpu.n_past() + 1 < gpu.n_ctx()) {
-            int32_t t = sampler.sample(logits->data(), (int)logits->size());
+            int32_t t = sampler.sample(logits);
             if (tok.is_eog(t)) break;
             if (inkling) {
                 parser.feed(tok.piece(t), events);
@@ -352,7 +440,7 @@ int cmd_chat(int argc, char **argv) {
                 fflush(stdout);
                 pending.erase(0, ok);
             }
-            logits = &gpu.eval(&t, 1);
+            logits = gpu.eval_view(&t, 1);
             n_gen++;
         }
         if (inkling) {
@@ -375,10 +463,12 @@ int cmd_serve(int argc, char **argv) {
     if (argc < 1) {
         fprintf(stderr, "usage: gfxi serve <model.gguf> [--host 127.0.0.1] [--port 8080] [--api-key KEY] [--model-id NAME]\n"
                         "                  [--ctx N|max] [--reserve GiB] [--kv8] [--batch N] [--device name]\n"
-                        "                  [--think auto|on|off] [--effort low|medium|high] [--drop-thinking]\n"
+                        "                  [--think auto|on|off] [--effort low|medium|high|xhigh] [--drop-thinking]\n"
                         "                  [--temp T] [--top-k K] [--top-p P] [--client-sampling]\n"
                         "                  [--conversations N] [--checkpoints N] [--prompt-cache DIR] [--log-prompts] [--dump-requests DIR]\n"
-                        "                  [--lookup N]   guess the next tokens where the last N repeat something in the context (default 4, 0: off)\n");
+                        "                  [--lookup N]   guess the next tokens where the last N repeat something in the context (default 4, 0: off)\n"
+                        "                  [--mtp | --no-mtp]  Qwen 4: where lookup has no guess, the model's own prediction block gives one (faster).\n"
+                        "                                 Default: on where at least 40,960 tokens of context are left beside the block\n");
         return 2;
     }
     ServerOptions so;
@@ -386,7 +476,7 @@ int cmd_serve(int argc, char **argv) {
     so.sampling.top_k = 20;
     so.sampling.top_p = 0.95f;
     std::string device;
-    int n_ctx = 0, batch = 0;
+    int n_ctx = 0, batch = 0, mtp = GpuModel::k_mtp_auto;
     bool kv8 = false;
     double reserve_gib = 0.25;
     for (int i = 1; i < argc; i++) {
@@ -411,7 +501,8 @@ int cmd_serve(int argc, char **argv) {
             if (so.think != "auto" && so.think != "on" && so.think != "off") throw std::runtime_error("--think takes auto, on or off");
         } else if (a == "--effort") {
             so.effort = next();
-            if (so.effort != "low" && so.effort != "medium" && so.effort != "high") throw std::runtime_error("--effort takes low, medium or high");
+            if (so.effort != "low" && so.effort != "medium" && so.effort != "high" && so.effort != "xhigh")
+                throw std::runtime_error("--effort takes low, medium, high or xhigh");
         } else if (a == "--drop-thinking") so.keep_thinking = false;
         else if (a == "--temp") so.sampling.temperature = (float)atof(next());
         else if (a == "--top-k") so.sampling.top_k = atoi(next());
@@ -424,6 +515,8 @@ int cmd_serve(int argc, char **argv) {
         else if (a == "--prompt-cache") so.cache.store_dir = next();
         else if (a == "--prompt-cache-min") so.cache.store_min_tokens = std::max(1, atoi(next()));
         else if (a == "--lookup") so.lookup = std::max(0, atoi(next()));
+        else if (a == "--mtp") mtp = GpuModel::k_mtp_on;
+        else if (a == "--no-mtp") mtp = GpuModel::k_mtp_off;
         else throw std::runtime_error("unknown option " + a);
     }
     GGUF g;
@@ -440,12 +533,18 @@ int cmd_serve(int argc, char **argv) {
     }
     Device dev(device);
     fprintf(stderr, "[%s] loading %s ...\n", dev.caps().name.c_str(), model_name.c_str());
-    std::unique_ptr<GpuModel> engine = make_engine(dev, g, n_ctx, kv8, reserve_gib, batch);
+    std::unique_ptr<GpuModel> engine = make_engine(dev, g, n_ctx, kv8, reserve_gib, batch, true, mtp);
+    so.mtp = engine->has_draft();
     GpuModel &gpu = *engine;
     if (dev.caps().coop_matrix)
         fprintf(stderr, "[matrix instructions verified for: %s]\n", gpu.wmma_report().empty() ? "(disabled)" : gpu.wmma_report().c_str());
     fprintf(stderr, "[%s] weights %.2f GiB, context %d tokens in %d pages (%s cache, %.2f GiB)\n", dev.caps().name.c_str(), gpu.weight_bytes() / 1073741824.0,
             gpu.n_ctx(), gpu.pages_total(), kv8 ? "8-bit" : "half-precision", gpu.state_bytes() / 1073741824.0);
+    if (!gpu.draft_note().empty()) fprintf(stderr, "[%s]\n", gpu.draft_note().c_str());
+    if (gpu.card_ctx() < gpu.n_ctx())
+        fprintf(stderr,
+                "[of the context, the caches of %d tokens are on the card (the newest of a conversation) and of %d in system memory: slower the deeper]\n",
+                gpu.card_ctx(), gpu.n_ctx() - gpu.card_ctx());
     fprintf(stderr, "[chat format: %s]\n", tmpl.describe().c_str());
     if (gpu.has_recurrent_state())
         fprintf(

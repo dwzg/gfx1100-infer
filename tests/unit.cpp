@@ -1,14 +1,18 @@
 // Unit tests of the parts that need neither a model nor a GPU: the JSON value, the lookup of
 // guesses, and the weight decoders' block sizes. Run by CTest (`ctest --test-dir build`).
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <random>
 #include <stdexcept>
 #include <string>
 #include <vector>
 
+#include "core/chat.h"
 #include "core/env.h"
 #include "core/json.h"
 #include "core/lookup.h"
+#include "core/sampler.h"
 #include "core/gguf.h"
 
 using namespace gfx;
@@ -56,6 +60,11 @@ void test_json() {
     quoted.clear();
     json_quote(quoted, "bad \xFF byte");   // not UTF-8: replaced, and still a valid document
     CHECK(Json::parse(quoted).str() == "bad \xEF\xBF\xBD byte");
+    // The parser replaces such bytes as well: two names that differ in them only are one member,
+    // as they would be once written (found by fuzz_json).
+    CHECK(Json::parse("\"\xFF \xC3\xA9 \xE2\x82\"").str() == "\xEF\xBF\xBD \xC3\xA9 \xEF\xBF\xBD\xEF\xBF\xBD");
+    const Json same = Json::parse("{\"\xFF\":6,\"\xB6\":7}");
+    CHECK(same.members().size() == 1 && same.dump() == Json::parse(same.dump()).dump());
 
     // Building.
     Json o = Json::object();
@@ -126,9 +135,101 @@ void test_quant_types() {
     CHECK(type_info(9999) == nullptr);
 }
 
+// The chat format is told from the template's text. Qwen 3.8's and Qwen 4's templates both speak
+// of a "Reasoning effort": the first as sentences inside its system message, the second as a
+// system turn of its own with the level as a variable, and only the second is the Qwen 4 format.
+void test_chat_format() {
+    auto detect = [](const std::string &tmpl) { return detect_chat_format(tmpl); };
+    const ChatFormat q38 = detect("{%- if enable_thinking %}{%- set reasoning_instructions = 'Reasoning effort is set to xhigh. Please think carefully.' %}"
+                                  "{%- endif %}{{- '<|im_start|>assistant\\n' }}{{- '<think>\\n' }}");
+    CHECK(q38.supported && q38.name == "chatml" && q38.think_tag && !q38.effort);
+    CHECK(q38.start("", false).empty() && q38.start("S", true) == "<|im_start|>system\nS<|im_end|>\n");
+    CHECK(q38.reply_start(true) == "<|im_start|>assistant\n<think>\n" && q38.reply_start(false) == "<|im_start|>assistant\n<think>\n\n</think>\n\n");
+    const ChatFormat q4 =
+        detect("{{- '<|im_start|>system\\n' + 'Reasoning effort is set to ' + effort + '.' -}}{{- '<|im_start|>assistant\\n' -}}{{- '<think>' -}}");
+    CHECK(q4.supported && q4.name == "qwen4" && q4.effort);
+    CHECK(q4.start("", false) == "<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n");
+    CHECK(q4.start("", true, "low") == "<|im_start|>system\nReasoning effort is set to low.<|im_end|>\n");
+    CHECK(q4.reply_start(true) == "<|im_start|>assistant\n<think>" && q4.reply_start(false) == "<|im_start|>assistant\n<think></think>");
+    CHECK(!detect("{{ bos_token }}{% for m in messages %}[INST]{% endfor %}").supported);
+}
+
 }  // namespace
 
+// The sampler finds its candidates through the largest logit of every block of 64: against the
+// plain way (sort the whole vocabulary), and the most likely token against std::max_element,
+// with equal logits among the largest.
+static void test_sampler() {
+    const int n = 5000;
+    uint64_t state = 12345;
+    auto rnd = [&] {
+        state = state * 6364136223846793005ull + 1442695040888963407ull;
+        return (uint32_t)(state >> 33);
+    };
+    for (int round = 0; round < 200; round++) {
+        std::vector<float> l(n);
+        for (auto &v : l) v = (float)(rnd() % 20000) / 1000.0f - 10.0f;
+        for (int i = 0; i < 12; i++) l[rnd() % n] = 11.0f + (float)(rnd() % 4);   // equal ones at the top
+        CHECK(gfx::argmax(l.data(), n) == (int32_t)(std::max_element(l.begin(), l.end()) - l.begin()));
+        gfx::SamplerParams p;
+        p.temperature = 0.8f;
+        p.top_k = 1 + (int)(rnd() % 12);
+        p.top_p = round % 2 ? 0.9f : 1.0f;
+        p.seed = round;
+        // the plain way, with the same order among equal logits (the lower token first)
+        std::vector<std::pair<float, int32_t>> c(n);
+        for (int i = 0; i < n; i++) c[i] = {l[i], i};
+        std::sort(c.begin(), c.end(), [](const auto &a, const auto &b) { return a.first > b.first || (a.first == b.first && a.second < b.second); });
+        c.resize(p.top_k);
+        const float mx = c[0].first;
+        double sum = 0;
+        for (auto &e : c) sum += e.first = std::exp((e.first - mx) / p.temperature);
+        if (p.top_p < 1.0f) {
+            double acc = 0;
+            size_t cut = c.size();
+            for (size_t i = 0; i < c.size(); i++)
+                if ((acc += c[i].first / sum) >= p.top_p) {
+                    cut = i + 1;
+                    break;
+                }
+            c.resize(cut);
+            sum = 0;
+            for (auto &e : c) sum += e.first;
+        }
+        std::mt19937_64 rng(p.seed);
+        const double r = std::uniform_real_distribution<double>(0.0, sum)(rng);
+        double acc = 0;
+        int32_t want = c.back().second;
+        for (auto &e : c)
+            if (r < (acc += e.first)) {
+                want = e.second;
+                break;
+            }
+        CHECK(gfx::Sampler(p).sample(l.data(), n) == want);
+        // The same from the blocks of 64 that hold the largest logits, as the card sends them:
+        // as many blocks as candidates, or more; the largest and the second largest from two.
+        if (round % 5 == 0) l[n - 1 - rnd() % 8] = 20.0f;   // the largest in the last, short block
+        std::vector<int32_t> blk;
+        std::vector<float> val;
+        for (int extra = 0; extra < 3; extra++) {
+            gfx::top_blocks(l.data(), n, p.top_k + 3 * extra, blk, val);
+            const gfx::LogitView v{n, nullptr, (int)blk.size(), blk.data(), val.data()};
+            CHECK(gfx::Sampler(p).sample(v) == gfx::Sampler(p).sample(l.data(), n));
+            CHECK(gfx::argmax(v) == gfx::argmax(l.data(), n));
+        }
+        gfx::top_blocks(l.data(), n, 2, blk, val);
+        const gfx::LogitView two{n, nullptr, (int)blk.size(), blk.data(), val.data()}, all{n, l.data()};
+        const int32_t a = gfx::argmax(two);
+        CHECK(a == gfx::argmax(all) && gfx::runner_up(two, a) == gfx::runner_up(all, a));
+        gfx::SamplerParams greedy;
+        greedy.temperature = 0;
+        CHECK(gfx::Sampler(greedy).sample(two) == a && gfx::Sampler(greedy).blocks_needed() == 1 && gfx::Sampler(p).blocks_needed() == p.top_k);
+    }
+}
+
 int main() {
+    test_sampler();
+    test_chat_format();
     test_json();
     test_lookup();
     test_env();

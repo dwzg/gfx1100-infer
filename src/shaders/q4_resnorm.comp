@@ -1,0 +1,140 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+// Qwen 4: a block's output added back to a residual stream, and the stream normalised for the
+// mixer that follows, in one step (q4_combine.comp, then norm2.comp: two steps that every block
+// of every layer waited for in turn). One workgroup per (token, stream):
+//   x[s] += inj[s] * out;   y = x[s] / sqrt(mean(x[s]^2) + eps) * w[s]
+// with y's sums over blocks of 16 and (flags 1) its half-precision copy, the streams of a token
+// one row. `out` is the sum of the `segs` partial results in a (a product whose columns were
+// split), or for a mixture of experts (flags 2) the experts' results weighted by the router,
+// their rows by (token, slot) or (flags 16) by the place qof gives, plus (flags 4) the shared
+// expert's result in a, scaled (flags 8) by sigmoid(wg . h).
+// A lane takes one block of 16 elements, as in norm2.comp.
+// EL4 is the kernel for a single token and small batches, whose step this is 78 times a token and
+// waited for each time: a lane takes four elements, and loads everything it will need at once.
+// (With the sums as loops of `segs` and `used` rounds, each round's load was waited for before the
+// next was sent: 10 partial results, or 8 and 8 experts, 4.7 us a step.) At most 16 partial
+// results and 8 experts, and without the half-precision copy.
+#include "common.glsl"
+layout(local_size_x = 512) in;
+layout(binding = 0) buffer BX { vec4 x[]; };                  // the streams, [token][hc][n]
+layout(binding = 1) readonly buffer BA { vec4 a[]; };         // [segment][token][n]
+layout(binding = 2) readonly buffer BW { vec4 w[]; };         // norm weights, [hc][n]
+layout(binding = 3) writeonly buffer BY { vec4 y[]; };
+layout(binding = 4) writeonly buffer BYS { float ys[]; };
+layout(binding = 5) writeonly buffer BYH { uvec4 yh[]; };
+layout(binding = 6) readonly buffer BI { float inj[]; };      // [token][hc]
+layout(binding = 7) readonly buffer BD { vec4 dn[]; };        // the experts' results, [row][n]
+layout(binding = 8) readonly buffer BWT { float wts[]; };     // [token][used]
+layout(binding = 9) readonly buffer BQ { uint qof[]; };       // [token][used]
+layout(binding = 10) readonly buffer BH { vec4 h[]; };        // the block's input, [token][n]
+layout(binding = 11) readonly buffer BG { vec4 wg[]; };       // [n]
+layout(push_constant) uniform PC { uint n; uint segs; uint seg_stride; float eps; uint flags; uint hc; uint used; } pc;
+#include "half.glsl"
+shared float part[512];
+
+#ifdef EL4
+#extension GL_KHR_shader_subgroup_clustered : require
+#define MAXSEG 16u
+#define MAXU 8u
+void main() {
+    uint g = gl_WorkGroupID.x, t = g / pc.hc, lid = gl_LocalInvocationID.x, b = 4u * lid, base = g * pc.n, xi = (base + b) >> 2, ti = (t * pc.n + b) >> 2;
+    bool on = b < pc.n;
+    uint bq = on ? b : 0u;   // lanes beyond the stream load its first elements and write nothing
+    xi = (base + bq) >> 2; ti = (t * pc.n + bq) >> 2;
+    bool parts = (pc.flags & 2u) == 0u || (pc.flags & 4u) != 0u, exps = (pc.flags & 2u) != 0u, gated = (pc.flags & 8u) != 0u;
+    // every load first
+    vec4 as[MAXSEG], ds[MAXU];
+    float wt[MAXU];
+    if (parts)
+        for (uint s = 0u; s < MAXSEG; s++) as[s] = a[((s < pc.segs ? s : 0u) * pc.seg_stride + t * pc.n + bq) >> 2];
+    if (exps)
+        for (uint u = 0u; u < MAXU; u++) {
+            uint pr = t * pc.used + (u < pc.used ? u : 0u), row = (pc.flags & 16u) != 0u ? qof[pr] : pr;
+            ds[u] = dn[(row * pc.n + bq) >> 2];
+            wt[u] = u < pc.used ? wts[pr] : 0.0;
+        }
+    vec4 gw = vec4(0.0), gh = vec4(0.0);
+    if (gated) { gw = wg[bq >> 2]; gh = h[ti]; }
+    vec4 x0 = x[xi], w0 = w[((g % pc.hc) * pc.n + bq) >> 2];
+    float kk = inj[g];
+    vec4 o = vec4(0.0);
+    if (parts)
+        for (uint s = 0u; s < MAXSEG; s++) if (s < pc.segs) o += as[s];
+    if (gated) {
+        float d = subgroupAdd(on ? dot(gw, gh) : 0.0);
+        if (gl_SubgroupInvocationID == 0u) part[gl_SubgroupID] = d;
+        barrier();
+        float all = 0.0;
+        for (uint s = 0u; s < gl_NumSubgroups; s++) all += part[s];
+        o *= sigmoid(all);
+        barrier();
+    }
+    if (exps)
+        for (uint u = 0u; u < MAXU; u++) o += wt[u] * ds[u];
+    vec4 v = on ? x0 + kk * o : vec4(0.0);
+    if (on) x[xi] = v;
+    float tot = subgroupAdd(dot(v, v));
+    if (gl_SubgroupInvocationID == 0u) part[gl_SubgroupID] = tot;
+    barrier();
+    float all = 0.0;
+    for (uint s = 0u; s < gl_NumSubgroups; s++) all += part[s];
+    v *= inversesqrt(all / float(pc.n) + pc.eps) * w0;
+    float bs = subgroupClusteredAdd(v.x + v.y + v.z + v.w, 4u);
+    if (on) {
+        y[xi] = v;
+        if ((lid & 3u) == 0u) ys[(base + b) >> 4] = bs;
+    }
+}
+#else
+void main() {
+    uint g = gl_WorkGroupID.x, t = g / pc.hc, b = 16u * gl_LocalInvocationID.x, base = g * pc.n, xi = (base + b) >> 2, ti = (t * pc.n + b) >> 2;
+    bool on = b < pc.n;
+    vec4 o0 = vec4(0.0), o1 = vec4(0.0), o2 = vec4(0.0), o3 = vec4(0.0);
+    if (on && ((pc.flags & 2u) == 0u || (pc.flags & 4u) != 0u))
+        for (uint s = 0u; s < pc.segs; s++) {
+            uint ai = (s * pc.seg_stride + t * pc.n + b) >> 2;
+            o0 += a[ai]; o1 += a[ai + 1u]; o2 += a[ai + 2u]; o3 += a[ai + 3u];
+        }
+    if ((pc.flags & 8u) != 0u) {
+        float d = 0.0;
+        if (on) d = dot(wg[b >> 2], h[ti]) + dot(wg[(b >> 2) + 1u], h[ti + 1u]) + dot(wg[(b >> 2) + 2u], h[ti + 2u]) + dot(wg[(b >> 2) + 3u], h[ti + 3u]);
+        d = subgroupAdd(d);
+        if (gl_SubgroupInvocationID == 0u) part[gl_SubgroupID] = d;
+        barrier();
+        float all = 0.0;
+        for (uint s = 0u; s < gl_NumSubgroups; s++) all += part[s];
+        float gate = sigmoid(all);
+        barrier();
+        o0 *= gate; o1 *= gate; o2 *= gate; o3 *= gate;
+    }
+    if (on && (pc.flags & 2u) != 0u)
+        for (uint u = 0u; u < pc.used; u++) {
+            uint pr = t * pc.used + u, row = (pc.flags & 16u) != 0u ? qof[pr] : pr, di = (row * pc.n + b) >> 2;
+            float wt = wts[pr];
+            o0 += wt * dn[di]; o1 += wt * dn[di + 1u]; o2 += wt * dn[di + 2u]; o3 += wt * dn[di + 3u];
+        }
+    vec4 v0 = vec4(0.0), v1 = vec4(0.0), v2 = vec4(0.0), v3 = vec4(0.0);
+    if (on) {
+        float k = inj[g];
+        v0 = x[xi] + k * o0; v1 = x[xi + 1u] + k * o1; v2 = x[xi + 2u] + k * o2; v3 = x[xi + 3u] + k * o3;
+        x[xi] = v0; x[xi + 1u] = v1; x[xi + 2u] = v2; x[xi + 3u] = v3;
+    }
+    float tot = subgroupAdd(dot(v0, v0) + dot(v1, v1) + dot(v2, v2) + dot(v3, v3));
+    if (gl_SubgroupInvocationID == 0u) part[gl_SubgroupID] = tot;
+    barrier();
+    float all = 0.0;
+    for (uint s = 0u; s < gl_NumSubgroups; s++) all += part[s];
+    float scale = inversesqrt(all / float(pc.n) + pc.eps);
+    if (on) {
+        uint wi = ((g % pc.hc) * pc.n + b) >> 2;
+        v0 *= scale * w[wi]; v1 *= scale * w[wi + 1u]; v2 *= scale * w[wi + 2u]; v3 *= scale * w[wi + 3u];
+        y[xi] = v0; y[xi + 1u] = v1; y[xi + 2u] = v2; y[xi + 3u] = v3;
+        vec4 sm = v0 + v1 + v2 + v3;
+        ys[(base + b) >> 4] = sm.x + sm.y + sm.z + sm.w;
+        if ((pc.flags & 1u) != 0u) { uint hi = (base + b + t * H_PAD) >> 3; yh[hi] = uvec4(halves(v0), halves(v1)); yh[hi + 1u] = uvec4(halves(v2), halves(v3)); }
+    }
+}
+#endif

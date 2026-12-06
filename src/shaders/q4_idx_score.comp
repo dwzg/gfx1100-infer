@@ -1,0 +1,44 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+// Qwen 4's sparse attention, the scores of the blocks (see Qwen4Ref::attention): for a query
+// that sees more whole blocks than its budget of n_top, of each block's key
+//   sum over the indexer's heads of max(0, q_h . key) * scale,
+// as its bits, for q4_idx_select.comp (SCORED) to take the best of.
+// One lane per block, one workgroup per 64 blocks and query, dispatched indirectly with as many
+// groups as the batch's last query sees blocks: a single query 30,000 positions into a context
+// then has 118 workgroups on the card instead of the four waves of the one it had, which took
+// 1.25 ms per layer. The query is the same in every lane and goes through the scalar path (see
+// attn_score.comp); HEADS and D are constants so that the loops unroll.
+#include "common.glsl"
+layout(local_size_x = 64) in;
+layout(constant_id = 0) const uint HEADS = 4u;
+layout(constant_id = 1) const uint D = 128u;                   // a multiple of 4
+layout(binding = 0) readonly buffer BCTL { uint pos; } ctl;
+layout(binding = 1) readonly buffer BQ { float q[]; };         // the queries from q4_idx_query.comp, [token][heads][d]
+layout(binding = 2) readonly buffer BP { vec4 pooled[]; };     // block keys, [place / kp][d]
+layout(binding = 3) readonly buffer BPT { uint pt[]; };
+layout(binding = 4) writeonly buffer BS { uint scr[]; };       // scores, [token][scr_stride]
+layout(push_constant) uniform PC { uint kp; uint n_top; uint page_shift; uint scr_stride; float scale; } pc;
+
+uint place(uint p) { return (pt[p >> pc.page_shift] << pc.page_shift) | (p & ((1u << pc.page_shift) - 1u)); }
+
+void main() {
+    uint b = gl_GlobalInvocationID.x, t = gl_WorkGroupID.y, n_vis = (ctl.pos + t + 1u) / pc.kp;
+    if (n_vis <= pc.n_top || b >= n_vis) return;
+    uint k0 = place(b * pc.kp) / pc.kp * (D / 4u), qb = t * HEADS * D;
+    float s[HEADS];
+    for (uint h = 0u; h < HEADS; h++) s[h] = 0.0;
+    // The whole key first, then head by head. (With the heads inside the loop over the key, every
+    // four dimensions took four loads of the query, 128 in all and each waited for: 11 us for a
+    // query 30,000 tokens deep, as much as its choice. A head at a time they are 16 values a load.)
+    vec4 f[D / 4u];
+    for (uint j = 0u; j < D / 4u; j++) f[j] = pooled[k0 + j];
+    for (uint h = 0u; h < HEADS; h++)
+        for (uint j = 0u; j < D / 4u; j++) {
+            uint a = qb + h * D + 4u * j;
+            s[h] += f[j].x * q[a] + f[j].y * q[a + 1u] + f[j].z * q[a + 2u] + f[j].w * q[a + 3u];
+        }
+    float sc = 0.0;
+    for (uint h = 0u; h < HEADS; h++) sc += max(0.0, s[h]) * pc.scale;
+    scr[t * pc.scr_stride + b] = floatBitsToUint(sc) & 0x7FFFFFFFu;
+}

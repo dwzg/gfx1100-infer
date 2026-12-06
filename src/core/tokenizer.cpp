@@ -48,12 +48,19 @@ static const std::vector<PreRule> &pre_rules() {
                                "?|[^\\r\\n\\p{L}\\p{N}]?[\\p{Lu}\\p{Lt}\\p{Lm}\\p{Lo}\\p{M}]+[\\p{Ll}\\p{Lm}\\p{Lo}\\p{M}]*" + contractions +
                                "?|\\p{N}{1,3}| ?[\\p{P}\\p{S}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+";
     static const char *gpt2 = "'s|'t|'re|'ve|'m|'ll|'d| ?\\p{L}+| ?\\p{N}+| ?[^\\s\\p{L}\\p{N}]+|\\s+(?!\\S)";
+    // Qwen 4 splits text as Qwen 3.5 does, and takes a piece whole when the vocabulary has it.
     static const std::vector<PreRule> rules = {
-        {"qwen35", false, {qwen35.c_str()}},          {"qwen2", false, {qwen2.c_str()}},
-        {"deepseek-r1-qwen", false, {qwen2.c_str()}}, {"llama3", true, {llama3.c_str()}},
-        {"llama-bpe", true, {llama3.c_str()}},        {"llama-v3", true, {llama3.c_str()}},
-        {"inkling2", true, {gpt4o.c_str()}},          {"gpt-4o", false, {gpt4o.c_str()}},
-        {"smollm", false, {"\\p{N}", gpt2}},          {"gpt-2", false, {gpt2}},
+        {"qwen35", false, {qwen35.c_str()}},
+        {"qwen2", false, {qwen2.c_str()}},
+        {"qwen4", true, {qwen35.c_str()}},
+        {"deepseek-r1-qwen", false, {qwen2.c_str()}},
+        {"llama3", true, {llama3.c_str()}},
+        {"llama-bpe", true, {llama3.c_str()}},
+        {"llama-v3", true, {llama3.c_str()}},
+        {"inkling2", true, {gpt4o.c_str()}},
+        {"gpt-4o", false, {gpt4o.c_str()}},
+        {"smollm", false, {"\\p{N}", gpt2}},
+        {"gpt-2", false, {gpt2}},
     };
     return rules;
 }

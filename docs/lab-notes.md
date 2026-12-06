@@ -32,6 +32,16 @@ the current ones are in [Performance](performance.md) and in the last notes.
 22. [Inkling prompts on the matrix instructions, in batches of 2,048](#item-22)
 23. [Small batches again: what they wait for is load instructions](#item-23)
 24. [A table of sixteen levels is a polynomial](#item-24)
+25. [Qwen 4 on the card: a token is 750 small steps](#item-25)
+26. [Qwen 4's sparse attention, computed over what it chose](#item-26)
+27. [Qwen 4's n-gram table off a cold disk](#item-27)
+28. [Qwen 4's small batches: the experts unsorted](#item-28)
+29. [Qwen 4's own guesses: the multi-token-prediction block](#item-29)
+30. [Qwen 4's single token: a clock inside the pass, loads sent together, and the host's share](#item-30)
+31. [Qwen 4 deep in a context: the choice of blocks, and a benchmark that measured ties](#item-31)
+32. [The logits' way to the host: the card picks what the sampler reads](#item-32)
+33. [Guesses that crossed the bus: a full card and buffers allocated on first use](#item-33)
+34. [Qwen 4's prediction block by default](#item-34)
 
 Two rules that apply to every measurement here are [at the end](#rules).
 
@@ -778,7 +788,1143 @@ part of a pass). The logits are the same to the last digit of every comparison, 
 should be for the same weights. The least-squares fit of degree 4 leaves 0.476, too close to
 a half for comfort; the coefficients in the kernel are a minimax fit. Degree 3 misses by 0.98.
 
+<a id="item-25"></a>
+
+## 25. Qwen 4 on the card: a token is 750 small steps
+
+The Qwen 4 engine was written away from this machine and had only run on Mesa's CPU driver.
+On the card it was right at the first run (1.9e-4 from its reference on a short prompt, as
+on the CPU driver) and slow: 99 tok/s generated and 1,130 tok/s for prompts with `UD-IQ2_XXS`,
+where llama.cpp b13004 does 152 and 3,645.
+
+**Prompts** first, with what [item 20](#item-20) and [item 22](#item-22) had built for Inkling:
+a batch's (token, expert) pairs sorted by expert, each expert's weights read once for the
+tokens that chose it, on the matrix instructions from 13 pairs up. The n-gram embedding's and
+the indexer's matrices are BF16 in the file and were on a fallback kernel, 23% of a pass;
+half precision became a format of the quantised kernel family. The stream mixers' low-rank
+products went to the matrix instructions too. That gave 2,800 tok/s.
+
+**Generation** is not bound by memory here. A token reads 8 of 256 experts per layer, a few
+hundred MB, and what it costs is the number of steps that each wait for the one before:
+40 layers with two blocks each, and around every block a stream mixer (a norm over four
+streams, a low-rank product down, an activation, a product up, the mixing, the residual),
+81 mixers of eight steps. They are four steps now: the residual and the next mixer's norm
+are one kernel (`q4_resnorm`), the activation and the mixing add up the column segments of
+the product before them themselves instead of a step that only sums, and for a single token
+the up product does the mixing (its matrix is stored with rows by element and stream, so one
+workgroup has the four streams of an element). The router was one workgroup per token
+walking 256 rows; it is a product in 16 column segments and a pick. The shared expert is
+recorded beside the routed ones instead of after them.
+| `gfxi bench`, stock | first run on the card | after the prompt work | now | llama.cpp b13004 |
+|---|---|---|---|---|
+| Generation, `UD-Q4_K_S` | | 98.0 tok/s | 169.4 (5.90 ms; 1,036 dispatches, 754 of them waiting for the one before) | 126.9 |
+| Generation, `UD-IQ2_XXS` | 99 | 101 | 174.1 | 152.4 |
+At 5.9 ms for 754 dependent steps a step is 7.8 microseconds, and a step that does nothing
+costs about 4 ([item 7](#item-7)): half of a token is still waiting, so the next gain is
+fewer steps again. (Ten of them went with the block selection below: 172.7 and 178.0 tok/s.)
+
+**Two choices, not one, fall either way.** [Item 21](#item-21) found that an expert chosen by
+a margin of 1e-6 is not chosen on another kernel path, and `gfxi compare --follow` lets the
+reference take the device's experts. With that, a 565-token prompt is 2e-3 from the
+reference where it is 5e-2 to 8e-2 without. The tiny test model then failed in a way that
+looked like a kernel error: with experts on the matrix instructions from one tile instead of
+two, the tokens after an 87-token batch were 9.6e-2 off. Seven switches each made it pass or
+fail; what settled it was that two configurations with no kernel in common failed with the
+same 9.62e-2. A rounding error does not repeat to three digits across kernels, a decision
+does. Qwen 4's sparse attention chooses the blocks of the context a query attends to, by an
+indexer's score, and in the random model one block was chosen by 2e-4. The reference now
+reports its narrowest block choice beside the narrowest expert choice and with `--follow`
+takes the device's blocks too. The real model's indexer decides by margins down to 5e-7
+once the context exceeds its 2,048-position budget.
+
+**Guessed tokens.** What a wrong guess leaves wrong in this model is the delta-net state, as
+in Qwen 3.8, and the history of the n-gram embedding's convolution; both are put back and
+the history is moved on by the tokens kept (`q4_guess_replay`). Guesses are up to 16 tokens,
+below the matrix instructions' batches.
+| 1,200 tokens, rewriting a 70-line file with one name changed | without | with lookup |
+|---|---|---|
+| `UD-Q4_K_S` | 154.2 tok/s | 634.3, the same bytes (82 guesses of 1,125 tokens, 1,105 right) |
+| `UD-IQ2_XXS` | 159.4 | 579.8, the same bytes |
+The same bytes are luck of this prompt, for the reason in [item 21](#item-21); on the device
+guesses against single tokens are 6e-5 over 40 tokens and 0.3 over 2,400, somewhere in which
+an expert fell the other way. With the reference following (`--follow --guess`, 2,815 tokens
+in 392 groups, every other with a wrong token) every group is within 2.5e-3 except one at
+2.2e-2. That one is a token, not a fault: plain batches are 4.8e-3 from the reference there
+and 1.0e-3 beside it, and a batch and a guess from the same state with the same experts
+differ by 1.3e-5.
+
+**Attention with a mask on the matrix instructions.** The batched attention of
+[item 11](#item-11) is two products with a softmax between them, and the softmax is where
+the sparse attention's block mask goes (`attn_soft_hm`); until then Qwen 4's batches used the
+one-position-per-lane kernels. A 5,476-token text, `UD-Q4_K_S`, as it was then:
+| Batches of | 256 | 512 | 1,024 | 2,048 |
+|---|---|---|---|---|
+| one position per lane | 2,698 tok/s | 3,129 | 3,260 | 2,992 |
+| matrix instructions | 3,009 | 3,556 | 3,700 | 3,380 |
+| context that fits beside the weights (24 GB, desktop running) | 98,304 | 90,112 | 75,776 | 47,104 |
+It costs precision, which it did not for the other models: 2,815 tokens deep, in batches
+of 1,024 and with the reference following, 4.6e-3 to 9.6e-3 against 2.7e-3 to 3.1e-3 on the
+old kernels, the top token the same throughout. Left on, with the switch
+`GFX_NO_ATTN_WMMA=1`. The default batch for this model is 512: 1,024 is 9% faster in the
+end and costs 14,000 tokens of context on the 4-bit file. On that file 2,048 is slower than
+1,024 and on the 2-bit one it is the fastest (4,416 tok/s), so the nearly full card is the
+likely reason; it was not looked into.
+
+**The choice of blocks was one workgroup per query.** Nothing above had been measured
+beyond 5,476 tokens. 30,000 tokens in, generation was 61 tok/s where llama.cpp does 116:
+the kernel that scores the context's blocks for a query and takes the best 512 did all of
+it in one workgroup, 7,500 blocks of 512 multiply-adds each on four waves of a card that
+runs hundreds, 1.25 ms in each of the ten sparse layers. The scores are a kernel of their
+own now, a lane per block and as many workgroups as the context has blocks (`q4_idx_score`,
+its size set per batch like the attention kernels'), between one that prepares the query
+and one that only chooses. And while a context is within the budget of 2,048 positions
+there is nothing to choose: that pass is recorded without the indexer's query, the choice
+and the mask.
+| `UD-Q4_K_S`, benchmark tokens | before | now | llama.cpp |
+|---|---|---|---|
+| Generation, 30,000 tokens in | 61.2 tok/s | 128.8 | 115.6 |
+| Prompt, a batch of 512 at 30,000 | 1,976 | 2,548 | |
+| Prompt of 30,000 tokens, batches of 512 | 2,616 | 3,223 | 2,812 |
+| Generation at the start (744 dependent steps instead of 754) | 169.4 | 172.7 | 126.9 |
+The same blocks are chosen: against the reference, every step of two long comparisons has
+the error of the old kernel to the last digit. What is left of the depth is attention
+itself, which still computes scores and value sums over all 30,000 positions and lets the
+softmax drop all but 2,048: 40% of a prompt batch there.
+
+**Sixteen page faults per token.** Two runs of the same build gave 4,168 and 3,830 tok/s
+half an hour apart, and llama.cpp had been run in between. Its load reads the whole 10.7 GiB
+n-gram table; this engine maps the file and reads 16 rows per token from wherever they are,
+8,000 page faults for a batch of 512. With the whole file in the page cache a fault maps
+the cached pages around it as well and costs 2 microseconds, a tenth of the batch; with
+only the touched pages cached it is cheaper, and with none each is a read from the disk.
+A batch's rows are fetched by 16 threads now:
+| 2,048 benchmark tokens, batches of 512, `UD-Q4_K_S` | one thread | 16 |
+|---|---|---|
+| table wholly in the page cache | 3,830 to 3,990 tok/s | 4,450 |
+| only the pages touched before | 4,258 | 4,469 |
+| table not in the cache (first run) | 398 | 1,776 |
+The same state of the cache explains a figure for Qwen 3.8 that looked like a regression
+for ten minutes: 441 tok/s instead of 1,260 in the run right after its file had been
+pushed out of the cache by another model's, 1,260 again in the next (its token embeddings
+are rows read from the mapped file as well).
+
+**Waves of 8.** The kernels written on the card had only run on the card, and the pull
+request's first CI run, on Mesa's CPU driver, gave NaN in every step. A subgroup there is 8
+lanes, not 32 or 64: the routing kept one partial sum per subgroup in an array of 16 and has
+32 subgroups there, and three kernels summed clusters of 16 lanes, which a subgroup of 8
+cannot hold (their sums go through shared memory on such a driver now). The CPU driver is
+unpacked from the distribution's package for local runs since
+(`VK_DRIVER_FILES=<its icd.json>`).
+
+**Where it stands** (`UD-Q4_K_S` / `UD-IQ2_XXS`, a 5,476-token text; [performance](performance.md#qwen-4)):
+| Batches of | 256 | 512 | 1,024 | 2,048 |
+|---|---|---|---|---|
+| gfxi | 3,240 / 3,279 tok/s | 3,911 / 3,911 | 4,278 / 4,278 | 3,829 / 4,416 |
+| llama.cpp b13004 | | 3,444 / 3,173 | 4,006 / 3,711 | 4,194 / 3,901 |
+`gfxi bench` and `llama-bench` feed arbitrary tokens, which share fewer experts than text
+and stay at the start of a context; `gfxi bench --text <file>` takes a text's tokens. On
+this model the two differ less than expected (4,464 against 4,171 tok/s for the first
+2,048 tokens), and llama-bench's default run reports 1,421 to 1,644 tok/s for the 4-bit
+file's prompt where `-n 0` gives 3,867, which is the figure to compare with.
+
+**And a regression in another model, found by a line that should not have changed.** The
+check after a refactoring ([development](development.md)) compares checksums of the other two
+models' outputs; one prompt of Qwen 3.8 had 1,267 tokens instead of 1,256. The chat format
+was detected by the template speaking of a "Reasoning effort", which Qwen 3.8's template does
+too, so Qwen 3.8 got Qwen 4's system turn. It is detected by the level being a variable in
+the template now, with a unit test on both.
+
+<a id="item-26"></a>
+
+## 26. Qwen 4's sparse attention, computed over what it chose
+
+[Item 25](#item-25) left attention as the cost of depth: the indexer chooses 2,048 positions
+for a query, and the kernels still scored all 30,000 and summed all their values, for the
+softmax between them to drop the rest. 30,000 tokens in, that was 88 of the 220 ms of a
+512-token batch and 1.2 of the 2 ms a generated token cost more than at the start.
+
+**One query** is the simple case: the kernel that chooses the blocks also writes the
+positions as a list (the members of the 512 blocks, then the few positions after the
+query's last whole block), and the score, softmax and value-sum kernels take entry *i* of
+the list where they took position *i* (`_g`). Rows are 2,112 long whatever the depth.
+
+**A batch on the matrix instructions** is not, because those kernels share their keys and
+values among 16 queries: a tile of keys is multiplied with 16 queries at once, so a position
+is either scored for all 16 or for none. What the queries of a tile have in common decides
+whether that is worth anything, and `gfxi bench --blocks` counts it. On 30,208 tokens of
+text, in the last batch:
+| Blocks, of 7,552 | |
+|---|---|
+| chosen by one query | 512 |
+| chosen by the 16 queries of a tile between them | 1,711 to 2,286, about 1,900 |
+| the same in groups of 8 blocks (what skipping whole workgroups of 32 positions would need) | 505 to 714 of 944 groups |
+| chosen by the 512 queries of the batch | 6,291 to 6,795 |
+Neighbouring queries choose alike, but not the same: a tile needs a quarter of the context.
+So there is a list per tile (`q4_idx_union`, the union of the 16 choices from their bit
+masks), the lanes of the score kernel fetch their keys by it and those of the value-sum
+kernel copy the value rows into shared memory by it, and the softmax, which already masked
+by query, masks within the list. Skipping workgroups without a list would have saved a
+third of the work; a list per query would have computed every key tile for one query
+instead of 16.
+
+The lists' lengths are known on the card only, and the host decides how many queries are
+scored at once from the length of a score row. That decision moved to the card for these
+passes (`q4_attn_plan`: the sub-batches and the workgroup counts of the four kernels, from
+the longest list of the batch); the pass is recorded with as many sub-batches as rows of
+whole length would need, 32 for a batch of 512 at 30,000 tokens, and those the shorter rows
+leave without queries are dispatched with no workgroups.
+
+**The choice of blocks was the largest cost of depth after that**, 0.89 ms of a token's
+1.2. It finds the 512th largest of 7,500 scores by their bits, eight bits per pass, and in
+each pass one lane walked the 256 counts to find the bin; then every lane added up the
+counts of all lanes before it to know its rank among equal scores. Both are sums over a
+shared array of 256, and both are two levels now: 16 lanes add up groups of 16, and every
+lane gets what it needs from 30 values. The scores are loaded eight at a time, their loads
+issued together ([item 8](#item-8)). 88 us per query and layer became 49, with the list
+written; for a batch of 512, 3.6 ms became 1.5. The logits of a 30,000-token text are
+bit-identical with the old kernel.
+
+**Lists per tile do not pay in a short context.** At 5,120 tokens a tile chooses 910 of
+1,280 blocks between its queries, and the kernels that go by a list are the slower ones per
+position: a 5,476-token text in a context of 8,192 was 1% behind (3,856 against 3,884
+tok/s in batches of 512). In a context of 32,768, which has room for more queries at once,
+it was level at 4,500 tokens and ahead from 6,800 on. Batches use the lists once the
+context is longer than three budgets, 6,144 positions, and mask until then. One query
+always goes by its list: 6.27 against 6.54 ms per token at 2,600 tokens.
+
+| `UD-Q4_K_S` (`UD-IQ2_XXS`) | before | now | llama.cpp |
+|---|---|---|---|
+| Generation, 30,000 tokens in | 128.9 tok/s (133.1) | 153.8 (159.6) | 115.6 |
+| Generation at the start | 172.7 (178.0) | 173.0 (178.1) | 126.9 (152.4) |
+| Prompt, a batch of 512 at 30,000 | 2,598 | 3,941 | |
+| Prompt of 30,000 benchmark tokens, batches of 512 / 1,024 | 3,358 (3,340) / 3,517 | 3,711 (3,733) / 3,980 | 2,812 |
+| Prompt, 30,663 tokens of text, batches of 512 / 1,024 | 3,126 / not measured | 3,637 / 4,029 | |
+A token at 30,000 costs 0.72 ms more than at the start now, 0.49 of it the choice of
+blocks. In a batch there the four attention kernels are 8 ms of 130 (88 before), and the
+indexer's scores, 512 queries against 7,500 block keys in single precision with a lane per
+block, are 7.
+
+**What "the same result" means that deep.** Two runs of the 30,663-token text that differ
+in anything, the batch size or which attention kernels ran, end with logits 7e-2 to 9e-2
+apart (the lists against the mask 7.2e-2; the mask against the one-position-per-lane
+kernels 8.2e-2; the mask in batches of 512 against 1,024, 7.9e-2), the top token the same:
+30,000 tokens of experts and blocks chosen by margins that rounding decides
+([item 21](#item-21)). So the check is the reference following the device's choices
+(`--follow`), which is slow that deep: 7,277 tokens of text in batches of 512 (half an
+hour of the reference), 1.0e-3 to 2.9e-3 in every step after the first; single tokens to
+2,815 positions, 3.3e-3 where the lists are in use; the 8-bit cache 9.2e-3. Guessed tokens
+against a batch and against single tokens at position 2,300 on the device: 6e-6 to 8e-6.
+
+**And one token where half precision shows.** The first step of that comparison failed:
+4.7e-2 after token 511 of this file's own text, the top token the same, and 3.1e-2 and
+3.7e-2 for two tokens generated from there, in a pass that chooses no blocks and uses no
+list. The batches after it are at 1e-3 to 3e-3 again, so it is that place in the text and
+not the state. The commit before this work gives the same figure to the last digit. It is
+the half precision of the batch kernels, at a token that is sensitive to it:
+| The first 512 tokens, then two generated | error after token 511 |
+|---|---|
+| one batch of 512 | 4.7e-2 |
+| batches of 256 / 128 | 3.4e-2 / 1.7e-2 |
+| one batch, attention not on the matrix instructions (`GFX_NO_ATTN_WMMA=1`) | 7.3e-3 |
+| one batch, experts not on them (`GFX_Q4_NO_XW=1`) | 1.5e-2 |
+| one batch, nothing on them (`GFX_NO_WMMA=1`) | 3.2e-3 |
+| token by token | 3.0e-3 |
+[Item 25](#item-25) had found 1e-2 at most, on another text. The queries and the softmax
+weights of the batched attention are half precision, and so are the experts' inputs; which
+of them this token needs more of was not looked for. Open ([roadmap](roadmap.md)).
+`gfxi compare` has `--ctx` since, to repeat the first batches of a long comparison with
+the buffers of the long one. (A test file cut to 1,750 bytes for the same purpose had 495
+tokens, and so did not contain the token.)
+
+<a id="item-27"></a>
+
+## 27. Qwen 4's n-gram table off a cold disk
+
+The table stays in the mapped file ([item 25](#item-25)), and the first prompt after it has
+left the page cache ran at a third of the speed. Four things were tried, on a text of 5,476
+tokens in batches of 512 (`UD-Q4_K_S`, 3,911 tok/s with the table cached), the table
+dropped from the cache before each first run:
+
+| | first run | read from the disk |
+|---|---|---|
+| as it was | 1,339 tok/s | 625 MB |
+| the mapping marked as read at random (`MADV_RANDOM`) | 1,717 | 229 MB |
+| and a batch's rows asked for before they are read (`MADV_WILLNEED`) | 1,784 | 229 MB |
+| a thread walking the mapped table in the background | 138 | all of it |
+| a thread reading the table's file in the background, waiting during row fetches | 1,717 | what it gets to |
+
+- **The hint is the gain.** A page fault in a mapped file reads the pages around it too,
+  nearly three times what the rows need here.
+- **The disk is the limit after that.** A test program reading random pages of the file
+  gets 5,200 reads a second with one thread and 39,000 with 16, 64 or 256 (an SSD under
+  LUKS); the text needs 58,000 pages. Asking for a batch's rows ahead therefore changes
+  nothing, and costs 1.4% with everything cached (3,856 tok/s), so it is not in.
+- **Reading the whole table is cheap in sequence**, 25 s at 451 MB/s, and that is what the
+  background thread does. Through the mapping it was a disaster: the row fetches waited
+  behind it for as long as it ran (40 s cold, and 1.5 s more on the next run with every
+  page cached). Reading the file with `pread` does not touch the mapping, and the thread
+  waits while a batch fetches its rows, so the first prompt is as fast as without it
+  (30,663 tokens cold: 1,914 and 1,921 tok/s).
+- **What it buys** is every later text. After that cold prompt of 16 s the thread had 5.1 GiB
+  of the table cached instead of 0.9, and a different text ran its first time at 2,489
+  instead of 2,402 tok/s; after 25 s of idle time there is nothing left to read.
+  `GFX_Q4_TABLE_LAZY=1` turns the thread off, `GFX_Q4_TABLE_AROUND=1` the hint.
+
+<a id="item-28"></a>
+
+## 28. Qwen 4's small batches: the experts unsorted
+
+Found while costing the multi-token-prediction block: a guess of two tokens took 8.6 ms
+where one token takes 5.8, and a guess is only worth its second token if the pair costs
+little more than one. The profile of a batch of two against a single token (net of the
+dispatches' own time) had everything level or lower except the experts, 3.03 ms against
+1.47. A batch sorts its (token, expert) pairs by expert so that each expert's weights are
+read once for all its tokens ([item 25](#item-25)): a sort, tile lists and indirect counts,
+240 more steps per pass, and with two tokens there is nothing to share. The path of the
+single token, one pair at a time, takes any number of tokens.
+
+| `UD-Q4_K_S`, tok/s by batch size | 2 | 4 | 8 | 16 | 32 | 48 | 64 | 128 |
+|---|---|---|---|---|---|---|---|---|
+| sorted by expert | 240 | 425 | 588 | 764 | 1,348 | 1,773 | 2,063 | 2,856 |
+| a pair at a time | 297 | 500 | 787 | 1,103 | 1,551 | 1,709 to 1,814 | 1,980 | 2,261 |
+
+The pairs are sorted from 48 tokens on now (`GFX_Q4_GROUP_MIN`; on the 2-bit file sorting
+is 12% ahead at 48 and 4% behind at 32). Below that the shared expert also runs beside the
+routed ones step by step, as the single token's does (2% more).
+
+- A guess of two tokens: 7.0 ms (was 8.6), of four 8.1 ms.
+- The rewrite with lookup, whose guesses are batches of up to 16: 752 tok/s (was 639), on
+  the 2-bit file 725 (was 584). The text is the same.
+- Checked against the reference in batches of 2, 8 and 48: 7.2e-4, 6.4e-4, 1.8e-3.
+
+`gfxi bench --guess N` times a guess of N tokens, all right and wrong from the second.
+
+<a id="item-29"></a>
+
+## 29. Qwen 4's own guesses: the multi-token-prediction block
+
+The file ends with a block the engine skipped: one more attention layer (`blk.40`, with its
+own indexer, experts and output mixer) and a projection in front of it. It reads the *next*
+token's embedding together with the four streams the trunk left at the token before, and
+predicts the token *after* the next. llama.cpp uses it as the draft of speculative decoding
+(`--spec-type draft-mtp`), and this engine already checks guessed tokens for the lookup
+([item 10](#item-10)), so the block is a second source of guesses: `gfxi run --mtp`,
+`gfxi serve --mtp`.
+
+**What it is worth was measured first**, with llama.cpp (b13004, `UD-Q4_K_S`, three chat
+tasks of 400 tokens at temperature 0): one draft token per step is accepted 87%, 75% and 90%
+of the time (code, prose, a rewrite) and lifts its generation from 126.5 to 160, 152 and
+167 tok/s; three drafts per step are accepted 38%, 33% and 54% and give 135, 132 and 172.
+So: one draft. And a draft only pays if two tokens cost little more than one, which is what
+[item 28](#item-28) came out of.
+
+**How it runs here.**
+- The block's attention has a cache of its own and has to see every position. Its layer is
+  therefore appended to every pass, prompt batches included, on streams of its own:
+  `q4_mtp_in.comp` normalises each token's embedding and the trunk's streams one position
+  back (the last position of the pass before is kept as state), one product over all
+  (token, stream) rows projects the pairs, and the layer is the trunk's own recording
+  (`q4_layer`, split out of `record_qwen4` for this; the checksums of `test-repeat` did not
+  change).
+- A draft is then one small pass: the block for the token just sampled, its output mixer
+  and the output projection, 0.9 ms, most of it the projection's read of 413 MB. Its first
+  choice is checked together with the sampled token as a guess of two (7.0 ms; 5.8 for one
+  token). A wrong guess costs 0.3 ms more and nothing else: the block attends backwards
+  only, and the streams it pairs the next token with are taken from the kept token's row.
+- The sampler is asked for every token in the same order, so the text is the same as long as
+  the logits are: a pass of two tokens rounds differently from a pass of one, and where two
+  logits are nearly equal the text can go the other way ([item 30](#item-30) has a case).
+
+| `UD-Q4_K_S`, 400 tokens, tok/s | plain | `--mtp` | guesses right | llama.cpp, plain / MTP |
+|---|---|---|---|---|
+| code | 164.6 | 208.7 | 179 of 220 | 126.5 / 160.0 |
+| prose | 164.3 | 193.2 | 163 of 237 | 126.3 / 151.9 |
+| the notes of item 25, rewritten | 163.0 | 219.8 | 194 of 206 | 126.7 / 166.8 |
+| `UD-IQ2_XXS`: code / prose | 167.2 / 165.1 | 213.9 / 204.7 | 173 of 227 / 165 of 235 | not measured |
+
+The 70-line rewrite of the lookup test: 210 tok/s with the block alone (600 guesses of 600
+right; 155 plain), 739 with lookup and the block (747 with lookup alone: where lookup has a
+guess the block is not asked, and its layer in every pass costs 1%). Through `gfxi serve`
+(a 300-token reply to the code task, then a second turn on the cached conversation): 169
+to 218 tok/s, and 413 to 435 where lookup carries most of the reply; the same replies.
+(Those guesses were paying for a full card: 265 to 269 since [item 33](#item-33).)
+
+**What it costs.** 0.55 GiB more weights on the card and a cache for a 41st layer: the
+largest context beside the 4-bit file falls from 90,112 to 60,416 tokens (80,896 to 51,200
+since [item 33](#item-33)). Prompts are 3 to
+4% slower (4,440 to 4,302 tok/s on 2,048 benchmark tokens, 3,900 to 3,751 on the text), a
+token that is not guessed 2.6% (5.79 to 5.95 ms). So it is a switch, off by default
+(on where the context allows since [item 34](#item-34)).
+
+**Checked.**
+- The CPU reference has the block (`Qwen4Ref::draft`), and the tiny test model has one too,
+  with a numpy version of it in `tests/test_qwen4.py`: 3.5e-5 between the two.
+- The card against the reference, the reference taking the card's choices of experts and
+  blocks (`gfxi test-mtp`): 5.6e-4 over 59 positions one token at a time, 1.8e-3 after a
+  prompt in batches of 64, and the same 5.6e-4 with the tokens evaluated as guesses, right
+  and wrong in turn. Past 2,300 positions,
+  where the block's own attention chooses blocks, after a prompt in batches of 512 and as
+  guesses: 6.5e-3 at 33 positions (the trunk's own logits are 6.9e-3 off there). No first
+  choice differs in any of these.
+- On real text the reference's block agrees with the trunk's first choice at 72% of 349
+  positions of this repository's README (it was never trained on being forced along a
+  text; on the model's own output it is the 69 to 94% of the table).
+
+Not done: two drafts per step where the first is nearly always right (the rewrite), which
+needs the block run on its own output; a gate on the draft's confidence (worth little:
+a guess pays from a 23% chance of being right); `gfxi chat`, which has no guesses at all;
+`gfxi plan` does not count the block.
+
+<a id="item-30"></a>
+
+## 30. Qwen 4's single token: a clock inside the pass, loads sent together, and the host's share
+
+A token of this model is 2.96 GB of weights, which the card reads in 3.5 ms, and it took
+5.8. The rest is the 744 steps that wait for one another, and the per-step profile could not
+say where: with every step as a submission of its own it added up to 14.4 ms, and its
+largest entries were not the pass's.
+
+**A clock inside the pass.** `gfxi bench --timeline` records the same pass as one
+submission with the device's clock written before every step (a timestamp query; the driver
+writes it after whatever the step waits for). A step's time is then what passed until the
+next step could start; steps that nothing waits for count for the one that is waited for.
+It costs nothing measurable (5.45 ms with the clock, 5.43 without), and it runs on Mesa's
+CPU driver.
+
+**What it showed, and what was done** (`UD-Q4_K_S`, us per step):
+
+| step, times per token | before | after | what |
+|---|---|---|---|
+| residual and norm (`q4_resnorm`), 78 | 4.7 | 2.8 | It summed 10 partial results, or 8 and 8 experts, in loops of `segs` and `used` rounds: each round's load was waited for before the next was sent. `q4_resnorm4` (single tokens and small batches) sends every load first, in loops of known length, and gives a lane four elements instead of sixteen |
+| sums of partial results: `psum`, `dn_norm`, `dn_prep`, `act_pair`; 30 to 40 each | 2.0 to 4.0 | 0.5 to 2.5 | the same, eight loads (four segments) at a time, added in the old order: Qwen 3.8 and Inkling keep their checksums |
+| the experts' gate and up projection, 40 | 20 | 15.5 | 128 workgroups that each walked all 2,048 columns alone, and took as long for two tokens as for one. `expertpair4`: each row's columns over four lanes, summed in shared memory before the activation. Only for a single token: from two on the plain kernel has waves enough and is faster (a batch of 8 at 818 tok/s against 792) |
+| the mixers' activation (`q4_hcact`), 81 | 2.6 | 1.8 | fewer partial results to sum, see below |
+
+**Fewer workgroups for Q8_0.** A single-token product is split over 320 workgroups, measured
+on Qwen 3.8's 5,120-row matrices. This model's matrices are smaller and Q8_0 is cheap to
+decode: with 160 a token is 5.41 ms instead of 5.56, and on the 2-bit file (whose large
+matrices are Q4_K and Q6_K, and want the 320) 1 to 2% faster. So 160 for Q8_0 in this
+engine only (`GFX_SEG_Q8`).
+
+**The host's share.** `gfxi run` gave 164.6 tok/s where the pass alone gives 172.7. The
+difference was `std::max_element` over 248,320 logits: 0.55 ms a token, a compare that waits
+for the one before it. With `--mtp` it ran twice a step, on the trunk's logits and on the
+draft's. Sampling with a temperature was 0.19 ms (the vocabulary as pairs, then a partial
+sort). Now the largest logit of every block of 64 is found first, 16 maxima side by side
+(vector instructions), and the candidates are the blocks with the largest maxima: 0.05 ms
+either way, the same token (the first of equal logits; among equal logits a sampler with a
+temperature now takes the lower token first, where the order was unspecified).
+
+| tok/s | before | now |
+|---|---|---|
+| `UD-Q4_K_S`, the pass alone, start of a context / 30,000 tokens in | 173.0 / 153.8 | 186.4 / 165.3 |
+| `gfxi run`, 400 tokens, code / prose / a rewrite | 164.6 / 164.3 / 163.0 | 180 / 180 / 178 (two runs between 172 and 180) |
+| the same with `--mtp` | 208.7 / 193.2 / 219.8 | 231.6 / 222.7 / 238.7 (225.6 / 215.1 / 236.4 before the draft's coarse projection, below) |
+| a guess of two / of four tokens | 7.0 / 8.1 ms | 6.6 / 7.7 ms |
+| the 70-line rewrite, lookup / plain | 752 / 155 | 803 / 169 |
+| `UD-IQ2_XXS`, the pass alone, start / 30,000 in | 178.1 / 159.6 | 203 / 183.8 |
+| `UD-IQ2_XXS`, `gfxi run`, code / prose, plain | 167.2 / 165.1 | 189.6 / 191.1 |
+| the same with `--mtp` | 213.9 / 204.7 | 231.6 / 223.4 |
+| `UD-IQ2_XXS`, the rewrite, lookup / plain | 725 / 160 | 774 / 178 |
+
+**The draft's projection.** With `--mtp` a step is the block's guess (0.87 ms) and a pass of
+two tokens (6.8 ms with the block's layer in it). Two thirds of the guess is the output
+projection, 417 MB of Q6_K, and all that is wanted of it is the largest logit, which need
+not even be right. Q6_K keeps the two high bits of its weights apart from the low nibbles,
+so `coarse_q6_k` reads the high bits and the scales alone, two fifths of the bytes, with the
+nibble taken as 7 or 8.
+- The largest coarse logit as the guess: 0.49 ms, and too coarse. It is another token than
+  the whole projection's at 29% of the positions of a foreign text, and generation lost
+  more guesses than the time was worth (code: 163 of 236 right and 217 tok/s, against 179
+  of 220 and 224).
+- So the coarse logits only choose candidates: the largest of every 256 (`q4_topwg`), whose
+  970 rows are then computed exactly (`rows_q6_k`: the product kernel with a row number
+  per lane), and the host takes the largest of those. 0.55 ms; another token at 8% of the
+  foreign text's positions, nearly all of them where neither guess is the text's (102
+  against 104 right of 199), and on the model's own output 176 of 223 against 179 of 220.
+  Candidates from every 1,024: 0.52 ms and 15%; from every 64: 0.75 ms and 6%.
+- The 2-bit file's output matrix is Q5_K, with one high bit: there the same scheme cost as
+  many guesses as it saved time (232 against 232 tok/s on code, 219 against 222 on prose),
+  so it keeps the whole projection.
+
+`gfxi test-mtp` checks at every position that the guess is the best of its candidates, from
+the coarse and the whole logits of the same position; the tiny test model's output matrix
+is Q6_K for that. `gfxi bench --mtp` prints the guess's time both ways.
+
+**A text that parted.** The prose task's 400 tokens with `--mtp` are no longer the bytes
+without it. `gfxi run --near 0.02` names the place: at token 196 the two largest logits are
+19.0097 and 19.0045 one token at a time, and 19.0064 and 19.0064 (1.1e-5 apart) where the
+token came from a guess of two. The two passes differ by 3e-3 in a logit of 19 (2e-4 of it,
+what `test-guess` and the reference comparisons measure), and that is more than the gap.
+Before this item's changes both fell on the same side; the other five texts still do. So
+"the same text" with guesses, from the lookup or from the block, holds for this model only
+where no two logits are that close, as for Inkling ([item 21](#item-21)).
+
+**Where a token is now** (5.43 ms; the timeline's sum by part): the delta-net layers'
+products and state 1.57 ms, the experts 1.41 (shared expert included), the stream mixers
+0.83, attention 0.63, the output projection 0.58, residual and norm 0.25. The large products
+read at 800 to 840 GB/s, which is the card. What is left over the 3.5 ms of reading is
+about 2.8 us for each of some 680 steps, and most steps are now near the 2 to 2.5 us that the
+smallest ones take. Fewer steps is what remains: the mixer's down projection with its
+activation (81 steps), the delta-net's three small steps as one (60), the choice of experts
+(5 us, in one workgroup: every lane counts the logits ahead of its own).
+
+Tried and not kept: eight lanes per row for the experts' projection (15.8 us, as four); a
+lower bound on the columns per workgroup instead of a number of workgroups (1,024 columns:
+5.75 ms); 96 workgroups (level with 160 on the 4-bit file, 12% slower on the 2-bit one when
+it applied to every format).
+
+<a id="item-31"></a>
+
+## 31. Qwen 4 deep in a context: the choice of blocks, and a benchmark that measured ties
+
+A token 30,000 tokens into a context cost 0.7 ms more than at the start, and
+[item 26](#item-26) had put most of that on the choice of attention blocks. The timeline of
+[item 30](#item-30) says where it goes, and that the number was not a real context's.
+
+**`--skip` is the worst case.** `gfxi bench --skip N` moves the position over caches filled
+with zeros. For Qwen 4 every block key is then zero and every block scores the same, so the
+choice counts every score in each of its four passes and then ranks the ties: the case a text
+never produces. `gfxi bench --text <file> -n <tokens> --deep` generates in the context the
+prompt left. What follows is 28,672 tokens into a text (these notes), `UD-Q4_K_S`.
+
+**The choice of blocks** (`q4_idx_pick_l`, one workgroup per query) is recorded beside the
+attention's three products, which take 24 us alone; with it the step took 43. It read the
+7,200 scores from memory seven times (four counting passes, one for the equal scores, two
+that take), and beside 20 MB of products each of those loads queues behind theirs.
+`q4_idx_take` gives a lane one word of 32 blocks, loads its scores once and keeps them in
+registers; the passes are then register and shared-memory work. Its sums over the lanes come
+from the subgroup's own (`subgroupExclusiveAdd`) and one total per subgroup, a pass is left
+out once all scores of the bin found are taken, and the equal scores are ranked only if not
+all of them are. The workgroup is 256, 512 or 1,024 lanes by the context's size. The step is
+26 us again: the choice is hidden behind the products. Over a zero cache it still shows (35
+us; every pass is 7,500 atomic additions to one counter).
+
+**The scores** (`q4_idx_score`, a lane per block) took 11.4 us for 3.7 MB of keys. The loop
+was over the key with the four heads inside: every four dimensions took four loads of the
+query through the scalar path, 128 in all, each waited for. With the key in registers and a
+head at a time the query comes 16 values a load: 9.3 us. A single query's scores are now
+dispatched for the whole context (the kernel leaves the blocks it does not see) instead of
+with a count read from the host's buffer: 0.8 us less.
+
+**The indexer's two products**, of the keys and of the queries, were recorded one after the
+other with their sums and the pooling between: five steps in a row. Side by side they are
+three (4.6 us less per layer).
+
+**The choice of experts**, at any depth: `q4_route_pick` let each of 256 lanes count the
+logits ahead of its own, 64 loads of four from shared memory, and that counting was the step
+(5.3 us; 2.8 with three eighths of it). A chosen expert is among the eight largest of its 32
+lanes, so `q4_route_pick8` counts within the 32 first and the eight of each 32 among those 64:
+24 loads instead of 64, 2.6 us.
+
+| | before | now |
+|---|---|---|
+| One token at the start, the pass alone (`UD-Q4_K_S` / `UD-IQ2_XXS`) | 186.4 / 203 tok/s | 194.1 / 215.9 |
+| 28,672 tokens into a text, the pass alone | 170.5 / 188.5 (with the old choice and dispatch) | 184.4 / 202.0 |
+| The same by the timeline | 5.99 ms | 5.52 |
+| `gfxi run` 28,772 tokens into the text | 166.4 | 182.5 (the same text) |
+| Over a zero cache at 30,000 (`--skip`) | 165.3 / 183.8 | 180.2 / 200.4 |
+| `gfxi run`, 400 tokens of code / prose / a rewrite | 178 to 180 | 183.7 / 185.3 / 182.7 |
+| the same with `--mtp` | 231.6 / 222.7 / 238.7 | 237.1 / 222.4 / 244.6 |
+
+(The prose task's acceptance moved from 168 of 231 to 165 of 235 with the experts' weights
+summed in another order: its text has the near-ties of [item 30](#item-30).)
+
+**Checked.** The new and the old choice give the same checksum of every query's blocks
+(`gfxi bench --blocks`), over the zero cache, where every score ties, and at the end of the
+text; the same 300 tokens after the text; the tiny models on the card and on Mesa's CPU
+driver; the reference at the start of a context (6.5e-4, batches of two 3.0e-4, the 2-bit
+file 7.7e-4).
+
+**What misled.** Three experiments that timed the choice with part of it disabled gave
+numbers that fitted no explanation: a kernel that computes something else also takes other
+branches afterwards, and the kernels after it get other work. Leaving the kernel early at
+successive points, with its loads kept alive, was what worked. And the tuning itself aimed
+at the tie case for an hour before the benchmark was suspected.
+
+Tried and not kept: the mixer's activation inside the up projection (`q4_hcact` as part of
+`mixup`: every workgroup sums the 32 partial results for the 256 values and reads its input
+from shared memory instead of through the scalar path: 6.2 us where the two steps take 5.7);
+counting without a branch per score, adding 0 for those that do not count (slower: the
+additions are what costs).
+
+**The attention's products beside the indexer.** With the choice out of the way, a layer's
+indexer was five steps in a row (its products 4.8 us, their sums 1.9, the keys' pooling and
+the query's rotation 6.8, the scores 9.4, the choice with the attention's three products
+beside it 26.4), and the first four hardly read memory. The attention's products wait for
+none of them. So the key and value products (1.1 MB each) are recorded with the indexer's
+two, and their sums are one step with its sums. The query's product is 18 MB and 22 us, as
+long as its reading, and can be cut by rows: `vkCmdDispatchBase` starts a dispatch at a
+given workgroup (`Program::dispatch_base`, `GpuModel::matmul_groups`; the pieces write the
+same partial results, summed after the last). 55% of its rows go beside the rotation, the
+rest beside the choice, which takes 12 us alone:
+
+| us per attention layer | before | now |
+|---|---|---|
+| the indexer's products (now with keys' and values') | 4.8 | 7.0 |
+| their sums | 1.9 | 2.0 |
+| pooling and rotation (now with 55% of the query's product) | 6.8 | 12.9 |
+| the scores | 9.4 | 9.1 |
+| the choice (was: with the three products; now: with the rest of the query's) | 26.4 | 12.9 |
+| the attention's sums | 1.5 | 1.2 |
+
+A token there is 5.62 ms instead of 5.70. A piece beside the indexer's products (2.4 us
+is too short for it) or beside the scores (which read 3.7 MB of block keys themselves) made
+the pass slower, and so did all of it beside the rotation. The logits are the same bits as
+with the products in their old place (`GFX_Q4_Q_WHOLE=1`): the same kernels sum the same
+parts.
+
+Not for the 2-bit file, whose query matrix is Q6_K: a workgroup of that product takes 16 us
+for its columns however few rows are dispatched (the decoder's chain is its time, not the
+reading), so two pieces were 32 us where the whole takes 24. And nothing at the start of a
+context, where the indexer has no query to rotate and nothing to choose.
+
+**The attention over the chosen positions** is five steps in a row after the products, 41.5
+us a layer. Each was asked where its time goes by cutting it short or replacing its loads
+with constants:
+
+| us per attention layer, 28,672 tokens deep | before | now |
+|---|---|---|
+| prepare (normalise and rotate query and key, write the cache) | 5.3 | 4.2 |
+| scores | 12.7 | 12.9 (7.1 after what follows) |
+| softmax | 7.3 | 3.7 |
+| value sums | 12.1 | 6.7 |
+| adding them up | 4.1 | 2.8 |
+
+- *Softmax* (`attn_soft_g`). A score with a list is three loads in turn: the list's entry,
+  its block's word of the selection, the score. They sat behind the branches of a function
+  that returns early, so each was waited for by itself: 48 waits in the two passes, where a
+  softmax without a mask has two. Now eight entries are loaded together, then their words
+  and scores, the mask is a selection, and the first pass writes the masked scores back for
+  the second.
+- *Value sums* (`attn_vsum1_g`). A row's place is two loads in turn (the entry, its page of
+  the cache), then the row: three waits per step of eight positions. The entries are now
+  read two steps ahead and the pages one: 9.5 us. And 33 segments of 64 entries instead of
+  17 of 128: 6.6 (66 of 32: 6.2, but adding them up then takes 3.7).
+- *Adding up* (`attn_combine`) waited for one segment's sum per turn of its loop. Eight at a
+  time, added in the same order: 2.3 us with 17 segments, 2.8 with 33. Qwen 3.8 has the
+  same kernel and 118 segments 30,000 tokens deep.
+- *Prepare* (`attn_prep`) normalised and rotated the query, then the key, each with its
+  loads where they were used and seven barriers between them. Side by side, with all loads
+  first and three barriers: 4.2.
+- *Scores* (`attn_score1_g`) are not waits. With a quarter of the dimensions per workgroup
+  and four times the workgroups the step took the same 12.7 us; with a quarter of the work
+  done at all, 5.3; without the query's loads 13.1; without the keys' loads 6.4. It is the
+  keys: their cache is ordered by plane, `[head][plane][position]`, so that a wave of
+  neighbouring positions reads neighbouring words, and a chosen block of four positions is
+  16 bytes of each plane's 64-byte line. The 2 MB of keys a token needs come as 8 MB of
+  lines, which is 10 us at the card's bandwidth. (At the start of a context the step is
+  waits, 64 of them for 11 us.)
+
+A token 28,672 tokens into the text was then 5.51 ms on the 4-bit file and 5.04 on the 2-bit
+one (5.62 and 5.16). A prompt of those tokens went from 3,702 to 3,759 tok/s: the batch's
+softmax over a tile's list (`attn_soft_hg`) has the same three loads. The 300 tokens after
+the text are the same on both files, with 17 segments and with 33; against the reference,
+six tokens after 2,400 of the text are 6e-4 to 1.3e-3 off with the same top token.
+
+**The key cache, four planes interleaved.** Qwen 4's key cache is now
+`[plane / 4][position][plane % 4]` (`key_cache.glsl`, a specialisation constant of the three
+kernels that touch it; the other models keep theirs by plane and compile to what they had).
+A block of four positions is then one 64-byte line of each four planes, and a wave of
+neighbouring positions still reads neighbouring lines. The scores: 12.9 to 10.3 us, less
+than the fourth the reading became, because the 64 waits were next in line. A prompt of
+28,672 tokens 3,759 to 3,772 tok/s (its scores over a tile's list read the same blocks);
+prompts at the start of a context are level.
+
+**Then the scores in parts.** With the reading out of the way the split that had shown
+nothing before did: a workgroup per key head and quarter of the head's dimensions
+(`attn_score1_p`, `attn_score1_g_p`), each with 16 waits instead of 64, a row of scores per
+quarter. No step adds them up: the softmax reads four values where it read one, in the same
+wait, and writes the sum back in its first pass (`attn_soft_p`, `attn_soft_g_p`).
+
+| us per attention layer | scores | softmax |
+|---|---|---|
+| 28,672 tokens deep, whole | 10.3 | 3.7 |
+| in 2 / 4 / 8 parts | 7.3 / 7.1 / 7.4 | 3.7 / 4.0 / 4.4 |
+| at the start of a context, whole | 11.3 | 2.5 |
+| in 2 / 4 / 8 parts | 7.5 / 5.6 / 4.7 | 2.6 / 2.7 / 3.0 |
+
+Four parts. A token is 5.18 ms at the start of a context (5.25) and 5.45 deep in the text
+(5.51); on the 2-bit file 4.66 and 4.99 (4.72 and 5.04).
+
+**A text that parted, again.** The scores' sum in another order is a change in the last
+bit, and the 400 tokens of the rewrite task are no longer the same bytes (the code and prose
+tasks' are, and the 300 after the long text). The two ways give top logits 1e-4 apart for
+the first tokens and 1e-2 apart after fifty: the reference reports choices of experts decided
+by 5e-9, and an expert that falls the other way moves the logits by more than any rounding
+(0.55 at token 58). At token 76 the two best logits are 0.11 apart and the texts part.
+Against the reference, which takes the card's choices, 204 tokens one at a time are 5.54e-4
+off with the parts and 5.53e-4 without. With `--mtp` the rewrite is still the old text.
+
+**Two residuals that had kept the old way.** Where no mixer follows a block at once (before
+the layer with the n-gram embedding, and after the last layer) the residual was
+`q4_combine`, which waits for one load per expert and needs the block's partial results
+added up in a step before it: 18 us for the two, twice a token. A single token now takes
+`q4_resnorm4` there too, with any mixer's weights for the norm nobody reads (2.7 us), and
+after the last layer the output's own, so that its mixer finds the streams normalised.
+A token: 5.17 to 5.15 ms.
+
+**Deep, what is left** (per attention layer, us): the 45 before the attention, of which the
+choice's 12 and the indexer's scores' 9 are the floors; then the attention's five steps, 25
+(prepare 4.2, scores 7.1, softmax 4.0, value sums 6.6, adding up 2.8); the output product
+11. And once per token, at any depth: the logits' way to the host is 52 us (1 MB at the
+bus's speed) and the n-gram rows' way to the card 20.
+
 <a id="rules"></a>
+
+<a id="item-32"></a>
+
+## 32. The logits' way to the host: the card picks what the sampler reads
+
+Once per token, whatever the depth, the last step of a pass was a copy: the logits, 248,320
+floats, from the card's memory to the host's. 52 us by the timeline, of which the copy is
+37 (a megabyte at what the bus gives, 27 GB/s) and the rest the output product's sums, which
+nothing had waited for before. The host then copied the megabyte once more and read it a
+third time for the sampler: 0.06 ms of every token in all. A guess multiplies it: a
+megabyte per guessed position, 0.53 ms of a 14.4 ms pass of 16 tokens before the host has
+read any of it.
+
+The sampler does not need the megabyte. Since [item 30](#item-30) it takes the largest of
+every block of 64 logits first and then reads only the blocks with the k largest maxima,
+for k candidates: the k largest logits are in those (a logit in any other block has k larger
+ones before it). So the card does that part and sends the blocks (`GpuModel::top_blocks`):
+
+- `logit_bmax`: the largest of every block of 64, as a key that orders like the logits when
+  compared as integers, with the two zeros alike;
+- `logit_pick`: the k blocks with the largest keys, of equal keys the lower blocks first, which
+  is the order the host's sampler takes them in. The method is the sparse attention's choice
+  of blocks ([item 31](#item-31), `q4_idx_take`): a lane keeps 32 keys in registers, the k-th
+  largest is found by its bits, 8 at a time, and equal keys are ranked only where not all
+  of them are taken;
+- `logit_take`: the logits of those blocks, 260 bytes each with the block's number.
+
+| us per token | all the logits | k = 1 | k = 20 |
+|---|---|---|---|
+| the output product's sums, with the first step that waits | (in the copy) | 15 (with the maxima) | 15 |
+| choice of blocks | | 6 | 6 |
+| their logits, and the two copies | 52 | 3 | 3 |
+
+What the sampler draws from k blocks or more is what it drew from all the logits: the same
+candidates in the same order, since equal logits are ordered by token. `gfxi run` asks for
+one block (two with `--near`), `gfxi chat` and the server for as many as the sampler's
+top-k; without a top-k (or beyond 64) the logits cross as before. All the logits of the last
+token are still to be had (`logits()`, saved contexts, the conversation cache's
+checkpoints): they stay on the card and are fetched with a submission of their own when
+somebody asks. `GFX_NO_TOP=1` is the old way; `gfxi bench` sends one block as `gfxi run`
+does, `--top 0` all.
+
+| `UD-Q4_K_S` | all the logits | the sampler's blocks |
+|---|---|---|
+| One token at the start, the pass alone (4-bit / 2-bit file) | 193.9 / 215.9 tok/s | 196.8 / 219.0 |
+| 28,672 tokens into a text | 184.4 / 202.0 | 187.0 / 204.5 |
+| A guess of 16 tokens, all right | 14.4 ms | 13.9 |
+| `gfxi run`, 400 tokens of code / prose / a rewrite | 184.5 / 186.8 / 183.8 | 190.9 / 189.1 / 188.9 |
+| the same with `--mtp` | 239.7 / 222.1 / 240.6 | 245.2 / 230.1 / 250.5 (243 / 228 / 246 in the final run) |
+| Rewriting a file with lookup, 1,200 tokens (4-bit / 2-bit) | 823 / 797 | 881 / 850 |
+| the same sampled (temperature 0.7, top-k 20), 600 tokens | 744 | 787 |
+
+A token is 5.08 ms (5.15). The guesses gain most: every guessed position had its megabyte.
+
+`gfxi test-top` checks the card's choice against the host's from all the logits: on rows
+made for it (random, few values, all equal, negative ones with both zeros, the largest in
+the last short block, rising, falling, more blocks with the largest value than are taken),
+for 1, 2, 5, 20 and 64 blocks, and on the model's own logits one token at a time and as
+guesses with a wrong token at each place, where the logits fetched afterwards must be those
+of a run that sent them all. The texts are the same bytes with and without: greedy, sampled
+(temperature 0.7 with top-k 20 and lookup; 0.9 with top-k 40 and top-p 0.95), with `--mtp`,
+and the server's replies.
+
+Not done: Qwen 3.8 and Inkling still send all their logits (a smaller share of their tokens,
+0.3% of Qwen 3.8's 21 ms; Inkling's soft cap would be applied to the blocks). The output product's sums and the
+blocks' maxima could be one step.
+
+<a id="item-33"></a>
+
+## 33. Guesses that crossed the bus: a full card and buffers allocated on first use
+
+Through `gfxi serve` the prediction block of [item 29](#item-29) lost: 180 tok/s on a
+300-token reply where the server without it does 193, and `gfxi run --mtp` 243 to 251 on
+the same prompt. Lookup alone: 176. Both: 166. The replies were the same text each way.
+
+Timers around a guess's parts found the copy of the recurrent state, which a guess takes
+before it runs so that a wrong token can be undone: 0.19 ms in `gfxi run`, 2.45 ms in the
+server, for the same 66 MB on the card. 66 MB in 2.3 ms is 29 GB/s: what sixteen lanes of
+PCIe 4.0 carry, not what the card's memory does.
+
+The difference between the two commands is the context. `gfxi run` has a default of 8,192
+tokens; the server takes all the memory that is free after the weights, less `--reserve`
+(0.25 GiB), as `--ctx max` does. What the engine allocates later was not in that sum:
+
+| `UD-Q4_K_S` with `--mtp`, the server | free on the card |
+|---|---|
+| when the context is sized (0.25 GiB of it reserved, 0.68 GiB for the buffers counted) | 2,772 MiB |
+| after loading | 422 MiB |
+| after the first pass: five buffers of 96 MiB for the partial results of batched products ([item 23](#item-23)), an arena | 34 MiB |
+| the first guess: the copy of the state (63 MiB), the logits of 16 positions (16 MiB) | in system memory |
+
+Nothing fails. The driver places what the card cannot hold in system memory, the kernels
+run on it as on any buffer, and every guess copies the state over the bus (and reads its
+logits from there). Qwen 3.8 had the same in its server, with a state of 150 MB: 5.5 ms a
+guess, about a quarter of a token.
+
+Now the size of a context that fills the card leaves room for what is allocated on first
+use (`first_use_bytes`): the pool of partial results, the logits of 16 guessed tokens, a
+copy of the recurrent state, and the recurrent layers' inputs for the replay. Inkling is
+left as it was: its products are not split and 0.55 GiB stay free after a long prompt and
+guesses. `gfxi plan` counts the same.
+
+| The server at its default context, a 300-token reply, greedy | before | now |
+|---|---|---|
+| Qwen 4, neither lookup nor the prediction block | 193 tok/s | 193 |
+| lookup (53 of 145 guessed tokens right) | 176 | 212 |
+| `--mtp` (146 of 154 right) | 180 | 269 |
+| both | 166 | 265 |
+| Qwen 3.8, lookup (129 of 167 right, 259 tokens) | 77 to 80 | 84.5 |
+
+It is paid in context, which the earlier figures promised and the first pass then took from
+the reserve. Most of that was the pool: five buffers of 4 * 47,104 bytes per token of the
+batch capacity, 480 MiB for batches of 512 and 960 for 1,024, from a bound on the parts of
+one token's product times the batch. The bound was the wrong way round. A product is split
+only while it has fewer waves than its target (960 on the matrix instructions, at most
+2,560 workgroups on the portable kernels), so the more tokens a batch has, the fewer parts:
+parts * rows * tokens stays under 64 * 960 * 128 floats, 30 MiB, whatever the batch. Five
+buffers of that are 150 MiB, and no product is split differently (the logits' checksums
+for batches of 17 to 1,024 tokens are the same).
+
+| Largest context (`--ctx max`, desktop running, 0.25 GiB reserved) | before | first use counted | and the pool at 30 MiB a buffer |
+|---|---|---|---|
+| Qwen 4 `UD-Q4_K_S`, batches of 256 / 512 / 1,024 | 98,304 / 90,112 / 75,776 | 83,968 / 68,608 / 37,888 | 88,064 / 80,896 / 65,536 |
+| with `--mtp` (batches of 512) | 60,416 | 40,960 | 51,200 |
+| with the 8-bit cache | not measured | 102,400 | 120,832 |
+| Qwen 3.8 `UD-Q4_K_XL`, half precision / 8-bit | 118,784 / 218,112 | 111,616 / 203,776 | 112,640 / 206,848 |
+
+**Checked.** The replies are the same bytes before and after, and with and without the
+guesses. After two requests 0.46 GiB are free on the card (Qwen 4 with `--mtp`), 0.38
+for Qwen 3.8, and what the driver keeps in system memory does not grow with the first
+guess, nor with a prompt of 18,879 tokens in batches of 512 or 1,024. The checksums of
+Qwen 3.8 and Inkling are unchanged at a fixed context.
+
+<a id="item-34"></a>
+
+## 34. Qwen 4's prediction block by default
+
+Since [item 33](#item-33) the block of [item 29](#item-29) pays in the server as it does in
+`gfxi run`. What it costs is 0.55 GiB of weights and a 41st cache, and beside the 4-bit file
+that is context: 51,200 tokens with it, 80,896 without. `gfxi run` and `gfxi serve` now load
+it unless told (`--mtp`, `--no-mtp`):
+
+- a context that was asked for (`--ctx N`, or what `gfxi run` takes for its prompt): if it
+  still fits beside the block;
+- a context that fills the card (the server's default, `--ctx max`): if at least 40,960
+  tokens are left with the block.
+
+The engine decides when the trunk is on the card, from the memory that is then free and the
+block's size by the tensor list, and says what it did. 40,960 and not a rounder 50,000: the
+4-bit file leaves 51,200 with the desktop running, and a threshold one browser tab below
+that would make the default a matter of the day.
+
+| | by default | `--no-mtp` |
+|---|---|---|
+| `gfxi run`, 400 tokens of code / prose / a rewrite, `UD-Q4_K_S` | 244 / 227 / 251 tok/s | 190 / 191 / 186 |
+| the same, `UD-IQ2_XXS` | 249 / 241 / 254 | 212 / 208 / 206 |
+| `gfxi serve`, a 300-token reply (lookup on in both) | 265 | 212 |
+| the server's context, `UD-Q4_K_S` | 51,200 tokens | 80,896 |
+| the window it announces to Claude Code | 38,400 | 64,512 |
+| `gfxi run --ctx 70000` | left out, and said so | |
+
+What comes with it: a text can part from the plain one where two logits are nearly equal
+([item 30](#item-30); the rewrite on the 4-bit file does), prompts are 3 to 4% slower, and a
+saved context is loaded the way it was made (the error says so). `gfxi bench`, `gfxi chat`
+and the test commands take the block only when asked, as before. `gfxi plan` prints the
+context with the block.
+
+**Checked.** The texts by default are those of `--mtp` (three tasks, both files); the
+server's reply is the same bytes; the block on the card against the reference at 33
+positions of the real file 5.2e-4; the tiny model on the card and on Mesa's CPU driver,
+with a run by default (block loaded and used) and one with `--no-mtp`; Qwen 4's checksums
+for batches of 17 to 1,024 tokens and those of Qwen 3.8 and Inkling unchanged.
+
+<a id="item-35"></a>
+
+## 35. A context longer than the card holds: the older positions' caches in system memory
+
+Beside the 4-bit file 88,064 tokens of context fit, and the model was trained for a million.
+Of the 28,928 bytes a position costs on the card, 25,600 are caches of which a token reads
+little: the keys and values of the ten sparse layers (2,048 bytes each), read at the 2,048
+positions the indexer chose, and the indexer's raw keys (512 each), read once when their
+block of four is pooled. What a kernel reads of every position is the rest: the pooled block
+keys, and for a prompt batch the scores. So the caches can be somewhere slower, and
+system memory is: the card reads it over the bus at 27 to 29 GB/s ([item 33](#item-33),
+where that was the accident).
+
+**The worst case first.** All keys and values in system memory (`GFX_KV_HOST=1`), 28,672
+tokens deep in a text: generation 139 tok/s instead of 187, prompts 2,300 instead of 3,780.
+A token reads 42 MB of cache, which is 1.5 ms at the bus's rate, and 1.6 ms is what the
+attention's two kernels grew by (scores 1.00 ms and value sum 0.64 ms for the ten layers,
+both under 0.1 ms on the card). Usable, and a floor: whatever stays on the card is better.
+
+**One buffer, two memories.** The kernels address a cache by physical page through the page
+table, which is read at submission. With sparse binding (the driver has it, and so has
+Mesa's CPU driver) a buffer's ranges are bound to memory separately, 64 KiB at a time: each
+cache is still one buffer, its first pages on card memory and the others on system memory,
+and no kernel changes. `Device::alloc_split` makes one; the key cache, which is plane groups
+by position, gets a range per group. 64 KiB at 16 bytes of keys per position and group makes
+the unit 4,096 positions. A split buffer by itself costs nothing: 205 tok/s 28,672 deep
+either way.
+
+**Which positions.** New positions take a card page. When none is free, a page moves to
+system memory first: one that the conversation in use does not hold, else its oldest on the
+card (a copy of 26 MiB and a changed page table). So the card holds the newest positions,
+which are also the ones written. How much that is worth depends on the depth: 28,000 tokens
+deep a third of the chosen blocks are among the newest 4,096 positions; 245,000 deep, 5 to
+8% (uniform would be 1.7), the newest fifth has a fifth to a third, and the oldest 16,384
+positions 4 to 9% (uniform: 6.7). What decides the speed there is the share of the context
+on the card.
+
+Keeping the first pages of a conversation on the card as well (`GFX_TIER_KEEP=N`) was
+measured and is not the default: 245,760 deep with 0 / 4 / 8 / 16 / 32 pages kept,
+generation 129.6 / 134.9 / 135.5 / 137.4 / 137.1 tok/s and prompts 1,770 / 1,756 / 1,739 /
+1,716 / 1,598. The gain is this text's: the pages that make room lie in a stretch the model
+hardly attends to (2 to 7% of the choices for a fifth of the positions), and the prompt,
+which wants the recent positions at every depth on the way, pays. Choosing by what was
+attended to would need the choices on the host.
+
+**When.** Only for a context that was asked for and does not fit (`--ctx 262144`); the
+context that fills the card (`--ctx max`, the server's default) is on the card as before,
+and so is everything of Qwen 3.8 and Inkling, whose attention reads every position. The
+positions on the card are what is left after the weights, the working buffers and the 3,328
+bytes of every position; the engine says how many. The prediction block is left out of
+such a context unless `--mtp` asks for it: it takes card memory worth 30,000 positions.
+
+| `UD-Q4_K_S`, `--ctx 262144` | on the card | in system memory |
+|---|---|---|
+| half-precision cache | 57,344 positions | 204,800 (4.9 GiB) |
+| the same with `--mtp` | 24,576 | 237,568 (6.2 GiB) |
+| `--kv8` | 90,112 | 172,032 |
+
+| 245,760 tokens deep in a text (`bench --text … --deep`) | prompt, average over the text | generation |
+|---|---|---|
+| `UD-Q4_K_S`, 57,344 positions on the card | 1,770 tok/s | 129.6 tok/s |
+| the same, `--kv8` (90,112 on the card) | 2,141 | 142.9 |
+| `UD-IQ2_XXS`, all on the card | 2,738 | 173.3 |
+| `UD-IQ2_XXS`, split as the 4-bit file's (`GFX_TIER_CARD=57344`) | 1,797 | 137.6 |
+| 28,672 deep, `UD-IQ2_XXS`: plain buffers / split, all on the card / 8,192 on the card | 3,776 / 3,777 / 2,383 | 205.0 / 205.1 / 155.3 |
+
+So the split costs a fifth of generation and a third of the prompt speed at the far end,
+against the 2-bit file that holds it all, and a context within the card's part runs as
+before. A prompt of 249,410 tokens (this repository's notes and sources, with a code to
+remember in its first sentence) took 173 s on the 4-bit file, and the reply named the code,
+at 128 tok/s. With `--mtp` the prompt took 239 s and the reply came at 142; the 2-bit file,
+all on the card, 97 s and 166. These figures have [item 36](#item-36) in them, which this
+work found: without it the 4-bit file's 129.6 was 119.5.
+
+**Checked.** The 2-bit file with plain and with split buffers: the same reply after the
+249,410 tokens, of which 188 pages had moved. The tiny model, on the card and on Mesa's CPU
+driver: the conversation cache test with two of sixteen pages counted as on the card
+(`GFX_CARD_PAGES=2`), so that pages move at every turn; the logits after 9,733 tokens with
+split buffers, 8,192 positions on the card, the bits of the run with plain ones. The
+driver's counters during a split run: 5,000 MiB more in system memory than a context on the
+card has, which is the split's part and nothing else. CHECKSUMS35
+
+<a id="item-36"></a>
+
+## 36. The choice of blocks by what a pass sees, and beyond 131,072 positions
+
+A token 28,672 deep cost 5.02 ms in a context of 262,144 and 4.88 in one of 65,536, with
+plain buffers too. The timeline put it in the step where the choice of blocks runs beside
+the attention's products: `q4_idx_take` ([item 31](#item-31)) holds 32 blocks a lane, so
+1,024 lanes hold 131,072 positions, and the engine took it or the kernel it replaced,
+`q4_idx_pick`, by the context's *capacity*. Every context longer than 131,072 ran the slow
+choice from its first token: the 2-bit file's default, `UD-IQ3_S` with `--kv8`, and
+everything [item 35](#item-35) makes possible.
+
+Two changes:
+
+- The kernel goes by what a pass sees. A recorded pass exists per depth class, as it does
+  for the dense start of a context: `GpuModel::q4_far`.
+- A lane can hold two or four words of blocks (`q4_idx_take2`, `q4_idx_take4`; the same
+  source, 64 and 128 scores in registers), which covers 262,144 and 524,288 positions.
+  Beyond that `q4_idx_pick` is still what there is. ([Item 38](#item-38) replaced these two
+  kernels, and their switches, with one that keeps bits.)
+
+| Generation, `UD-IQ2_XXS` on the card | before | now |
+|---|---|---|
+| 28,672 deep in a context of 262,144 | 5.02 ms (199.1 tok/s) | 4.88 (205.0), as in a context of 65,536 |
+| 245,760 deep | 6.45 ms (155.1) | 5.77 (173.3), two words a lane |
+| 360,448 deep, a context of 393,216 | 7.58 ms (132.0) | 6.47 (154.6), four words a lane |
+| `UD-Q4_K_S`, the split context of item 35, 28,672 / 245,760 deep | 181.5 / 119.5 tok/s | 186.2 / 129.6 |
+
+245,760 deep the step is 72 us a layer where it was 139, and 24 at 28,672: what is left is
+the kernel's passes over 61,440 scores, an addition into shared memory for each. The other
+cost of depth is the indexer's scores, 55 us a layer for 61,440 block keys.
+
+On the way: the depth class went through `q4_ && q4_far(...)`, which makes a bool of it, so
+the four-word class would have run the two-word kernel on more blocks than it holds. The
+switch that was to show the old kernel's speed showed the new one's, and the timeline named
+the same kernel twice.
+
+**Checked.** The blocks the last 512 queries of the 245,760-token text chose: the same
+checksum with two words a lane and with `q4_idx_pick`. The reply after a prompt of 249,410
+tokens and after one of 365,990 (four words a lane): the same bytes as with
+`GFX_Q4_TAKE_WORDS=1` and `2`, which leave the wider kernels out. The tiny model on both
+drivers: the logits after 9,733 tokens with the two-word kernel, the four-word one
+(`GFX_Q4_TAKE_WIDE`) and `q4_idx_pick`, in a batch and from the list a single token takes,
+the bits of the default.
+
+<a id="item-37"></a>
+
+## 37. A weight of zero is not neutral: an earlier conversation in a reply's last bit
+
+Testing [item 38](#item-38)'s page return with two conversations asked in turn, the second
+one's reply differed between a context on the card, a split one and a split one without the
+return, while the first one's was the same in all three. Where a page is must not change a
+bit. It was not the pages: with plain buffers the second reply already depended on what the
+*first conversation* had been (a short one before it, or a long one), on Qwen 4 and, as it
+turned out, on Qwen 3.8.
+
+The way down, each step a pair of server runs:
+
+- `GFX_NO_ATTN_WMMA=1` (batch attention on the portable kernels): the dependence is gone.
+- The second conversation branches off the first after the 13 tokens they share, in a copy
+  of the first one's page. Zeroing what the copy holds beyond the branch, one buffer at a
+  time: the keys and the indexer's rows change nothing, the **values** remove the
+  dependence. Of the values, three rows: positions 525 to 527, where the first batch of
+  the prompt ends at 525.
+- Those rows are read. `attn_vsum_w` multiplies tiles of 16 positions, so a batch's value
+  sums run to the next multiple of 16, and `attn_soft` writes the weights there as zeros.
+  Zero times anything adds nothing, in arithmetic.
+
+On this card's matrix instruction it adds something. `gfxi test-wmma-zero`: one product of
+16x16 tiles, the weights of the last three positions zero, and the values under them changed:
+
+| The values under the weights of zero | sums that differ, of 256 |
+|---|---|
+| zeros instead | 32 |
+| the same values, a thousand times larger | 0 |
+| the same values, negated | 58 |
+| negative zeros | 26 |
+
+by one unit in the last place of the single-precision sum (on Mesa's CPU driver, which
+computes the product with ordinary arithmetic: none in any row). It is the sign, not the size;
+and it is by groups of four positions: with the zeros starting at position 4, 8 or 12 of
+the tile nothing differs, at any other start a fifth to a quarter of the sums do when the
+values are negated, even with a single weight that is not zero (so the sum is not the
+exact product either). A group of four whose
+weights are all zero is neutral; one that mixes a weight with zeros takes the signs of what
+the zeros multiply into its rounding.
+
+In the engine that is: the last query of a batch, in the group of four positions its own
+position is in, when the batch does not end on a multiple of four; and the rows after it
+are whatever the page held. A fresh conversation in a fresh context finds zeros there. A
+conversation that branched off another, or took over another's pages
+([item 35](#item-35) recycles them all the time), finds the other's rows. The attention's
+output is rounded to half precision for the next product, which has 13 bits fewer and so
+absorbs a change in the last single-precision bit all but once in about 8,192 values: so most batch ends leave no
+trace at all, a short test passes bit for bit, and a prompt of some thousand tokens flips
+a value somewhere, after which a model that chooses experts at near-ties
+([item 20](#item-20)) writes another reply.
+
+**The fix** is where the rows are written: for a batch on the matrix instructions,
+`attn_prep` (and `ink_prep` for Inkling's layers that attend to everything) writes zeros
+into the value rows from the batch's end to the next multiple of 16. They belong to the
+conversation's own page and are overwritten when their positions come.
+`GFX_NO_ZERO_AHEAD=1` leaves them. Within a batch the same thing remains by design: a
+query's sums carry the signs of the values of the tokens after it in its group of four,
+which is one more way a result depends on how a prompt was cut into batches, and no way
+for it to depend on anything else.
+
+**Checked.** `gfxi test-context <model> --history`: a prompt of 955 tokens in batches of
+19 (fifty batch ends), in a cache of zeros and in one whose every page another
+conversation filled; the logits bit for bit. Qwen 3.8 and Qwen 4 (`UD-IQ2_XXS`,
+`UD-Q4_K_S`), half-precision and 8-bit cache: the same bits, and with
+`GFX_NO_ZERO_AHEAD=1` they differ in every one of those. The server: the second
+conversation's reply after a long first one and after a short one, on plain buffers, on
+split ones and without the page return: four different replies before, one after. A
+fresh context computes what it did: the checksums of all three models are unchanged.
+Not shown to matter: Inkling (its conversations are evaluated from position 0; the two
+replies agreed with and without the fix); not examined: the places of its ring that a
+query does not count, which have weights of zero too.
+
+<a id="item-38"></a>
+
+## 38. Deep contexts: the choice of blocks from bits, pages that come back, the 8-bit cache
+
+Three of the points [items 35](#item-35) and [36](#item-36) left open.
+
+**The choice of blocks.** 245,760 tokens deep the kernel was 104 us a layer by itself
+(72 in the pass, beside the products), and cut short at each of its stages: loading
+61,440 scores 2 us, the first counting pass 53, the list of positions 45. A workgroup
+with shared memory runs on one compute unit, about one instruction of one wave per
+cycle, so the kernel costs its instructions per lane times 32 waves; `q4_idx_take` with
+two words of blocks a lane had code for 64 scores in every stage, and the first pass is
+an addition into shared memory for each of 61,440 scores.
+
+`q4_idx_far` keeps bits, not scores:
+
+- A bound first. Each lane's largest score among 32 of its blocks, and of those 1,024
+  maxima the 512th largest, to 16 bits: two passes with one addition per lane. At least
+  512 scores are at or above it, so nothing below it is taken.
+- The scores are read once more, four to a load, and compared with the bound: about a
+  fiftieth remain as candidates, a bit each.
+- The 512th largest of the candidates by its bits, from the first bit in which the bound
+  and the largest score differ; a candidate's score is loaded when it is needed. The list
+  of positions is written from the bits that are set.
+
+It needs 512 full lanes, which a query that sees more than 131,072 positions has with
+two words a lane, and so on with four and eight: `q4_idx_far2`, `4` and `8` take the
+place of the two wider register kernels and reach 1,048,576 positions (`q4_idx_pick`
+beyond). A one-word variant from 65,536 positions was faster by itself (9 us against 21
+to 30) and gained nothing in the pass: 5.11 ms a token 106,496 deep either way, the
+step waits for the products there. It is not built.
+
+| The kernel alone, with the list (`gfxi test-take --time`) | registers, 2 / 4 words | `q4_idx_far` |
+|---|---|---|
+| 61,440 blocks, scores that differ | 69 us | 12.8 |
+| 131,072 blocks | 190 | 24.7 |
+| 262,144 blocks | | 61 |
+| 61,440 / 131,072 blocks, all scores equal | 230 / 451 | 37 / 74 |
+
+| Generation, `UD-IQ2_XXS` on the card | item 36 | now |
+|---|---|---|
+| 245,760 deep | 5.77 ms (173.3 tok/s) | 5.35 (186.7); `q4_idx_pick` there: 6.44 |
+| 360,448 deep, a context of 393,216 | 6.47 ms (154.6) | 5.76 (173.5) |
+| 28,672 deep | 4.88 ms | the same kernel as before |
+| `UD-Q4_K_S`, the split context, 245,760 deep (`--kv8`) | 129.6 tok/s (142.9) | 136.5 (151.9) |
+
+What depth costs now is the indexer's scores: 49 us a layer for 61,440 block keys,
+which is the 0.47 ms between 28,672 and 245,760 deep. They are 31 MB read per layer
+and token.
+
+`gfxi test-take` is the kernels' own test, since the tiny model reaches none of these
+depths: scores made for it (all different, few values with the boundary among equal
+ones, all equal), 19 sizes from 513 to 262,144 blocks either side of where the engine
+changes kernels, the bitmap and the list against the host's choice.
+
+**Pages that come back.** In a split context `free_page` takes another conversation's
+card pages first, so a conversation the server returns to found its newest pages in
+system memory and nothing brought them back. `seq_select` now does
+(`GpuModel::pages_to_card`): its newest pages, as many as the card holds, each in
+exchange for a card page of another conversation or one of its own older ones, through a
+free page. `UD-IQ2_XXS` with 8,192 of 65,536 positions on the card, two conversations of
+18,900 tokens asked in turn: a reply to the one returned to came at 151.6 tok/s and
+comes at 164.5 (166.3 the first time, 204 with everything on the card). An exchange is
+two copies of a page; `GFX_TIER_NO_RETURN=1` leaves the pages where they are.
+
+**The 8-bit cache at depth.** Against the CPU reference, with `--follow`, after 7,277
+tokens in batches of 512: the worst step 4.77e-2, the same batch token that is 4.70e-2
+with the half-precision cache, the others 2.5e-3 to 8.0e-3 (half precision: 1.0e-3 to
+2.9e-3), and no top token differs in 17 steps. At 246,134 tokens there is no reference
+to run, so against the half-precision cache on the same file (`UD-IQ2_XXS`): the logits
+differ by 2.6e-2 of the largest, where two half-precision runs with batches of 256 and
+512 differ by 2.3e-2; the same top token, the same three largest. The 4-bit file with
+`--ctx 262144 --kv8`: the code in the first sentence of the 249,410-token prompt is
+recalled.
+
+**Checked.** The blocks the last 512 queries of the 245,760-token text chose: the
+checksum of item 36. The replies after 249,410 and 365,990 tokens: the same bytes as
+before. The tiny model on both drivers: the logits after 9,733 tokens with the register
+kernel throughout, with two and eight words a lane of the new one, and with
+`q4_idx_pick`.
 
 ## Two rules for measuring on this card
 

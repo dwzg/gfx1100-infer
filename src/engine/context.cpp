@@ -24,6 +24,8 @@ ContextCache::Conv *ContextCache::add_conv(int seq) {
 }
 
 const std::vector<float> &ContextCache::logits() const { return m_.logits(); }
+LogitView ContextCache::view() const { return m_.view(); }
+void ContextCache::top_blocks(int k) { m_.top_blocks(k > 0 && k <= m_.top_max() ? k : 0); }
 int ContextCache::length() const { return (int)cur_->tokens.size(); }
 int ContextCache::limit() const { return m_.n_ctx(); }
 
@@ -263,7 +265,7 @@ ContextCache::Result ContextCache::prepare(const std::vector<int32_t> &prompt, c
         while (next_mark < stops.size() && stops[next_mark] <= done) next_mark++;
         int upto = std::min(n, done + chunk);
         if (next_mark < stops.size()) upto = std::min(upto, stops[next_mark]);
-        m_.eval(prompt.data() + done, upto - done);
+        m_.eval_view(prompt.data() + done, upto - done);
         cur_->tokens.insert(cur_->tokens.end(), prompt.begin() + done, prompt.begin() + upto);
         done = upto;
         if (next_mark < stops.size() && stops[next_mark] == done) {
@@ -301,12 +303,21 @@ bool ContextCache::push(int32_t token) {
     if (len + 1 > m_.n_ctx()) return false;
     while (m_.pages_needed(cur_->seq, len + 1) > m_.pages_free())
         if (!evict_one(cur_)) return false;
-    m_.eval(&token, 1);
+    m_.eval_view(&token, 1);
     cur_->tokens.push_back(token);
     return true;
 }
 
-bool ContextCache::push_guess(const int32_t *tokens, int n, const std::function<int32_t(const float *)> &next, std::vector<int32_t> &out) {
+int32_t ContextCache::draft_top(int32_t token) {
+    if (!m_.has_draft()) return -1;
+    const int len = (int)cur_->tokens.size();
+    if (len + 2 > m_.n_ctx()) return -1;
+    while (m_.pages_needed(cur_->seq, len + 2) > m_.pages_free())
+        if (!evict_one(cur_)) return -1;
+    return m_.draft_top(token);
+}
+
+bool ContextCache::push_guess(const int32_t *tokens, int n, const std::function<int32_t(const LogitView &)> &next, std::vector<int32_t> &out) {
     const int len = (int)cur_->tokens.size();
     if (len + 1 > m_.n_ctx()) return false;
     n = std::max(1, std::min({n, m_.guess_max(), m_.n_ctx() - len}));

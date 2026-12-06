@@ -11,6 +11,12 @@ void main() {
     uint i = gl_GlobalInvocationID.x;
     if (i >= pc.n) return;
     float t = 0.0;
-    for (uint s = 0u; s < pc.segs; s++) t += part[s * pc.stride + i];
+    // eight loads at a time, in a loop of known length, and added in the order of the segments:
+    // loaded in a loop of `segs` rounds, each load was waited for before the next was sent
+    for (uint k = 0u; k < pc.segs; k += 8u) {
+        float v[8];
+        for (uint j = 0u; j < 8u; j++) v[j] = part[min(k + j, pc.segs - 1u) * pc.stride + i];
+        for (uint j = 0u; j < 8u; j++) t = k + j < pc.segs ? t + v[j] : t;
+    }
     y[i] = t;
 }

@@ -190,6 +190,7 @@ Device::Device(const std::string &select_in) {
             queue_family_ = i;
             found = true;
         }
+    const bool sparse = found && f2.features.sparseBinding && (qf[queue_family_].queueFlags & VK_QUEUE_SPARSE_BINDING_BIT);
     if (!found) throw std::runtime_error("device has no compute queue");
 
     // Enable exactly the features the kernels use.
@@ -201,6 +202,7 @@ Device::Device(const std::string &select_in) {
     VkPhysicalDevicePipelineExecutablePropertiesFeaturesKHR epe{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_EXECUTABLE_PROPERTIES_FEATURES_KHR};
     e2.features.shaderInt16 = VK_TRUE;
     e2.features.shaderInt64 = f2.features.shaderInt64;
+    e2.features.sparseBinding = sparse ? VK_TRUE : VK_FALSE;
     e11.storageBuffer16BitAccess = VK_TRUE;
     e12.shaderFloat16 = VK_TRUE;
     e12.shaderInt8 = VK_TRUE;
@@ -241,6 +243,19 @@ Device::Device(const std::string &select_in) {
     dci.ppEnabledExtensionNames = enabled.data();
     check(vkCreateDevice(phys_, &dci, nullptr, &dev_), "vkCreateDevice");
     vkGetDeviceQueue(dev_, queue_family_, 0, &queue_);
+    if (sparse) {   // the granularity of a sparse buffer's ranges
+        VkBufferCreateInfo bci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+        bci.flags = VK_BUFFER_CREATE_SPARSE_BINDING_BIT;
+        bci.size = 1 << 20;
+        bci.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
+        VkBuffer b;
+        if (vkCreateBuffer(dev_, &bci, nullptr, &b) == VK_SUCCESS) {
+            VkMemoryRequirements req;
+            vkGetBufferMemoryRequirements(dev_, b, &req);
+            caps_.sparse_align = req.alignment;
+            vkDestroyBuffer(dev_, b, nullptr);
+        }
+    }
     push_descriptor_ = (PFN_vkCmdPushDescriptorSetKHR)vkGetDeviceProcAddr(dev_, "vkCmdPushDescriptorSetKHR");
     if (!push_descriptor_) throw std::runtime_error("vkCmdPushDescriptorSetKHR is not available");
     {
@@ -288,6 +303,11 @@ Device::~Device() {
                 vkDestroyBuffer(dev_, a.buf, nullptr);
                 vkFreeMemory(dev_, a.mem, nullptr);
             }
+        for (auto &s : splits_) {
+            vkDestroyBuffer(dev_, s.buf, nullptr);
+            if (s.card) vkFreeMemory(dev_, s.card, nullptr);
+            if (s.host) vkFreeMemory(dev_, s.host, nullptr);
+        }
         if (cache_) vkDestroyPipelineCache(dev_, cache_, nullptr);
         if (layout_) vkDestroyPipelineLayout(dev_, layout_, nullptr);
         if (set_layout_) vkDestroyDescriptorSetLayout(dev_, set_layout_, nullptr);
@@ -362,6 +382,72 @@ Buffer Device::alloc_from(std::vector<Arena> &arenas, uint64_t size, bool host) 
     a.used = size;
     return Buffer{a.buf, 0, size, a.mapped};
 }
+Buffer Device::alloc_split(uint64_t size, const std::vector<std::pair<uint64_t, uint64_t>> &host_ranges) {
+    const uint64_t al = caps_.sparse_align;
+    if (!al) throw std::runtime_error("internal: this device has no sparse binding");
+    size = (size + al - 1) / al * al;
+    if (size > caps_.max_storage_range)
+        throw std::runtime_error("internal: buffer of " + std::to_string(size) + " bytes exceeds the device's storage binding limit");
+    Split sp{};
+    VkBufferCreateInfo bci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+    bci.flags = VK_BUFFER_CREATE_SPARSE_BINDING_BIT;
+    bci.size = size;
+    bci.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+    check(vkCreateBuffer(dev_, &bci, nullptr, &sp.buf), "vkCreateBuffer (sparse)");
+    VkMemoryRequirements req;
+    vkGetBufferMemoryRequirements(dev_, sp.buf, &req);
+    // the ranges of each kind, in the buffer's order, packed into one allocation per kind
+    std::vector<VkSparseMemoryBind> binds;
+    uint64_t at = 0, card_bytes = 0, host_bytes = 0;
+    auto add = [&](uint64_t off, uint64_t bytes, bool host) {
+        if (!bytes) return;
+        VkSparseMemoryBind b{};
+        b.resourceOffset = off;
+        b.size = bytes;
+        b.memoryOffset = host ? host_bytes : card_bytes;
+        b.flags = host ? 1u : 0u;   // (which memory: replaced by the handle below)
+        binds.push_back(b);
+        (host ? host_bytes : card_bytes) += bytes;
+    };
+    for (auto [off, bytes] : host_ranges) {
+        if (off % al || bytes % al || off < at || off + bytes > size)
+            throw std::runtime_error("internal: split buffer ranges must be aligned, ordered and apart");
+        add(at, off - at, false);
+        add(off, bytes, true);
+        at = off + bytes;
+    }
+    add(at, size - at, false);
+    auto memory = [&](uint64_t bytes, bool host) -> VkDeviceMemory {
+        if (!bytes) return VK_NULL_HANDLE;
+        VkMemoryAllocateInfo mai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+        mai.allocationSize = bytes;
+        mai.memoryTypeIndex = find_memory_type(req.memoryTypeBits, host);
+        VkDeviceMemory m;
+        if (vkAllocateMemory(dev_, &mai, nullptr, &m) != VK_SUCCESS)
+            throw std::runtime_error("out of " + std::string(host ? "system" : "GPU") + " memory allocating " + std::to_string(bytes >> 20) + " MiB (" +
+                                     std::to_string(allocated_ >> 20) + " MiB of GPU memory already in use)");
+        return m;
+    };
+    sp.card = memory(card_bytes, false);
+    sp.host = memory(host_bytes, true);
+    for (VkSparseMemoryBind &b : binds) {
+        b.memory = b.flags ? sp.host : sp.card;
+        b.flags = 0;
+    }
+    VkSparseBufferMemoryBindInfo bi{};
+    bi.buffer = sp.buf;
+    bi.bindCount = (uint32_t)binds.size();
+    bi.pBinds = binds.data();
+    VkBindSparseInfo info{VK_STRUCTURE_TYPE_BIND_SPARSE_INFO};
+    info.bufferBindCount = 1;
+    info.pBufferBinds = &bi;
+    check(vkQueueBindSparse(queue_, 1, &info, VK_NULL_HANDLE), "vkQueueBindSparse");
+    check(vkQueueWaitIdle(queue_), "vkQueueWaitIdle");
+    allocated_ += card_bytes;
+    splits_.push_back(sp);
+    return Buffer{sp.buf, 0, size, nullptr};
+}
+
 uint64_t Device::vram_free() const {
     VkPhysicalDeviceMemoryBudgetPropertiesEXT budget{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT};
     VkPhysicalDeviceMemoryProperties2 mp{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PROPERTIES_2};
@@ -544,7 +630,7 @@ VkPipeline Device::build_pipeline(const std::string &shader, const std::vector<u
     return pipe;
 }
 
-const Pipeline *Device::pipeline(const std::string &shader, const std::vector<uint32_t> &spec, uint32_t subgroup) {
+const Pipeline *Device::pipeline(const std::string &shader, const std::vector<uint32_t> &spec, uint32_t subgroup, bool base) {
     // Waves of 32 unless a kernel asks otherwise. RADV's own choice for compute on these cards is
     // 64, and with it an undervolted 7900 XTX did not always compute the same thing twice: the
     // portable batched kernels gave a different result in 55 of 144 runs of a 1,513-token prompt,
@@ -566,13 +652,13 @@ const Pipeline *Device::pipeline(const std::string &shader, const std::vector<ui
             }
         }
     }
-    std::string key = shader + "/" + std::to_string(subgroup);
+    std::string key = shader + "/" + std::to_string(subgroup) + (base ? "b" : "");
     for (uint32_t s : spec) key += ":" + std::to_string(s);
     auto &slot = pipelines_[key];
     if (!slot) {
         slot = std::make_unique<Pipeline>();
         slot->name = shader;
-        slot->handle = build_pipeline(shader, spec, subgroup, 0);
+        slot->handle = build_pipeline(shader, spec, subgroup, base ? VK_PIPELINE_CREATE_DISPATCH_BASE_BIT : 0);
     }
     return slot.get();
 }
@@ -624,6 +710,8 @@ std::string Device::describe_pipeline(const std::string &shader, const std::vect
 
 // ---- Program ----
 
+static const uint32_t k_stamps = 16384;
+
 Program::Program(Device &dev) : dev_(dev), profile_(dev.profiling() || env(Env::TRACE)) {
     VkCommandBufferAllocateInfo ai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
     ai.commandPool = dev_.pool_;
@@ -634,11 +722,27 @@ Program::Program(Device &dev) : dev_(dev), profile_(dev.profiling() || env(Env::
     check(vkCreateFence(dev_.dev_, &fi, nullptr, &fence_), "vkCreateFence");
     VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
     check(vkBeginCommandBuffer(cmd_, &bi), "vkBeginCommandBuffer");
+    if (dev_.timeline_ && !profile_) {
+        VkQueryPoolCreateInfo qi{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
+        qi.queryType = VK_QUERY_TYPE_TIMESTAMP;
+        qi.queryCount = k_stamps;
+        check(vkCreateQueryPool(dev_.dev_, &qi, nullptr, &stamp_pool_), "vkCreateQueryPool");
+        vkCmdResetQueryPool(cmd_, stamp_pool_, 0, k_stamps);
+        stamps_ = true;
+    }
 }
 Program::~Program() {
+    if (stamp_pool_) vkDestroyQueryPool(dev_.dev_, stamp_pool_, nullptr);
     vkDestroyFence(dev_.dev_, fence_, nullptr);
     if (!segs_.empty()) vkFreeCommandBuffers(dev_.dev_, dev_.pool_, (uint32_t)segs_.size(), segs_.data());
     vkFreeCommandBuffers(dev_.dev_, dev_.pool_, 1, &cmd_);
+}
+
+// Timeline: the device's clock when it gets here, which is after everything the step waits for.
+void Program::stamp(const std::string &name) {
+    if (!stamps_ || stamp_names_.size() >= k_stamps) return;
+    vkCmdWriteTimestamp(cmd_, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, stamp_pool_, (uint32_t)stamp_names_.size());
+    stamp_names_.push_back(name);
 }
 
 // Profiling: close the command buffer recorded so far as a step called `name` and start the next.
@@ -739,7 +843,7 @@ void Program::prepare(const Pipeline *p, const std::vector<Binding> &bindings, c
 }
 
 // Diagnostic: GFX_SKIP=a,b leaves out every step whose "label kernel" name contains one of the
-// given strings. The results are then wrong; what it shows is the time of a forward pass without
+// given strings (a copy's is "label_copy"). The results are then wrong; what it shows is the time of a forward pass without
 // those steps, in one submission, which the per-step profile (separate submissions) cannot.
 static bool skipped(const std::string &name) {
     static const std::vector<std::string> pats = [] {
@@ -765,24 +869,38 @@ void Program::dispatch(const Pipeline *p, const std::vector<Binding> &bindings, 
     if (gx == 0 || gy == 0 || gz == 0) return;
     if (skipped(label_ + "_" + p->name)) return;
     prepare(p, bindings, pc, pc_bytes);
+    stamp(label_ + " " + p->name);
     vkCmdDispatch(cmd_, gx, gy, gz);
+    if (profile_) next_segment(label_ + " " + p->name);
+}
+
+void Program::dispatch_base(const Pipeline *p, const std::vector<Binding> &bindings, const void *pc, size_t pc_bytes, uint32_t base_x, uint32_t gx,
+                            uint32_t gy) {
+    if (gx == 0 || gy == 0) return;
+    if (skipped(label_ + "_" + p->name)) return;
+    prepare(p, bindings, pc, pc_bytes);
+    stamp(label_ + " " + p->name);
+    vkCmdDispatchBase(cmd_, base_x, 0, 0, gx, gy, 1);
     if (profile_) next_segment(label_ + " " + p->name);
 }
 
 void Program::dispatch_indirect(const Pipeline *p, const std::vector<Binding> &bindings, const void *pc, size_t pc_bytes, const Buffer &args) {
     if (skipped(label_ + "_" + p->name)) return;
     prepare(p, bindings, pc, pc_bytes);
+    stamp(label_ + " " + p->name);
     vkCmdDispatchIndirect(cmd_, args.handle, args.offset);
     if (profile_) next_segment(label_ + " " + p->name);
 }
 
 void Program::copy(const Buffer &src, const Buffer &dst) {
+    if (skipped(label_ + "_copy")) return;
     if (before_step) before_step({R(src), W(dst)});
     Range rs{src.handle, src.offset, src.offset + src.size}, rd{dst.handle, dst.offset, dst.offset + dst.size};
     if (overlaps(pending_writes_, rs) || overlaps(pending_writes_, rd) || overlaps(pending_reads_, rd)) barrier();
     pending_reads_.push_back(rs);
     pending_writes_.push_back(rd);
     VkBufferCopy region{src.offset, dst.offset, std::min(src.size, dst.size)};
+    stamp(label_ + " copy");
     vkCmdCopyBuffer(cmd_, src.handle, dst.handle, 1, &region);
     if (profile_) next_segment("copy");
 }
@@ -807,6 +925,7 @@ void Program::finish() {
     if (finished_) return;
     // Make results visible to the host and to later submissions.
     barrier();
+    stamp("end");
     check(vkEndCommandBuffer(cmd_), "vkEndCommandBuffer");
     finished_ = true;
 }
@@ -836,6 +955,20 @@ void Program::run() {
         e.seconds += std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     }
     submit(cmd_);
+    if (stamps_ && stamp_names_.size() > 1) {
+        std::vector<uint64_t> t(stamp_names_.size());
+        check(
+            vkGetQueryPoolResults(dev_.dev_, stamp_pool_, 0, (uint32_t)t.size(), t.size() * 8, t.data(), 8, VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT),
+            "vkGetQueryPoolResults");
+        VkPhysicalDeviceProperties pp;
+        vkGetPhysicalDeviceProperties(dev_.phys_, &pp);
+        for (size_t i = 0; i + 1 < t.size(); i++) {
+            Device::ProfileEntry &e = dev_.profile_data_[stamp_names_[i]];
+            e.name = stamp_names_[i];
+            e.count++;
+            e.seconds += double(t[i + 1] - t[i]) * pp.limits.timestampPeriod * 1e-9;
+        }
+    }
 }
 
 }  // namespace gfx

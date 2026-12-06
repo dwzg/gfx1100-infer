@@ -1,0 +1,59 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+// Qwen 4's multi-token-prediction block, its input. For token t of the batch and stream s the
+// block reads a row of 2n elements: the token's embedding, RMS-normalised with the weights we,
+// and stream s as the trunk left it one position back, normalised with wh (per stream). That
+// position is token t - 1 of the batch (res, the trunk's streams after its last layer), or for
+// the first token the last position of the pass before (hp; zero at the start of a text, which
+// normalises to zero). One workgroup per half row, a block of 16 elements per lane as in
+// norm2.comp; writes the row and the sums over blocks of 16 the quantised matrix kernels consume.
+#include "common.glsl"
+layout(local_size_x = 512) in;
+layout(binding = 0) readonly buffer BE { vec4 e[]; };
+layout(binding = 1) readonly buffer BR { vec4 res[]; };
+layout(binding = 2) readonly buffer BH { vec4 hp[]; };
+layout(binding = 3) readonly buffer BWE { vec4 we[]; };
+layout(binding = 4) readonly buffer BWH { vec4 wh[]; };
+layout(binding = 5) writeonly buffer BY { vec4 y[]; };
+layout(binding = 6) writeonly buffer BYS { float ys[]; };
+layout(push_constant) uniform PC { uint n; uint hc; float eps; } pc;
+shared float part[512];
+
+void main() {
+    uint b = 16u * gl_LocalInvocationID.x, g = gl_WorkGroupID.x, row = g >> 1, t = row / pc.hc, s = row % pc.hc;
+    bool stream = (g & 1u) != 0u, on = b < pc.n;
+    vec4 v0 = vec4(0.0), v1 = vec4(0.0), v2 = vec4(0.0), v3 = vec4(0.0);
+    if (on) {
+        if (!stream) {
+            uint i = (t * pc.n + b) >> 2;
+            v0 = e[i]; v1 = e[i + 1u]; v2 = e[i + 2u]; v3 = e[i + 3u];
+        } else if (t == 0u) {
+            uint i = (s * pc.n + b) >> 2;
+            v0 = hp[i]; v1 = hp[i + 1u]; v2 = hp[i + 2u]; v3 = hp[i + 3u];
+        } else {
+            uint i = (((t - 1u) * pc.hc + s) * pc.n + b) >> 2;
+            v0 = res[i]; v1 = res[i + 1u]; v2 = res[i + 2u]; v3 = res[i + 3u];
+        }
+    }
+    float tot = subgroupAdd(dot(v0, v0) + dot(v1, v1) + dot(v2, v2) + dot(v3, v3));
+    if (gl_SubgroupInvocationID == 0u) part[gl_SubgroupID] = tot;
+    barrier();
+    float all = 0.0;
+    for (uint k = 0u; k < gl_NumSubgroups; k++) all += part[k];
+    float scale = inversesqrt(all / float(pc.n) + pc.eps);
+    if (on) {
+        if (stream) {
+            uint wi = (s * pc.n + b) >> 2;
+            v0 *= scale * wh[wi]; v1 *= scale * wh[wi + 1u]; v2 *= scale * wh[wi + 2u]; v3 *= scale * wh[wi + 3u];
+        } else {
+            uint wi = b >> 2;
+            v0 *= scale * we[wi]; v1 *= scale * we[wi + 1u]; v2 *= scale * we[wi + 2u]; v3 *= scale * we[wi + 3u];
+        }
+        uint o = g * pc.n + b;
+        y[o >> 2] = v0; y[(o >> 2) + 1u] = v1; y[(o >> 2) + 2u] = v2; y[(o >> 2) + 3u] = v3;
+        vec4 sum = v0 + v1 + v2 + v3;
+        ys[o >> 4] = sum.x + sum.y + sum.z + sum.w;
+    }
+}

@@ -12,6 +12,24 @@ namespace {
 const Json k_null;
 const std::string k_empty;
 
+// The length of the well-formed UTF-8 sequence that starts at s[i], a byte of 0x80 or more; 0 if
+// there is none (a stray continuation byte, an overlong form, a surrogate, a cut-off sequence).
+size_t utf8_sequence(std::string_view s, size_t i) {
+    const unsigned char c = (unsigned char)s[i];
+    const size_t len = c >= 0xF0 ? 4 : c >= 0xE0 ? 3 : c >= 0xC2 ? 2 : 0;
+    bool ok = len != 0 && i + len <= s.size() && c < 0xF5;
+    for (size_t k = 1; ok && k < len; k++) ok = ((unsigned char)s[i + k] & 0xC0) == 0x80;
+    if (ok && len == 3) {
+        const uint32_t cp = ((c & 15u) << 12) | (((unsigned char)s[i + 1] & 63u) << 6);
+        ok = cp >= 0x800 && !(cp >= 0xD800 && cp < 0xE000);
+    }
+    if (ok && len == 4) {
+        const uint32_t cp = ((c & 7u) << 18) | (((unsigned char)s[i + 1] & 63u) << 12);
+        ok = cp >= 0x10000 && cp < 0x110000;
+    }
+    return ok ? len : 0;
+}
+
 struct Parser {
     std::string_view t;
     size_t p = 0;
@@ -54,8 +72,20 @@ struct Parser {
         p++;   // opening quote
         for (;;) {
             size_t run = p;
-            while (p < t.size() && t[p] != '"' && t[p] != '\\') p++;
-            o.append(t.substr(run, p - run));
+            bool ascii = true;
+            for (; p < t.size() && t[p] != '"' && t[p] != '\\'; p++) ascii = ascii && (unsigned char)t[p] < 0x80;
+            // Bytes that are not UTF-8 become U+FFFD here, as the writer would make them: two
+            // member names that the writer would write alike are then one member when read, and
+            // what is written reads back as the same document.
+            const std::string_view raw = t.substr(run, p - run);
+            if (ascii) o.append(raw);
+            else
+                for (size_t i = 0; i < raw.size();) {
+                    const size_t len = (unsigned char)raw[i] < 0x80 ? 1 : utf8_sequence(raw, i);
+                    if (len != 0) o.append(raw.substr(i, len));
+                    else o += "\xEF\xBF\xBD";
+                    i += len != 0 ? len : 1;
+                }
             if (p >= t.size()) fail("unterminated string");
             if (t[p++] == '"') return o;
             if (p >= t.size()) fail("unterminated string");
@@ -255,18 +285,8 @@ void json_quote(std::string &out, std::string_view s) {
             continue;
         }
         // Copy a well-formed multi-byte sequence, replace anything else.
-        size_t len = c >= 0xF0 ? 4 : c >= 0xE0 ? 3 : c >= 0xC2 ? 2 : 0;
-        bool ok = len != 0 && i + len <= s.size() && c < 0xF5;
-        for (size_t k = 1; ok && k < len; k++) ok = ((unsigned char)s[i + k] & 0xC0) == 0x80;
-        if (ok && len == 3) {
-            uint32_t cp = ((c & 15u) << 12) | (((unsigned char)s[i + 1] & 63u) << 6);
-            ok = cp >= 0x800 && !(cp >= 0xD800 && cp < 0xE000);
-        }
-        if (ok && len == 4) {
-            uint32_t cp = ((c & 7u) << 18) | (((unsigned char)s[i + 1] & 63u) << 12);
-            ok = cp >= 0x10000 && cp < 0x110000;
-        }
-        if (ok) {
+        const size_t len = utf8_sequence(s, i);
+        if (len != 0) {
             out.append(s.substr(i, len));
             i += len;
         } else {

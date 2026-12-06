@@ -26,20 +26,29 @@ void main() {
 #ifdef PAIRED
     vec4 p[8];
     for (uint k = 0u; k < 8u; k++) p[k] = g[8u * blk + k];
-    for (uint s = 1u; s < pc.g_segs; s++) {
-        uint o = s * (pc.g_stride >> 2) + 8u * blk;
-        for (uint k = 0u; k < 8u; k++) p[k] += g[o + k];
+    // four segments' loads at a time, added in the segments' order (see psum.comp)
+    for (uint s = 1u; s < pc.g_segs; s += 4u) {
+        vec4 q[32];
+        for (uint j = 0u; j < 4u; j++) {
+            uint o = min(s + j, pc.g_segs - 1u) * (pc.g_stride >> 2) + 8u * blk;
+            for (uint k = 0u; k < 8u; k++) q[8u * j + k] = g[o + k];
+        }
+        for (uint j = 0u; j < 4u; j++)
+            if (s + j < pc.g_segs) for (uint k = 0u; k < 8u; k++) p[k] += q[8u * j + k];
     }
     for (uint k = 0u; k < 4u; k++) { G[k] = vec4(p[2u * k].xz, p[2u * k + 1u].xz); U[k] = vec4(p[2u * k].yw, p[2u * k + 1u].yw); }
 #else
     for (uint k = 0u; k < 4u; k++) { G[k] = g[4u * blk + k]; U[k] = u[4u * blk + k]; }
-    for (uint s = 1u; s < pc.g_segs; s++) {
-        uint o = s * (pc.g_stride >> 2) + 4u * blk;
-        for (uint k = 0u; k < 4u; k++) G[k] += g[o + k];
-    }
-    for (uint s = 1u; s < pc.u_segs; s++) {
-        uint o = s * (pc.u_stride >> 2) + 4u * blk;
-        for (uint k = 0u; k < 4u; k++) U[k] += u[o + k];
+    for (uint s = 1u; s < max(pc.g_segs, pc.u_segs); s += 4u) {
+        vec4 qg[16], qu[16];
+        for (uint j = 0u; j < 4u; j++) {
+            uint og = min(s + j, pc.g_segs - 1u) * (pc.g_stride >> 2) + 4u * blk, ou = min(s + j, pc.u_segs - 1u) * (pc.u_stride >> 2) + 4u * blk;
+            for (uint k = 0u; k < 4u; k++) { qg[4u * j + k] = g[og + k]; qu[4u * j + k] = u[ou + k]; }
+        }
+        for (uint j = 0u; j < 4u; j++) {
+            if (s + j < pc.g_segs) for (uint k = 0u; k < 4u; k++) G[k] += qg[4u * j + k];
+            if (s + j < pc.u_segs) for (uint k = 0u; k < 4u; k++) U[k] += qu[4u * j + k];
+        }
     }
 #endif
     vec4 v[4];

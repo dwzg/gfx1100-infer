@@ -19,6 +19,7 @@
 #include "core/chat.h"
 #include "core/gguf.h"
 #include "core/inkling.h"
+#include "core/qwen4.h"
 #include "core/lookup.h"
 #include "core/model.h"
 #include "core/quant.h"
@@ -132,6 +133,59 @@ static int plan_inkling(const GGUF &g, double vram, double reserve) {
     return 0;
 }
 
+// Qwen 4: every matrix of the forward pass is on the GPU except the embedding table and the
+// n-gram table, which stay on the CPU (rows of both are decoded there for each token).
+static int plan_qwen4(const GGUF &g, double vram, double reserve) {
+    Qwen4Desc d = describe_qwen4(g);
+    const double GiB = 1073741824.0;
+    uint64_t fallback = 0, state = 0;
+    const uint64_t weights = GpuModel::planned_bytes(d, false, &fallback), block = GpuModel::planned_bytes(d, true);
+    for (const Qwen4Layer &l : d.layers)
+        if (l.recurrent) state += 4ull * d.dn_v_heads * d.dn_head_dim * d.dn_head_dim + 4ull * d.dn_conv_dim() * (d.dn_conv - 1);
+    if (d.ple_layer >= 0) state += 4ull * (d.ple_conv - 1) * d.ple_ngram * d.n_embd * d.n_stream;
+    const uint64_t kv16 = GpuModel::bytes_per_token(d, false), kv8 = GpuModel::bytes_per_token(d, true);
+    printf("model            %s (%s), %d layers, %d with a context-length cache (%d sparse)\n", d.name.c_str(), g.architecture.c_str(), d.n_layer,
+           d.n_attn_layers(), (int)std::count_if(d.layers.begin(), d.layers.end(), [](const Qwen4Layer &l) { return !l.recurrent && l.compress > 0; }));
+    printf("weights on GPU   %.2f GiB  (%d experts per layer, %d used per token; half-precision fallback %.2f)\n", weights / GiB, d.n_expert, d.n_expert_used,
+           fallback / GiB);
+    printf("stays on the CPU embedding table %.2f GiB, n-gram table %.2f GiB (in the file)\n", d.tok_embd->nbytes / GiB,
+           d.ple_table ? d.ple_table->nbytes / GiB : 0.0);
+    printf("fixed state      %.2f GiB  (linear-attention layers and the n-gram history, independent of context)\n", state / GiB);
+    printf("cache per token  %.1f KiB half precision, %.1f KiB 8-bit (with the sparse attention's indexer keys)\n", kv16 / 1024.0, kv8 / 1024.0);
+    printf("budget           %.1f GiB GPU memory, %.2f GiB kept free for the desktop and driver\n", vram, reserve);
+    // 0.35 GiB working buffers, and what is allocated on first use (a guess copies the fixed state)
+    const double base = (vram - reserve) * GiB - (double)weights - (double)state - 0.35 * GiB - (double)GpuModel::first_use_bytes(d.n_vocab, state);
+    if (base <= 0) {
+        printf("does not fit: weights alone exceed the budget by %.2f GiB\n", -base / GiB);
+        return 1;
+    }
+    auto capped = [&](uint64_t per) {
+        long v = (long)(base / per);
+        return d.n_ctx_train > 0 && v > d.n_ctx_train ? (long)d.n_ctx_train : v;
+    };
+    printf("context that fits  %ld tokens (half-precision cache), %ld tokens (8-bit cache); the model was trained for %d\n", capped(kv16), capped(kv8),
+           d.n_ctx_train);
+    if (d.has_mtp) {
+        // the block: its weights, a cache more (and its indexer's rows if its attention is sparse), the logits of its guess
+        const int na = std::max(1, d.n_attn_layers());
+        const bool sparse = !d.mtp.recurrent && d.mtp.compress > 0;
+        uint64_t trunk_idx = 0;
+        for (const Qwen4Layer &l : d.layers)
+            if (!l.recurrent && l.compress > 0) trunk_idx += 4ull * d.idx_dim + 4ull * d.idx_dim / l.compress;
+        const uint64_t idx = sparse ? 4ull * d.idx_dim + 4ull * d.idx_dim / d.mtp.compress : 0;
+        auto with = [&](uint64_t per) {
+            const double b = base - (double)block - 4.0 * d.n_vocab - 256.0 * d.n_stream * d.n_embd * 17;   // its working buffers for batches of 256
+            const long v = b > 0 ? (long)(b / (double)(per + (per - trunk_idx) / na + idx)) : 0;
+            return d.n_ctx_train > 0 && v > d.n_ctx_train ? (long)d.n_ctx_train : v;
+        };
+        const long w16 = with(kv16), w8 = with(kv8);
+        printf("with the prediction block  %.2f GiB more weights and one more cache: %ld tokens (half precision), %ld (8-bit). gfxi run and serve load it\n"
+               "                 unless told (--mtp, --no-mtp) if the context asked for fits beside it, or, of a context that fills the card, %d tokens\n",
+               block / GiB, w16, w8, GpuModel::k_mtp_min_ctx);
+    }
+    return 0;
+}
+
 int cmd_plan(int argc, char **argv) {
     if (argc < 1) {
         fprintf(stderr, "usage: gfxi plan <model.gguf> [--vram GiB] [--reserve GiB] [--ctx N]\n");
@@ -153,6 +207,7 @@ int cmd_plan(int argc, char **argv) {
     GGUF g;
     g.open(argv[0], true);
     if (is_inkling(g)) return plan_inkling(g, vram, reserve);
+    if (is_qwen4(g)) return plan_qwen4(g, vram, reserve);
     ModelDesc d = describe_model(g);
     const double GiB = 1073741824.0;
     // Weights that live on the GPU: every matrix the forward pass multiplies by, in its native layout
@@ -189,7 +244,8 @@ int cmd_plan(int argc, char **argv) {
     if (d.output != d.tok_embd) printf("embedding table  stays on the CPU (%.2f GiB in the file)\n", d.tok_embd->nbytes / GiB);
     printf("fixed state      %.2f GiB  (linear-attention layers, independent of context)\n", rec / GiB);
     printf("cache per token  %.1f KiB half precision, %.1f KiB 8-bit\n", kv16 / 1024.0, kv8 / 1024.0);
-    double freeb = (vram - reserve) * GiB - (double)weights - (double)rec - 0.25 * GiB;  // 0.25 GiB working buffers
+    // 0.25 GiB working buffers, and what is allocated on first use (a guess copies the fixed state)
+    double freeb = (vram - reserve) * GiB - (double)weights - (double)rec - 0.25 * GiB - (double)GpuModel::first_use_bytes(d.n_vocab, rec);
     printf("budget           %.1f GiB GPU memory, %.2f GiB kept free for the desktop and driver\n", vram, reserve);
     if (freeb <= 0) {
         printf("does not fit: weights alone exceed the budget by %.2f GiB\n", -freeb / GiB);

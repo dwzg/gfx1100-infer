@@ -1,0 +1,31 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_clustered : require
+// The largest logit of every block of 64, for each position, as a key that orders as the logits
+// do when compared as unsigned integers (the two zeros alike). First step of the logits' way to
+// the host in parts (GpuModel::record_top): what the host's sampler computed from all the logits
+// (sampler.cpp), a megabyte per position that crossed the bus for it.
+// A lane takes 16 logits, all its loads at once, and four lanes a block (one lane per block
+// waited for four rounds of loads: 16 us for a position where this is 3). A workgroup per 16
+// blocks and position.
+#include "common.glsl"
+layout(local_size_x = 64) in;
+layout(binding = 0) readonly buffer BL { float lg[]; };       // [position][stride]
+layout(binding = 1) writeonly buffer BK { uint key[]; };      // [position][nb]
+layout(push_constant) uniform PC { uint n; uint stride; uint nb; } pc;
+
+void main() {
+    uint l = gl_GlobalInvocationID.x, t = gl_WorkGroupID.y, b = l >> 2;
+    bool on = b < pc.nb;
+    // logits beyond the vocabulary (the last block may be short) are read as the block's first
+    uint b64 = on ? 64u * b : 0u, base = t * pc.stride, first = 16u * (l & 3u);
+    float v[16];
+    for (uint j = 0u; j < 16u; j++) v[j] = lg[base + (b64 + first + j < pc.n ? b64 + first + j : b64)];
+    float m = v[0];
+    for (uint j = 1u; j < 16u; j++) m = max(m, v[j]);
+    m = subgroupClusteredMax(m, 4u);
+    uint u = floatBitsToUint(m);
+    if ((u << 1) == 0u) u = 0u;
+    if (on && (l & 3u) == 0u) key[t * pc.nb + b] = (u >> 31) != 0u ? ~u : u | 0x80000000u;
+}

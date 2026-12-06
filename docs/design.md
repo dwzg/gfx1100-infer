@@ -44,7 +44,8 @@ weight exactly once per token, as cheaply as possible:
 - *The embedding table stays on the CPU* (one row is decoded per token), unless it is also the
   output projection.
 - *The attention cache is read once per token, in parallel.* Keys are stored plane-major like the
-  weights, so scoring is the same kernel shape with one lane per cached position, and all query
+  weights (Qwen 4's with four planes interleaved, so that the blocks of four positions its
+  sparse attention reads are whole cache lines; [item 31](lab-notes.md#item-31)), so scoring is the same kernel shape with one lane per cached position, and all query
   heads that share a key head are scored in one pass. Value sums run over 1024-position segments
   in parallel. Dispatch sizes follow the filled context through indirect dispatch. The kernels
   that loop over positions issue the loads of several positions together, and read data that an

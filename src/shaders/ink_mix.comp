@@ -23,7 +23,7 @@ layout(binding = 6) writeonly buffer BO { vec4 o[]; };       // [query][token sl
 layout(binding = 7) readonly buffer BW { vec4 w[]; };        // [query][n]
 layout(binding = 8) writeonly buffer BS { float sums[]; };   // [query][token slot][n / 16]
 layout(push_constant) uniform PC { uint n; uint n_states; uint out_stride; uint flags; float eps; } pc;   // out_stride: elements per query in the output; n <= 4096, a multiple of 16
-shared float red[11][8];
+shared float red[11][32];   // per wave (of at least 8 lanes)
 
 void main() {
     uint lid = gl_LocalInvocationID.x, q = gl_WorkGroupID.x, t = gl_WorkGroupID.y, b = 16u * lid;

@@ -23,6 +23,7 @@
 #include "core/model.h"
 #include "core/quant.h"
 #include "core/threads.h"
+#include "core/qwen4.h"
 #include "core/ref.h"
 #include "core/sampler.h"
 #include "core/unicode.h"
@@ -43,14 +44,14 @@ using namespace gfx;
 int cmd_compare(int argc, char **argv) {
     if (argc < 1) {
         fprintf(stderr, "usage: gfxi compare <model.gguf> [-p prompt] [-n extra tokens] [--device name] [--tol T] [--kv8] [--skip N] [--batch N] "
-                        "[--all-experts] [--follow [--guess]]\n");
+                        "[--all-experts] [--follow [--guess]] [--limit N] [--ctx N]\n");
         return 2;
     }
     std::string prompt = "The quick brown fox jumps over the lazy dog. In 1969, humans first", device;
     int n_extra = 8;
     double tol = 0.05;
     bool fp16 = false, kv8 = false, all_experts = false, follow = false, guess = false;
-    int skip = 0, batch = GpuModel::k_default_batch;
+    int skip = 0, limit = 0, ctx = 0, batch = GpuModel::k_default_batch;
     for (int i = 1; i < argc; i++) {
         std::string a = argv[i];
         auto next = [&]() -> const char * {
@@ -64,9 +65,11 @@ int cmd_compare(int argc, char **argv) {
         else if (a == "--fp16") fp16 = true;
         else if (a == "--kv8") kv8 = true;
         else if (a == "--skip") skip = atoi(next());   // start at this position, over an all-zero cache
+        else if (a == "--limit") limit = atoi(next());   // only the first N tokens of the prompt
+        else if (a == "--ctx") ctx = atoi(next());       // a context of at least N positions (buffers and sub-batches as in a longer run)
         else if (a == "--batch") batch = atoi(next());
         else if (a == "--all-experts") all_experts = true;   // Inkling: upload every expert, not only those the reference picked
-        else if (a == "--follow") follow = true;             // Inkling: the reference takes the experts the device chose
+        else if (a == "--follow") follow = true;             // Inkling, Qwen 4: the reference takes the experts the device chose
         else if (a == "--guess") guess = true;               // with --follow: the prompt goes in as guesses (eval_guess), every other one wrong somewhere
         else throw std::runtime_error("unknown option " + a);
     }
@@ -78,6 +81,7 @@ int cmd_compare(int argc, char **argv) {
         InklingDesc idesc = describe_inkling(g);
         Tokenizer tok(g);
         std::vector<int32_t> ids = tok.encode(prompt, false, true);
+        if (limit > 0 && ids.size() > (size_t)limit) ids.resize(limit);
         const int n_ctx = skip + (int)ids.size() + n_extra + 1;
         InklingRef ref(g, idesc, n_ctx, (int)std::thread::hardware_concurrency());
         if (skip > 0) ref.skip_to(skip);
@@ -124,7 +128,7 @@ int cmd_compare(int argc, char **argv) {
                     size_t at = done;
                     const int kept = gpu.eval_guess(
                         group.data(), n,
-                        [&](const float *) {
+                        [&](const LogitView &) {
                             ++at;
                             return at < ids.size() ? ids[at] : (int32_t)-1;
                         },
@@ -234,25 +238,39 @@ int cmd_compare(int argc, char **argv) {
                want.size());
         return ok ? 0 : 1;
     }
-    ModelDesc desc = describe_model(g);
+    // Qwen 4 has a CPU reference of its own (and no skip_to: its n-gram embedding needs the tokens).
+    const bool qwen4 = is_qwen4(g);
+    if (qwen4 && (skip > 0 || fp16)) throw std::runtime_error("--skip and --fp16 are not available for Qwen 4");
+    ModelDesc desc;
+    Qwen4Desc qdesc;
+    if (qwen4) {
+        qdesc = describe_qwen4(g);
+        desc.name = qdesc.name;
+    } else desc = describe_model(g);
     Tokenizer tok(g);
     std::vector<int32_t> ids = tok.encode(prompt, true, true);
-    int n_ctx = skip + (int)ids.size() + n_extra + 1;
+    if (limit > 0 && ids.size() > (size_t)limit) ids.resize(limit);
+    int n_ctx = std::max(ctx, skip + (int)ids.size() + n_extra + 1);
     Device dev(device);
-    GpuModel gpu(dev, g, desc, n_ctx, fp16, kv8, 256ull << 20, batch);
+    std::unique_ptr<GpuModel> gpu_ptr = qwen4 ? std::make_unique<GpuModel>(dev, g, qdesc, n_ctx, kv8, 256ull << 20, batch)
+                                              : std::make_unique<GpuModel>(dev, g, desc, n_ctx, fp16, kv8, 256ull << 20, batch);
+    GpuModel &gpu = *gpu_ptr;
     printf("weights on device: %.3f GiB\n", gpu.weight_bytes() / 1073741824.0);
     if (!gpu.wmma_report().empty()) printf("matrix-instruction kernels verified for: %s\n", gpu.wmma_report().c_str());
-    RefModel ref(g, desc, n_ctx, (int)std::thread::hardware_concurrency());
+    std::unique_ptr<RefModel> ref;
+    std::unique_ptr<Qwen4Ref> qref;
+    if (qwen4) qref = std::make_unique<Qwen4Ref>(g, qdesc, n_ctx, (int)std::thread::hardware_concurrency());
+    else ref = std::make_unique<RefModel>(g, desc, n_ctx, (int)std::thread::hardware_concurrency());
     if (skip > 0) {
         gpu.skip_to(skip);
-        ref.skip_to(skip);
+        ref->skip_to(skip);
     }
-    printf("device %s, model %s, %zu prompt tokens + %d generated, starting at position %d\n", dev.caps().name.c_str(), desc.name.c_str(), ids.size(), n_extra,
-           skip);
+    printf("device %s, model %s, %zu prompt tokens + %d generated, starting at position %d, %zu dispatches per token\n", dev.caps().name.c_str(),
+           desc.name.c_str(), ids.size(), n_extra, skip, gpu.dispatches_per_token());
     double worst = 0;
     int mismatches = 0, steps = 0;
     auto step = [&](const int32_t *t, int n) -> int32_t {
-        const std::vector<float> &lr = ref.eval(t, n), &lg = gpu.eval(t, n);
+        const std::vector<float> &lr = qwen4 ? qref->eval(t, n) : ref->eval(t, n), &lg = gpu.eval(t, n);
         double num = 0, den = 0, maxd = 0;
         for (size_t i = 0; i < lr.size(); i++) {
             double d = (double)lg[i] - lr[i];
@@ -268,8 +286,90 @@ int cmd_compare(int argc, char **argv) {
         steps++;
         return ar;
     };
-    int32_t t = step(ids.data(), (int)ids.size());
-    for (int i = 0; i < n_extra; i++) t = step(&t, 1);
+    int32_t t;
+    if (qwen4 && follow) {
+        // The device first, a batch at a time, then the reference with the experts the device gave
+        // each token: where a choice is near a tie the two otherwise part ways, and what is
+        // compared after that is two different computations.
+        gpu.trace_experts(true);
+        // `quiet`: an intermediate batch of a long prompt, printed only if it is the worst so far.
+        auto judge = [&](const std::vector<float> &lr, const std::vector<float> &lg, bool quiet = false) {
+            double num = 0, den = 0, maxd = 0;
+            for (size_t i = 0; i < lr.size(); i++) {
+                double d = (double)lg[i] - lr[i];
+                num += d * d;
+                den += (double)lr[i] * lr[i];
+                maxd = std::max(maxd, std::fabs(d));
+            }
+            int32_t ar = (int32_t)(std::max_element(lr.begin(), lr.end()) - lr.begin()), ag = (int32_t)(std::max_element(lg.begin(), lg.end()) - lg.begin());
+            double rel = std::sqrt(num / std::max(den, 1e-30));
+            int gl;
+            const float gp = qref->take_closest_gap(&gl), bg = qref->take_closest_block_gap();
+            if (!quiet || rel > worst || ar != ag) {
+                printf("  step %2d: relative error %.2e, max abs diff %.4f, top token %s; the reference's narrowest expert choice %.1e (layer %d)", steps, rel,
+                       maxd, ar == ag ? "same" : "DIFFERENT", gp, gl);
+                if (bg < 1e29f) printf(", block choice %.1e", bg);
+                printf("\n");
+            }
+            worst = std::max(worst, rel);
+            mismatches += ar != ag;
+            steps++;
+            return ar;
+        };
+        const std::vector<float> *lr = nullptr;
+        if (guess) {
+            // The prompt as guesses of 2 tokens up to as many as the engine takes; every other one
+            // has a wrong token somewhere, is cut there and taken back. The reference follows the
+            // kept tokens; judged after each group (what the engine is left with: the logits
+            // after the last kept token, and a state that the next group builds on).
+            if (gpu.guess_max() < 2) throw std::runtime_error("this engine takes no guesses");
+            const int32_t nv = (int32_t)gpu.logits().size();
+            for (size_t done = 0, k = 0; done < ids.size(); k++) {
+                const int n = (int)std::min<size_t>(2 + k % (gpu.guess_max() - 1), ids.size() - done), bad = k % 2 ? 1 + (int)(k / 2) % std::max(1, n - 1) : n;
+                std::vector<int32_t> group(ids.begin() + done, ids.begin() + done + n), out;
+                if (bad < n) group[bad] = (group[bad] + 1) % nv;
+                size_t at = done;
+                const int kept = gpu.eval_guess(
+                    group.data(), n,
+                    [&](const LogitView &) {
+                        ++at;
+                        return at < ids.size() ? ids[at] : (int32_t)-1;
+                    },
+                    out);
+                if (kept != std::min(bad, n)) {
+                    printf("FAIL: a guess of %d tokens wrong at %d kept %d\n", n, bad, kept);
+                    return 1;
+                }
+                for (int i = 0; i < kept; i++) {
+                    qref->force_experts(gpu.experts_of(i));
+                    qref->force_blocks(gpu.blocks_of(i));
+                    lr = &qref->eval(&ids[done + i], 1);
+                }
+                done += kept;
+                t = judge(*lr, gpu.logits(), done < ids.size());
+            }
+        }
+        for (size_t done = guess ? ids.size() : 0; done < ids.size();) {
+            const int take = (int)std::min<size_t>(gpu.batch_limit((int)done), ids.size() - done);
+            const std::vector<float> lg = gpu.eval(ids.data() + done, take);
+            for (int i = 0; i < take; i++) {
+                qref->force_experts(gpu.experts_of(i));
+                qref->force_blocks(gpu.blocks_of(i));
+                lr = &qref->eval(&ids[done + i], 1);
+            }
+            done += take;
+            t = judge(*lr, lg, done < ids.size() && ids.size() > 16 * (size_t)take);   // the last token of every batch
+        }
+        for (int i = 0; i < n_extra; i++) {
+            const std::vector<float> lg = gpu.eval(&t, 1);
+            qref->force_experts(gpu.experts_of(0));
+            qref->force_blocks(gpu.blocks_of(0));
+            t = judge(qref->eval(&t, 1), lg);
+        }
+    } else {
+        t = step(ids.data(), (int)ids.size());
+        for (int i = 0; i < n_extra; i++) t = step(&t, 1);
+    }
     bool ok = worst <= tol && mismatches == 0;
     printf("%s: worst relative error %.2e (tolerance %.2e), %d top-token mismatches in %d steps\n", ok ? "PASS" : "FAIL", worst, tol, mismatches, steps);
     return ok ? 0 : 1;
@@ -389,12 +489,16 @@ static int test_context_inkling(const GGUF &g, const std::string &device, bool k
 // crowd out each other, each checked against processing the same prompt from scratch.
 int cmd_test_context(int argc, char **argv) {
     if (argc < 1) {
-        fprintf(stderr, "usage: gfxi test-context <model.gguf> [--device name] [--kv8] [--ctx N] [--tol T]\n");
+        fprintf(stderr, "usage: gfxi test-context <model.gguf> [--device name] [--kv8] [--ctx N] [--tol T] [--top K] [--batch N] [--history]\n"
+                        "  --top K: the engine sends the K blocks of logits a sampler reads; all the logits are then fetched when asked for\n"
+                        "  --batch N: the engine's batch (default 8; from 17 on, prompts take the matrix instructions where the device has them)\n"
+                        "  --history: only the last check, that a conversation's logits do not depend on what the cache held before, with a batch of 19\n");
         return 2;
     }
     std::string device;
     bool kv8 = false;
-    int n_ctx = 1024;
+    int n_ctx = 1024, top_k = 0, batch = 0;
+    bool history = false;
     double tol = 2e-3;
     for (int i = 1; i < argc; i++) {
         std::string a = argv[i];
@@ -406,24 +510,36 @@ int cmd_test_context(int argc, char **argv) {
         else if (a == "--kv8") kv8 = true;
         else if (a == "--ctx") n_ctx = atoi(next());
         else if (a == "--tol") tol = atof(next());
+        else if (a == "--top") top_k = atoi(next());
+        else if (a == "--batch") batch = atoi(next());
+        else if (a == "--history") history = true;
         else throw std::runtime_error("unknown option " + a);
     }
+    if (batch <= 0) batch = history ? 19 : 8;
     GGUF g;
     g.open(argv[0]);
     if (is_inkling(g)) return test_context_inkling(g, device, kv8, tol);
-    ModelDesc desc = describe_model(g);
+    const bool qwen4 = is_qwen4(g);
+    ModelDesc desc;
+    Qwen4Desc qdesc;
+    if (qwen4) {
+        qdesc = describe_qwen4(g);
+        desc.name = qdesc.name;
+    } else desc = describe_model(g);
     Tokenizer tok(g);
     Device dev(device);
     setenv("GFX_PAGE", "64", 0);   // small pages, so that this short test crosses many of them
-    GpuModel plain(dev, g, desc, n_ctx, false, kv8, 256ull << 20, 8), cached(dev, g, desc, n_ctx, false, kv8, 256ull << 20, 8);
-    ContextCache::Options opt;
-    opt.min_gap = 24;
-    opt.leave_gap = 24;
-    opt.max_checkpoints = 2;
-    opt.max_conversations = 3;
-    ContextCache cc(cached, opt);
+    auto make = [&] {
+        return qwen4 ? std::make_unique<GpuModel>(dev, g, qdesc, n_ctx, kv8, 256ull << 20, batch)
+                     : std::make_unique<GpuModel>(dev, g, desc, n_ctx, false, kv8, 256ull << 20, batch);
+    };
+    // One engine (two copies of a large model's weights would not fit some machines): first every
+    // prompt from scratch, then the same prompts through the conversation cache.
+    std::unique_ptr<GpuModel> gpu_p = make();
+    GpuModel &gpu = *gpu_p;
     printf("model %s on %s, %s cache, %d pages of %d positions, linear-attention state: %s\n", desc.name.c_str(), dev.caps().name.c_str(),
-           kv8 ? "8-bit" : "half-precision", cached.pages_total(), cached.page_size(), cached.has_recurrent_state() ? "yes" : "no");
+           kv8 ? "8-bit" : "half-precision", gpu.pages_total(), gpu.page_size(), gpu.has_recurrent_state() ? "yes" : "no");
+    fflush(stdout);
 
     auto enc = [&](const std::string &t) { return tok.encode(t, false, true); };
     auto cat = [](std::vector<int32_t> a, const std::vector<int32_t> &b) {
@@ -455,15 +571,55 @@ int cmd_test_context(int argc, char **argv) {
         a_long = cat(a_long, enc("The quick brown fox jumps over the lazy dog, again and again, while the rain keeps falling on the old tin roof. "));
     const int sys_end = (int)sys.size();
 
+    struct Check {
+        const char *what;
+        std::vector<int32_t> prompt;
+        int min_reuse, n_push, max_reuse;
+        std::vector<std::vector<float>> want;   // from scratch: the prompt's logits, then each pushed token's
+    };
+    const bool rec = gpu.has_recurrent_state();
+    int shared = 0;   // what the second conversation has in common with the first, which is still there at the end
+    while (shared < (int)b1.size() && b1[shared] == a1[shared]) shared++;
+    const int any = 1 << 30;
+    std::vector<Check> checks = {
+        {"first conversation", a1, 0, 3, any, {}},
+        {"its next turn (generated text replaced)", a2, sys_end, 2, any, {}},
+        {"side request branching off the last turn", side, sys_end, 2, any, {}},
+        {"the conversation continues without the side request", a3, rec ? sys_end : (int)a2.size() - 1, 2, any, {}},
+        {"second conversation with the same system prompt", b1, sys_end, 2, any, {}},
+        {"unrelated conversation", c1, 0, 2, any, {}},
+        {"back to the first conversation", a3, sys_end, 1, any, {}},
+        {"the same prompt again", a3, rec ? sys_end : (int)a3.size() - 1, 0, any, {}},
+        {"a prompt that needs most of the context", a_long, sys_end, 2, any, {}},
+        {"second conversation after being crowded out", b1, 0, 1, rec ? sys_end : shared, {}},
+    };
+    auto top = [](const std::vector<float> &l) { return (int32_t)(std::max_element(l.begin(), l.end()) - l.begin()); };
+    if (history) checks.clear();
+    for (Check &c : checks) {
+        gpu.reset();
+        c.want.push_back(gpu.eval(c.prompt.data(), (int)c.prompt.size()));
+        for (int i = 0; i < c.n_push; i++) {
+            int32_t t = top(c.want.back());
+            c.want.push_back(gpu.eval(&t, 1));
+        }
+    }
+    gpu.reset();
+    ContextCache::Options opt;
+    opt.min_gap = 24;
+    opt.leave_gap = 24;
+    opt.max_checkpoints = 2;
+    opt.max_conversations = 3;
+    ContextCache cc(gpu, opt);
+    cc.top_blocks(top_k);
+    if (top_k > 0 && gpu.top_blocks() != top_k) printf("  (--top: this model's passes always send all the logits)\n");
     int failed = 0;
-    auto check = [&](const char *what, const std::vector<int32_t> &prompt, int expect_min_reuse, int n_push, int expect_max_reuse = 1 << 30) {
-        ContextCache::Result r = cc.prepare(prompt, {sys_end});
-        std::vector<float> got = cc.logits();
-        plain.reset();
-        std::vector<float> want = plain.eval(prompt.data(), (int)prompt.size());
+    for (const Check &c : checks) {
+        ContextCache::Result r = cc.prepare(c.prompt, {sys_end});
         double worst = 0;
         bool same_top = true;
-        auto compare = [&] {
+        // with --top: the view a sampler gets, before the logits are fetched for the comparison
+        same_top &= argmax(cc.view()) == top(c.want[0]);
+        auto compare = [&](const std::vector<float> &got, const std::vector<float> &want) {
             double num = 0, den = 0;
             for (size_t i = 0; i < want.size(); i++) {
                 double d = (double)got[i] - want[i];
@@ -471,62 +627,470 @@ int cmd_test_context(int argc, char **argv) {
                 den += (double)want[i] * want[i];
             }
             worst = std::max(worst, std::sqrt(num / std::max(den, 1e-30)));
-            same_top &= std::max_element(got.begin(), got.end()) - got.begin() == std::max_element(want.begin(), want.end()) - want.begin();
+            same_top &= top(got) == top(want);
         };
-        compare();
-        for (int i = 0; i < n_push; i++) {
-            int32_t t = (int32_t)(std::max_element(want.begin(), want.end()) - want.begin());
-            if (!cc.push(t)) throw std::runtime_error("push failed");
-            got = cc.logits();
-            want = plain.eval(&t, 1);
-            compare();
+        compare(cc.logits(), c.want[0]);
+        for (int i = 0; i < c.n_push; i++) {
+            if (!cc.push(top(c.want[i]))) throw std::runtime_error("push failed");
+            same_top &= argmax(cc.view()) == top(c.want[i + 1]);
+            compare(cc.logits(), c.want[i + 1]);
         }
-        const bool ok =
-            worst <= tol && same_top && r.reused >= expect_min_reuse && r.reused <= expect_max_reuse && r.reused + r.evaluated == (int)prompt.size();
-        printf("  %-52s %4zu tokens, %4d reused, %4d processed, error %.1e  %s   [%s, %d checkpoints]\n", what, prompt.size(), r.reused, r.evaluated, worst,
+        const bool ok = worst <= tol && same_top && r.reused >= c.min_reuse && r.reused <= c.max_reuse && r.reused + r.evaluated == (int)c.prompt.size();
+        printf("  %-52s %4zu tokens, %4d reused, %4d processed, error %.1e  %s   [%s, %d checkpoints]\n", c.what, c.prompt.size(), r.reused, r.evaluated, worst,
                ok ? "ok" : "FAILED", cc.summary().c_str(), cc.checkpoints());
+        fflush(stdout);
         failed += !ok;
-    };
-    const bool rec = cached.has_recurrent_state();
-    check("first conversation", a1, 0, 3);
-    check("its next turn (generated text replaced)", a2, sys_end, 2);
-    check("side request branching off the last turn", side, sys_end, 2);
-    check("the conversation continues without the side request", a3, rec ? sys_end : (int)a2.size() - 1, 2);
-    check("second conversation with the same system prompt", b1, sys_end, 2);
-    check("unrelated conversation", c1, 0, 2);
-    check("back to the first conversation", a3, sys_end, 1);
-    check("the same prompt again", a3, rec ? sys_end : (int)a3.size() - 1, 0);
-    check("a prompt that needs most of the context", a_long, sys_end, 2);
-    int shared = 0;   // what it has in common with the conversation that is still there
-    while (shared < (int)b1.size() && b1[shared] == a1[shared]) shared++;
-    check("second conversation after being crowded out", b1, 0, 1, rec ? sys_end : shared);
+    }
+    // What a conversation computes may not depend on what the cache held before it: a long
+    // conversation in a cache of zeros, and in one whose every page holds another's rows; its
+    // logits bit for bit. With --history the batch is 19, so that the prompt takes the matrix
+    // instructions and its batches end between two multiples of 16 positions: the batched value
+    // sums run to the next one, multiplying what is there by weights of zero, and on this card
+    // the sign of that shows in a sum's last bit. Half precision rounds it away all but once in
+    // some thousand sums, so it takes the fifty batch ends of this prompt to see it (lab notes,
+    // item 37).
+    {
+        const std::vector<int32_t> brief = cat(sys, enc("<|im_start|>user\nHello.<|im_end|>\n<|im_start|>assistant\n"));
+        std::vector<int32_t> other = sys, probe = a_long;
+        while ((int)other.size() < n_ctx - 90) other = cat(other, enc("Seven silver swans swam silently across the cold lake before the storm arrived. "));
+        while (probe.size() % 4 == 0) probe.pop_back();
+        std::vector<std::vector<float>> got;
+        int reused[2] = {0, 0};
+        for (int v = 0; v < 2; v++) {
+            cc.clear();
+            if (v) {
+                cc.prepare(other, {sys_end});
+                cc.clear();
+            } else gpu.skip_to(0);   // (zeroes the caches)
+            cc.prepare(brief, {sys_end});
+            reused[v] = cc.prepare(probe, {sys_end}).reused;
+            got.push_back(cc.logits());
+        }
+        const bool same = got[0].size() == got[1].size() && !memcmp(got[0].data(), got[1].data(), got[0].size() * sizeof(float));
+        const bool ok = same && reused[0] == reused[1] && reused[0] >= sys_end;
+        printf("  %-52s %4zu tokens, %4d reused, the logits %s  %s\n", "a conversation in an empty cache and in a used one", probe.size(), reused[0],
+               same ? "the same bits" : "differ", ok ? "ok" : "FAILED");
+        failed += !ok;
+    }
     printf("%s\n", failed ? "FAIL" : "PASS");
     return failed ? 1 : 0;
 }
 
 // Check guessed tokens (GpuModel::eval_guess) against plain evaluation: a stream of tokens is
 // evaluated one at a time, and again in groups whose guesses are right up to a varying point.
+// Qwen 4's multi-token-prediction block on a text: at every position the block's guess at the
+// token after the next is compared with what the trunk says there once it has seen the next token
+// (a guess is kept when the two agree), and with the text. On the card and in the CPU reference,
+// whose logits must agree; --ref-only: the reference alone.
+int cmd_test_mtp(int argc, char **argv) {
+    if (argc < 1) {
+        fprintf(stderr, "usage: gfxi test-mtp <model.gguf> -p <text | @file> [--from N] [--limit N] [--batch N] [--guess] [--ref-only] [--tol X]\n"
+                        "                     [--logits file] [--device name]\n"
+                        "  --from N: the first N tokens go in as a prompt (in batches of --batch), the comparison starts there\n"
+                        "  --guess: the tokens are evaluated as guesses of two, right and wrong in turn (the block must come out the same)\n"
+                        "  --logits file: the reference's logits of the block at the last position\n");
+        return 2;
+    }
+    std::string text, device, logits_path;
+    int from = 0, limit = 0, batch = 0;
+    bool ref_only = false, guess_mode = false;
+    double tol = 2e-2;
+    for (int i = 1; i < argc; i++) {
+        std::string a = argv[i];
+        if (a == "-p" && i + 1 < argc) text = read_arg_text(argv[++i]);
+        else if (a == "--from" && i + 1 < argc) from = atoi(argv[++i]);
+        else if (a == "--limit" && i + 1 < argc) limit = atoi(argv[++i]);
+        else if (a == "--batch" && i + 1 < argc) batch = atoi(argv[++i]);
+        else if (a == "--tol" && i + 1 < argc) tol = atof(argv[++i]);
+        else if (a == "--device" && i + 1 < argc) device = argv[++i];
+        else if (a == "--ref-only") ref_only = true;
+        else if (a == "--guess") guess_mode = true;
+        else if (a == "--logits" && i + 1 < argc) logits_path = argv[++i];
+        else throw std::runtime_error("unknown option " + a);
+    }
+    GGUF g;
+    g.open(argv[0]);
+    if (!is_qwen4(g)) throw std::runtime_error("test-mtp is for Qwen 4 models");
+    const Qwen4Desc d = describe_qwen4(g);
+    Tokenizer tok(g);
+    std::vector<int32_t> ids = tok.encode(text, true, true);
+    if (limit > 0 && ids.size() > (size_t)limit) ids.resize(limit);
+    if (ids.size() < 3 || (size_t)from + 2 > ids.size()) throw std::runtime_error("the text is too short");
+    Qwen4Ref ref(g, d, (int)ids.size() + 1, (int)std::thread::hardware_concurrency());
+    ref.set_mtp(true);
+    std::unique_ptr<Device> dev;
+    std::unique_ptr<GpuModel> gpu;
+    if (!ref_only) {
+        dev = std::make_unique<Device>(device);
+        gpu = make_engine(*dev, g, ((int)ids.size() + 256) / 256 * 256, false, 0.25, batch, true, true);
+        if (!gpu->has_draft()) throw std::runtime_error("the engine did not load a prediction block");
+    }
+    auto top = [](const float *l, size_t n) { return (int32_t)(std::max_element(l, l + n) - l); };
+    auto rel = [](const float *a, const float *b, size_t n) {
+        double num = 0, den = 0;
+        for (size_t i = 0; i < n; i++) {
+            num += ((double)a[i] - b[i]) * ((double)a[i] - b[i]);
+            den += (double)b[i] * b[i];
+        }
+        return std::sqrt(num / std::max(den, 1e-30));
+    };
+    const size_t nv = (size_t)d.n_vocab;
+    // The reference takes the experts and blocks the card chose, in the trunk and in the block:
+    // near a tie the two choose differently, and then they no longer compute the same thing.
+    if (gpu) gpu->trace_experts(true);
+    for (int p0 = 0; p0 < from;) {
+        const int nb = gpu ? std::min(from - p0, gpu->batch()) : from - p0;
+        if (gpu) gpu->eval(&ids[p0], nb);
+        for (int i = 0; i < nb; i++) {
+            if (gpu) {
+                ref.force_experts(gpu->experts_of(i));
+                ref.force_blocks(gpu->blocks_of(i));
+            }
+            ref.eval(&ids[p0 + i], 1);
+        }
+        p0 += nb;
+    }
+    int n = 0, agree = 0, text_right = 0, trunk_right = 0, tops_differ = 0, round = 0, n_drafts = 0, n_coarse = 0, coarse_differ = 0, coarse_text = 0,
+        exact_text = 0, top_wrong = 0;
+    double worst = 0, worst_trunk = 0, sum = 0;
+    for (size_t p = (size_t)from; p + 1 < ids.size(); p++) {
+        std::vector<float> gd;
+        if (gpu) {
+            // the guess generation takes: from the projection's high bits
+            const int32_t coarse_top = gpu->draft_top(ids[p]);
+            std::vector<float> cl;
+            if (gpu->draft_coarse()) {
+                const float *c = gpu->draft(ids[p], true);
+                cl.assign(c, c + nv);
+            }
+            const float *l = gpu->draft(ids[p]);
+            gd.assign(l, l + nv);
+            if (!cl.empty()) {
+                // what draft_top has to give: of the largest coarse logit of every 256, the one whose logit is largest
+                float best = -3e38f;
+                bool is_cand = false;
+                for (size_t g0 = 0; g0 < nv; g0 += 256) {
+                    const size_t c = g0 + (size_t)argmax(cl.data() + g0, (int)std::min<size_t>(256, nv - g0));
+                    best = std::max(best, l[c]);
+                    is_cand |= (int32_t)c == coarse_top;
+                }
+                top_wrong += !is_cand || l[coarse_top] < best - 1e-4f * std::max(1.0f, std::fabs(best));
+            }
+            n_coarse++;
+            coarse_differ += coarse_top != top(l, nv);
+            coarse_text += coarse_top == ids[p + 1], exact_text += top(l, nv) == ids[p + 1];
+            std::vector<int> ex, bl;
+            gpu->draft_choices(ex, bl);
+            ref.force_draft(ex, bl);
+        }
+        const std::vector<float> &rd = ref.draft(ids[p]);   // the block at the token after ids[p]
+        const int32_t guess = top(rd.data(), nv);
+        if (gpu) {
+            const double e = rel(gd.data(), rd.data(), nv);
+            worst = std::max(worst, e);
+            sum += e;
+            n_drafts++;
+            tops_differ += top(gd.data(), nv) != guess;
+        }
+        if (!logits_path.empty() && p + 2 == ids.size()) {
+            FILE *f = fopen(logits_path.c_str(), "wb");
+            if (!f || fwrite(rd.data(), 4, nv, f) != nv) throw std::runtime_error("cannot write " + logits_path);
+            fclose(f);
+        }
+        std::vector<float> gl;
+        int kept = 1;
+        if (gpu && guess_mode && p + 2 < ids.size()) {
+            // A guess of two: the right token after this one, or a wrong one, in turn. The pass
+            // runs the block for both, and a wrong guess is taken back; the drafts that follow
+            // show whether the block's state came out right.
+            const bool right = round++ % 2 == 0;
+            const int32_t group[2] = {ids[p], right ? ids[p + 1] : (int32_t)((ids[p + 1] + 1) % (int32_t)nv)};
+            std::vector<int32_t> out;
+            int k = 0;
+            kept = gpu->eval_guess(group, 2, [&](const LogitView &) { return ids[p + ++k]; }, out);
+            if (kept != (right ? 2 : 1)) throw std::runtime_error("the guess kept " + std::to_string(kept) + " tokens");
+            gl = gpu->logits();
+        } else if (gpu) gl = gpu->eval(&ids[p], 1);
+        const std::vector<float> *rlp = nullptr;
+        for (int i = 0; i < kept; i++) {
+            if (gpu) {
+                ref.force_experts(gpu->experts_of(i));
+                ref.force_blocks(gpu->blocks_of(i));
+            }
+            rlp = &ref.eval(&ids[p + i], 1);
+        }
+        const std::vector<float> &rl = *rlp;
+        const int32_t trunk = top(rl.data(), nv);
+        if (gpu) worst_trunk = std::max(worst_trunk, rel(gl.data(), rl.data(), nv));
+        if (kept == 2) {
+            p++;   // the next position was a right guess: no draft of its own to compare
+            continue;
+        }
+        n++;
+        agree += guess == trunk;
+        text_right += guess == ids[p + 1];
+        trunk_right += trunk == ids[p + 1];
+    }
+    printf("%d positions: the block's guess is the trunk's first choice at %d (%.1f%%), the text's token at %d (%.1f%%); the trunk's is the text's at %d "
+           "(%.1f%%)\n",
+           n, agree, 100.0 * agree / n, text_right, 100.0 * text_right / n, trunk_right, 100.0 * trunk_right / n);
+    if (!gpu) return 0;
+    if (gpu->draft_coarse())
+        printf("the guess through the coarse projection is another token than from the whole at %d of %d positions; it is the text's token at %d, the whole's "
+               "at %d; it is not the best of its candidates at %d\n",
+               coarse_differ, n_coarse, coarse_text, exact_text, top_wrong);
+    const bool ok = worst <= tol && top_wrong == 0;
+    printf("%s: the block's logits on the card against the reference at %d positions: worst relative error %.2e, mean %.2e (tolerance %.0e), %d first choices "
+           "differ; the trunk's worst %.2e\n",
+           ok ? "PASS" : "FAIL", n_drafts, worst, sum / std::max(1, n_drafts), tol, tops_differ, worst_trunk);
+    return ok ? 0 : 1;
+}
+
 // The logits given for every token, and the engine's state afterwards (seen through the tokens
 // that follow), must agree.
-int cmd_test_guess(int argc, char **argv) {
+// Check the logits' way to the host in parts (GpuModel::top_blocks): the blocks of 64 logits the
+// card chooses and sends must be the ones the host's sampler chooses from all the logits
+// (top_blocks in sampler.cpp), with the same logits in them. First on rows of logits made for
+// it (equal maxima, equal logits everywhere, negative ones, both zeros, the largest in the last
+// short block), then on the model's own: every token of a run one at a time and as guesses with
+// a wrong token at each place, and the logits fetched afterwards must be those of a run that
+// sent all of them.
+int cmd_test_top(int argc, char **argv) {
     if (argc < 1) {
-        fprintf(stderr, "usage: gfxi test-guess <model.gguf> [--kv8] [--device name]\n");
+        fprintf(stderr, "usage: gfxi test-top <model.gguf> [--kv8] [--device name] [--tokens N]\n");
         return 2;
     }
     std::string device;
     bool kv8 = false;
+    int n_tok = 24;
     for (int i = 1; i < argc; i++) {
         std::string a = argv[i];
         if (a == "--kv8") kv8 = true;
         else if (a == "--device" && i + 1 < argc) device = argv[++i];
+        else if (a == "--tokens" && i + 1 < argc) n_tok = std::max(4, atoi(argv[++i]));
         else throw std::runtime_error("unknown option " + a);
     }
     GGUF g;
     g.open(argv[0]);
     Device dev(device);
-    std::unique_ptr<GpuModel> engine = make_engine(dev, g, 256, kv8, 0.25, 128);
+    std::unique_ptr<GpuModel> engine = make_engine(dev, g, (n_tok + 257) / 256 * 256, kv8, 0.25, 0);
     GpuModel &gpu = *engine;
-    const int nv = (int)gpu.logits().size(), n_tok = 40;
+    if (gpu.top_max() == 0) {
+        printf("ok   this model's passes always send all the logits: nothing to check\n");
+        return 0;
+    }
+    const int nv = (int)gpu.logits().size(), gm = gpu.guess_max();
+    int failed = 0, checked = 0;
+    std::vector<int32_t> blk;
+    std::vector<float> val;
+    // the view against the host's choice from all the logits
+    auto same = [&](const LogitView &v, const float *all, int k) {
+        top_blocks(all, nv, k, blk, val);
+        checked++;
+        if (v.all || v.n_blocks != (int)blk.size()) return false;
+        for (int i = 0; i < v.n_blocks; i++) {
+            if (v.block[i] != blk[i]) return false;
+            for (int j = 0; j < k_logit_block && blk[i] * k_logit_block + j < nv; j++)
+                if (memcmp(&v.value[i * k_logit_block + j], &val[i * k_logit_block + j], 4) != 0) return false;
+        }
+        return true;
+    };
+    std::vector<int> ks;
+    for (int k : {1, 2, 5, 20, gpu.top_max()})
+        if (k <= gpu.top_max()) ks.push_back(k);
+    uint64_t state = 99;
+    auto rnd = [&] {
+        state = state * 6364136223846793005ull + 1442695040888963407ull;
+        return (uint32_t)(state >> 33);
+    };
+    const char *kinds[] = {"random", "few values", "all equal", "negative and zeros", "the largest last", "rising", "falling", "equal maxima"};
+    for (int k : ks) {
+        gpu.top_blocks(k);
+        std::vector<float> rows((size_t)gm * nv);
+        for (int kind = 0; kind < 8; kind++) {
+            for (int r = 0; r < gm; r++) {
+                float *l = &rows[(size_t)r * nv];
+                for (int i = 0; i < nv; i++) {
+                    const uint32_t x = rnd();
+                    l[i] = kind == 0   ? (float)(x % 2000000) / 50000.0f - 20.0f
+                           : kind == 1 ? (float)(x % 7) - 3.0f
+                           : kind == 2 ? 1.5f
+                           : kind == 3 ? (x % 5 == 0 ? (x % 2 ? 0.0f : -0.0f) : -(float)(x % 1000) / 100.0f)
+                           : kind == 4 ? (float)(x % 1000) / 100.0f
+                           : kind == 5 ? (float)i * 1e-3f
+                           : kind == 6 ? -(float)i * 1e-3f
+                                       : (float)(x % 100) / 100.0f;
+                }
+                if (kind == 4) l[nv - 1 - r % std::min(nv, 8)] = 50.0f;
+                if (kind == 7)
+                    for (int i = 0; i < 3 * k + 5; i++) l[rnd() % nv] = 7.0f;   // more blocks with the largest than are taken
+            }
+            const std::vector<LogitView> v = gpu.top_of(rows.data(), gm);
+            int bad = 0;
+            for (int r = 0; r < gm; r++) bad += !same(v[r], &rows[(size_t)r * nv], k);
+            if (bad) {
+                printf("FAIL %d blocks, rows of %s: %d of %d rows differ from the host's choice\n", k, kinds[kind], bad, gm);
+                failed++;
+            }
+        }
+    }
+    printf("%s the card's choice of blocks for %zu sizes, %d rows of 8 kinds each, against the host's\n", failed ? "FAIL" : "ok  ", ks.size(), gm);
+    // The model's own logits. First all of them, for what the fetched ones must be.
+    std::vector<int32_t> toks(n_tok);
+    for (int i = 0; i < n_tok; i++) toks[i] = (int32_t)((i * 7919ull + 13) % nv);
+    std::vector<std::vector<float>> want;
+    gpu.top_blocks(0);
+    gpu.reset();
+    for (int i = 0; i < n_tok; i++) want.push_back(gpu.eval(&toks[i], 1));
+    for (int k : {1, std::min(20, gpu.top_max())}) {
+        gpu.top_blocks(k);
+        gpu.reset();
+        int bad_view = 0, bad_fetch = 0, bad_guess = 0, guesses = 0;
+        for (int i = 0; i < n_tok; i++) {
+            const LogitView v = gpu.eval_view(&toks[i], 1);
+            std::vector<int32_t> vb(v.block, v.block + v.n_blocks);
+            std::vector<float> vv(v.value, v.value + (size_t)v.n_blocks * k_logit_block);
+            const LogitView copy{nv, nullptr, v.n_blocks, vb.data(), vv.data()};
+            const std::vector<float> &all = gpu.logits();
+            bad_fetch += memcmp(all.data(), want[i].data(), 4ull * nv) != 0;
+            bad_view += v.all != nullptr || !same(copy, all.data(), k);
+        }
+        // guesses: the j-th token wrong, so that the view after the token before it is the last one
+        // used, and the logits fetched afterwards are that position's
+        gpu.reset();
+        const int n = std::min(gm, n_tok);
+        for (int wrong = 1; wrong <= n && n > 1; wrong++) {
+            gpu.reset();
+            std::vector<int32_t> group(toks.begin(), toks.begin() + n), out;
+            if (wrong < n) group[wrong] = (group[wrong] + 1) % nv;
+            std::vector<std::vector<int32_t>> gb;
+            std::vector<std::vector<float>> gv;
+            int at = 0;
+            const int kept = gpu.eval_guess(
+                group.data(), n,
+                [&](const LogitView &v) {
+                    gb.emplace_back(v.block, v.block + v.n_blocks);
+                    gv.emplace_back(v.value, v.value + (size_t)v.n_blocks * k_logit_block);
+                    at++;
+                    return at < n_tok ? toks[at] : 0;
+                },
+                out);
+            guesses++;
+            const std::vector<float> &all = gpu.logits();
+            const LogitView last{nv, nullptr, (int)gb[kept - 1].size(), gb[kept - 1].data(), gv[kept - 1].data()};
+            if (kept != std::min(wrong, n) || !same(last, all.data(), k)) bad_guess++;
+            // the positions before it: the largest logit must be where the single tokens had it
+            for (int i = 0; i + 1 < kept; i++) {
+                const LogitView v{nv, nullptr, (int)gb[i].size(), gb[i].data(), gv[i].data()};
+                if (argmax(v) != argmax(want[i].data(), nv)) bad_guess++;
+            }
+        }
+        const bool ok = bad_view == 0 && bad_fetch == 0 && bad_guess == 0;
+        printf("%s %d blocks: %d tokens one at a time, %d views differ from the host's choice, %d fetched logits from a run that sent them all; "
+               "%d guesses, %d differ\n",
+               ok ? "ok  " : "FAIL", k, n_tok, bad_view, bad_fetch, guesses, bad_guess);
+        failed += !ok;
+    }
+    return failed ? 1 : 0;
+}
+
+int cmd_test_guess(int argc, char **argv) {
+    if (argc < 1) {
+        fprintf(stderr, "usage: gfxi test-guess <model.gguf> [--kv8] [--device name] [--tokens N]\n"
+                        "       gfxi test-guess <model.gguf> -p <text | @file> --at N [--group n]   the n tokens from position N of a text, three ways\n");
+        return 2;
+    }
+    std::string device, text;
+    bool kv8 = false;
+    int n_tok = 40, at_pos = -1, group_n = 15;
+    for (int i = 1; i < argc; i++) {
+        std::string a = argv[i];
+        if (a == "--kv8") kv8 = true;
+        else if (a == "--device" && i + 1 < argc) device = argv[++i];
+        else if (a == "--tokens" && i + 1 < argc) n_tok = std::max(2, atoi(argv[++i]));   // deeper: e.g. past where Qwen 4 starts choosing blocks
+        else if (a == "-p" && i + 1 < argc) text = read_arg_text(argv[++i]);
+        else if (a == "--at" && i + 1 < argc) at_pos = atoi(argv[++i]);
+        else if (a == "--group" && i + 1 < argc) group_n = atoi(argv[++i]);
+        else throw std::runtime_error("unknown option " + a);
+    }
+    GGUF g;
+    g.open(argv[0]);
+    Device dev(device);
+    if (at_pos >= 0) {
+        // One place in a text, looked at closely: the tokens before it go in as a prompt, and the
+        // group_n tokens from there on are evaluated from that same state as a batch, as a guess
+        // one token longer whose last token is wrong, and one at a time. For a mixture of
+        // experts the choices of the three are compared too: where they differ, so do the logits,
+        // and that is the model, not the engine (lab notes, item 21).
+        Tokenizer tok(g);
+        const std::vector<int32_t> ids = tok.encode(text, true, true);
+        if (group_n < 1 || (size_t)at_pos + group_n + 1 > ids.size()) throw std::runtime_error("the text is too short for --at and --group");
+        std::unique_ptr<GpuModel> engine = make_engine(dev, g, (at_pos + group_n + 257) / 256 * 256, kv8, 0.25, 0);
+        GpuModel &gpu = *engine;
+        if (group_n + 1 > gpu.guess_max()) throw std::runtime_error("--group is at most one less than the engine's longest guess");
+        bool moe = true;
+        try {
+            gpu.trace_experts(true);
+        } catch (const std::exception &) { moe = false; }
+        typedef std::vector<std::vector<int>> Chosen;   // by layer
+        auto sorted = [](Chosen c) {
+            for (auto &l : c) std::sort(l.begin(), l.end());
+            return c;
+        };
+        const int32_t nv = (int32_t)gpu.logits().size();
+        std::vector<float> lg[3];
+        std::vector<Chosen> ex[3];
+        const char *names[3] = {"a batch", "a guess with a wrong last token", "one at a time"};
+        for (int way = 0; way < 3; way++) {
+            gpu.reset();
+            if (at_pos > 0) gpu.eval(ids.data(), at_pos);
+            if (way == 0) {
+                lg[way] = gpu.eval(&ids[at_pos], group_n);
+                for (int i = 0; moe && i < group_n; i++) ex[way].push_back(sorted(gpu.experts_of(i)));
+            } else if (way == 1) {
+                std::vector<int32_t> group(ids.begin() + at_pos, ids.begin() + at_pos + group_n + 1), out;
+                group[group_n] = (group[group_n] + 1) % nv;
+                int at = at_pos;
+                const int kept = gpu.eval_guess(group.data(), group_n + 1, [&](const LogitView &) { return ids[++at]; }, out);
+                if (kept != group_n) throw std::runtime_error("the guess kept " + std::to_string(kept) + " tokens");
+                lg[way] = gpu.logits();
+                for (int i = 0; moe && i < group_n; i++) ex[way].push_back(sorted(gpu.experts_of(i)));
+            } else {
+                for (int i = 0; i < group_n; i++) {
+                    lg[way] = gpu.eval(&ids[at_pos + i], 1);
+                    if (moe) ex[way].push_back(sorted(gpu.experts_of(0)));
+                }
+            }
+        }
+        auto rel = [&](const std::vector<float> &a, const std::vector<float> &b) {
+            double e = 0, n = 0;
+            for (int i = 0; i < nv; i++) {
+                const double d = (double)a[i] - b[i];
+                e += d * d;
+                n += (double)b[i] * b[i];
+            }
+            return std::sqrt(e / std::max(n, 1e-30));
+        };
+        printf("tokens %d to %d of %zu, the logits after the last:\n", at_pos, at_pos + group_n - 1, ids.size());
+        for (int a = 0; a < 3; a++)
+            for (int b = a + 1; b < 3; b++) {
+                int differ = 0, first = -1;
+                for (int i = 0; moe && i < group_n; i++)
+                    for (size_t l = 0; l < ex[a][i].size(); l++)
+                        if (ex[a][i][l] != ex[b][i][l]) {
+                            differ++;
+                            if (first < 0) first = i;
+                        }
+                printf("  %s against %s: relative difference %.2e", names[a], names[b], rel(lg[a], lg[b]));
+                if (moe && differ) printf(", %d (token, layer) places with another choice of experts, the first at token %d", differ, first);
+                else if (moe) printf(", the same experts everywhere");
+                printf("\n");
+            }
+        return 0;
+    }
+    std::unique_ptr<GpuModel> engine = make_engine(dev, g, std::max(256, (n_tok + 256) / 256 * 256), kv8, 0.25, 128);
+    GpuModel &gpu = *engine;
+    const int nv = (int)gpu.logits().size();
     if (gpu.guess_max() < 2) {
         printf("this model's engine takes no guesses\n");
         return 0;
@@ -558,8 +1122,8 @@ int cmd_test_guess(int argc, char **argv) {
         int at = i;
         const int kept = gpu.eval_guess(
             group.data(), n,
-            [&](const float *lg) {
-                worst = std::max(worst, rel(lg, want[at]));
+            [&](const LogitView &lg) {
+                worst = std::max(worst, rel(lg.all, want[at]));
                 return toks[++at];
             },
             out);
@@ -584,12 +1148,12 @@ int cmd_test_guess(int argc, char **argv) {
 // like (one value, one bit, a run of lanes) says something about the cause.
 int cmd_test_repeat(int argc, char **argv) {
     if (argc < 1) {
-        fprintf(stderr, "usage: gfxi test-repeat <model.gguf> [--batch N] [--tokens N | -p <text | @file>] [--runs K] [--kv8] [--device name]\n");
+        fprintf(stderr, "usage: gfxi test-repeat <model.gguf> [--batch N] [--tokens N | -p <text | @file>] [--runs K] [--skip N] [--kv8] [--device name]\n");
         return 2;
     }
     std::string device, prompt;
     bool kv8 = false;
-    int batch = GpuModel::k_default_batch, runs = 8, n_tokens = 0;
+    int batch = GpuModel::k_default_batch, runs = 8, n_tokens = 0, skip = 0;
     for (int i = 1; i < argc; i++) {
         std::string a = argv[i];
         auto next = [&]() -> const char * {
@@ -601,6 +1165,7 @@ int cmd_test_repeat(int argc, char **argv) {
         else if (a == "--batch") batch = atoi(next());
         else if (a == "--runs") runs = atoi(next());
         else if (a == "--tokens") n_tokens = atoi(next());
+        else if (a == "--skip") skip = atoi(next());   // at this position, over an all-zero cache (Qwen 4: every block scores the same)
         else if (a == "-p") prompt = read_arg_text(next());
         else throw std::runtime_error("unknown option " + a);
     }
@@ -614,7 +1179,7 @@ int cmd_test_repeat(int argc, char **argv) {
     }
     if (n_tokens <= 0) n_tokens = batch;
     Device dev(device);
-    std::unique_ptr<GpuModel> engine = make_engine(dev, g, n_tokens + 64, kv8, 0.25, batch);
+    std::unique_ptr<GpuModel> engine = make_engine(dev, g, skip + n_tokens + 64, kv8, 0.25, batch);
     GpuModel &gpu = *engine;
     const int nv = (int)gpu.logits().size();
     std::vector<int32_t> toks(n_tokens);
@@ -624,6 +1189,7 @@ int cmd_test_repeat(int argc, char **argv) {
     int bad_runs = 0;
     for (int r = 0; r < runs; r++) {
         gpu.reset();
+        if (skip > 0) gpu.skip_to(skip);
         gpu.eval(toks.data(), n_tokens);
         gpu.state_save(st);
         {
@@ -857,4 +1423,185 @@ int cmd_test_matvec(int argc, char **argv) {
         } else printf("     %-7s matrix instructions          skipped: the device does not have them\n", ti->name);
     }
     return failed ? 1 : 0;
+}
+
+// Qwen 4's choice of attention blocks (q4_idx_take with its three workgroup sizes, q4_idx_far
+// with 2, 4 and 8 words of blocks a lane; the bitmap and the list of positions) on scores made
+// for it, against the host: the n_top largest, of equal ones the lowest blocks first. Scores
+// that all differ, scores of a few values (ties across the boundary), equal scores; from just
+// more blocks than are taken to 262,144, with the sizes either side of where the engine
+// changes kernels. No model needed. --time: microseconds per dispatch, each waited for.
+int cmd_test_take(int argc, char **argv) {
+    std::string device;
+    bool timing = false;
+    uint32_t only = 0;
+    for (int i = 0; i < argc; i++) {
+        std::string a = argv[i];
+        if (a == "--device" && i + 1 < argc) device = argv[++i];
+        else if (a == "--time") timing = true;
+        else if (a == "--blocks" && i + 1 < argc) only = (uint32_t)atoi(argv[++i]);
+        else {
+            fprintf(stderr, "usage: gfxi test-take [--device name] [--time] [--blocks N]\n");
+            return 2;
+        }
+    }
+    Device dev(device);
+    const uint32_t kp = 4, n_top = 512, cap = 262144, ucap = (n_top * kp + kp + 1 + 63) / 64 * 64, pad = 0xFFFFFFFFu;
+    struct {
+        uint32_t heads, d, kp, n_top, rope_dim, page_shift, scr_stride, sel_stride;
+        float eps, scale;
+        uint32_t ucap;
+    } ps{4, 128, kp, n_top, 64, 10, cap, 1 + cap / 32, 1e-6f, 1.0f, ucap};
+    Buffer ctl = dev.alloc_host(64), scr = dev.alloc(4ull * cap), sel = dev.alloc(4ull * ps.sel_stride), list = dev.alloc(4ull * ucap), cnt = dev.alloc(64);
+    std::mt19937 rng(7);
+    std::normal_distribution<float> gauss(0.0f, 1.0f);
+    std::vector<uint32_t> sizes = {513,   700,   7168,  8193,   20000,  32767,  32768,  32769,  40000, 61440,
+                                   65535, 65536, 65537, 100000, 131071, 131072, 131073, 200000, 262144};
+    if (only) sizes = {only};
+    int failed = 0;
+    for (uint32_t n_vis : sizes)
+        for (int kind = 0; kind < 3; kind++) {
+            // the scores: not negative, compared by their bits
+            std::vector<float> v(n_vis);
+            for (float &x : v) x = kind == 2 ? 3.25f : kind == 1 ? (float)(rng() % 7) * 0.5f : std::fabs(gauss(rng)) * 6.0f + (rng() % 5 == 0 ? 0.0f : 9.0f);
+            if (kind == 1 && n_vis > 2000)   // few of the largest value, so that the boundary falls among equal ones lower down
+                for (uint32_t i = 0; i < n_vis; i++)
+                    if (v[i] == 3.0f && rng() % 50 != 0) v[i] = 2.5f;
+            dev.upload(scr, v.data(), 4ull * n_vis);
+            const uint32_t pos = n_vis * kp + 2;
+            *(uint32_t *)ctl.mapped = pos;
+            std::vector<uint32_t> order(n_vis);
+            for (uint32_t i = 0; i < n_vis; i++) order[i] = i;
+            std::stable_sort(order.begin(), order.end(), [&](uint32_t a, uint32_t b) { return v[a] > v[b]; });
+            const uint32_t nw = (n_vis + 31) / 32;
+            std::vector<uint32_t> want_sel(1 + nw, 0), want_list;
+            want_sel[0] = n_vis;
+            for (uint32_t i = 0; i < n_top; i++) want_sel[1 + order[i] / 32] |= 1u << (order[i] % 32);
+            for (uint32_t b = 0; b < n_vis; b++)
+                if ((want_sel[1 + b / 32] >> (b % 32)) & 1)
+                    for (uint32_t m = 0; m < kp; m++) want_list.push_back(b * kp + m);
+            for (uint32_t p = n_vis * kp; p <= pos; p++) want_list.push_back(p);
+            const uint32_t want_n = (uint32_t)want_list.size();
+            while (want_list.size() % 32) want_list.push_back(pad);
+            // q4_idx_take: one word a lane; q4_idx_far (far: 1): 2, 4 and 8, from n_top full lanes on
+            for (int far = 0; far < 2; far++)
+                for (uint32_t words : {1u, 2u, 4u, 8u}) {
+                    if (n_vis > 32768 * words || (far ? words == 1 || n_vis < n_top * 32 * words : words > 1)) continue;
+                    for (uint32_t lanes : {256u, 512u, 1024u}) {
+                        if (((words > 1 || far) && lanes != 1024) || nw > lanes * words || (lanes < 1024 && nw * 2 <= lanes)) continue;
+                        for (int with_list = 0; with_list < 2; with_list++) {
+                            const std::string kernel =
+                                std::string(far ? "q4_idx_far" : "q4_idx_take") + (words == 1 ? "" : std::to_string(words)) + (with_list ? "_l" : "");
+                            const Pipeline *pl = dev.pipeline(kernel, far ? std::vector<uint32_t>{} : std::vector<uint32_t>{lanes});
+                            std::vector<Binding> bind = {R(ctl), R(scr), W(sel)};
+                            if (with_list) {
+                                bind.push_back(W(list));
+                                bind.push_back(W(cnt));
+                            }
+                            dev.fill_zero(sel);
+                            dev.fill_zero(list);
+                            Program p(dev);
+                            p.dispatch(pl, bind, &ps, sizeof ps, 1);
+                            p.finish();
+                            p.run();
+                            std::vector<uint32_t> got_sel(1 + nw), got_list(want_list.size());
+                            uint32_t got_n = 0;
+                            dev.download(sel, got_sel.data(), 4ull * got_sel.size());
+                            bool ok = got_sel == want_sel;
+                            if (with_list) {
+                                dev.download(list, got_list.data(), 4ull * got_list.size());
+                                dev.download(cnt, &got_n, 4);
+                                ok = ok && got_n == want_n && got_list == want_list;
+                            }
+                            double us = 0;
+                            if (timing) {
+                                const int reps = 200;
+                                Program t(dev);
+                                for (int i = 0; i < reps; i++) t.dispatch(pl, bind, &ps, sizeof ps, 1);
+                                t.finish();
+                                auto t0 = std::chrono::steady_clock::now();
+                                while (seconds_since(t0) < 0.2) t.run();
+                                t0 = std::chrono::steady_clock::now();
+                                int n = 0;
+                                do {
+                                    t.run();
+                                    n++;
+                                } while (seconds_since(t0) < 0.3);
+                                us = seconds_since(t0) / n / reps * 1e6;
+                            }
+                            failed += !ok;
+                            if (!ok || timing || only)
+                                printf("%s %6u blocks, %s, %-16s %4u lanes%s\n", ok ? "ok  " : "FAIL", n_vis,
+                                       kind == 0   ? "scores that differ"
+                                       : kind == 1 ? "few values        "
+                                                   : "equal scores      ",
+                                       kernel.c_str(), lanes, timing ? (": " + std::to_string(us).substr(0, 5) + " us").c_str() : "");
+                        }
+                    }
+                }
+        }
+    printf("%s: the choice of blocks against the host, %zu sizes from %u to %u blocks, three kinds of scores, every kernel that holds them\n",
+           failed ? "FAIL" : "PASS", sizes.size(), sizes.front(), sizes.back());
+    return failed ? 1 : 0;
+}
+
+// The card's matrix instruction and weights of zero. Batched attention multiplies a tile of 16
+// positions' values by a tile of weights, of which those of positions a query does not see are
+// zero. A sum should not depend on what a zero is multiplied by; on the RX 7900 XTX it does, in
+// its last bit, and by the sign alone (lab notes, item 37). One product of 16x16 tiles, three
+// columns of weights zero, and the values under them changed: zeros, the same values a thousand
+// times larger, the same values negated, negative zeros. Reports; nothing to pass.
+int cmd_test_wmma_zero(int argc, char **argv) {
+    std::string device;
+    int from = 13;   // the weights of positions from..15 are zero
+    for (int i = 0; i < argc; i++)
+        if (!strcmp(argv[i], "--device") && i + 1 < argc) device = argv[++i];
+        else if (!strcmp(argv[i], "--from") && i + 1 < argc) from = std::clamp(atoi(argv[++i]), 1, 15);
+    Device dev(device);
+    if (!dev.caps().coop_matrix) {
+        printf("skipped: the device has no matrix instructions\n");
+        return 0;
+    }
+    std::mt19937 r(1);
+    auto rnd = [&]() { return ((int)(r() % 65536) - 32768) / 32768.0f; };
+    // wmma_peak.comp: A (weights: query, position) row-major, then two tiles B (values: position, dimension) column-major
+    std::vector<uint16_t> h(768, 0);
+    float under[16][16];
+    for (int i = 0; i < 16; i++)
+        for (int k = 0; k < from; k++) h[i * 16 + k] = fp32_to_fp16(rnd());
+    for (int j = 0; j < 16; j++)
+        for (int k = 0; k < 16; k++) {
+            const float v = rnd();
+            h[256 + j * 16 + k] = fp32_to_fp16(v);
+            under[j][k] = v;
+        }
+    Buffer bh = dev.alloc(768 * 2), y = dev.alloc(256 * 4);
+    const char *what[5] = {"as they are", "zeros", "a thousand times larger", "negated", "negative zeros"};
+    float out[5][256];
+    for (int v = 0; v < 5; v++) {
+        for (int j = 0; j < 16; j++)
+            for (int k = from; k < 16; k++) {
+                const float u = under[j][k];
+                h[256 + j * 16 + k] = v == 4 ? (uint16_t)0x8000 : fp32_to_fp16(v == 0 ? u : v == 1 ? 0.0f : v == 2 ? 1000.0f * u : -u);
+            }
+        dev.upload(bh, h.data(), 768 * 2);
+        struct {
+            uint32_t iters, n_acc;
+        } pk{1, 2};
+        Program p(dev);
+        p.dispatch(dev.pipeline("wmma_peak", {}, 32), {R(bh), W(y)}, &pk, sizeof pk, 1);
+        p.finish();
+        p.run();
+        dev.download(y, out[v], 256 * 4);
+        if (!v) continue;
+        int nd = 0;
+        float worst = 0;
+        for (int i = 0; i < 256; i++) {
+            nd += memcmp(&out[0][i], &out[v][i], 4) != 0;
+            worst = std::max(worst, std::fabs(out[0][i] - out[v][i]) / std::max(1e-30f, std::fabs(out[0][i])));
+        }
+        printf("the values under the weights of zero %-24s %3d of 256 sums differ, by at most %.1e of their size\n", (std::string(what[v]) + ":").c_str(), nd,
+               worst);
+    }
+    return 0;
 }

@@ -53,6 +53,11 @@
 //     loads a tile in 8-byte pieces, and the pass got slower (0.66 against 0.60 ms).
 #include "common.glsl"
 #extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#ifdef HCMIX
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_clustered : require
+#endif
 // XW (with WMMA): one of many matrices in the buffer, an expert of a mixture-of-experts layer,
 // for a group of up to eight tiles of 16 of the batch's (token, expert) pairs that chose it
 // (ink_group.comp): workgroup (x, y) has 32 rows of the expert of group y. Inputs and results
@@ -68,6 +73,12 @@
 #endif
 #if defined(WMMA)
 #define WG 32u                     // rows per workgroup = lanes = one wave
+#elif defined(ESEG)
+// ESEG (with EXPERT and PAIR): every row's columns in ESEG parts, a lane each, summed in shared
+// memory before the activation. An expert's gate and up projection are 16 workgroups of 64 rows;
+// one token's eight experts were 256 waves that each walked all the columns alone, and took as
+// long as two tokens' (20 us for 9 MB of Q4_K, where the card reads 18 MB in the same time).
+#define WG (64u * uint(ESEG))
 #else
 #define WG 64u
 #endif
@@ -225,6 +236,9 @@ layout(push_constant) uniform PC { uint n_sb; uint stride; uint n_rows; uint row
 #define X4(i) x4[(i) >> 2]
 #define XS(i) xs[i]
 #endif
+#ifdef ROWIDS
+layout(binding = 6) readonly buffer BRI { uint rowids[]; };
+#endif
 #ifdef PAIR
 // The matrix holds a gate and an up projection with their rows interleaved (gate 0, up 0, gate 1,
 // ...). Instead of the rows, the kernel writes the gated activation of each pair and its sums
@@ -232,14 +246,21 @@ layout(push_constant) uniform PC { uint n_sb; uint stride; uint n_rows; uint row
 //   flags bit 8:  act = p0 * tanh(gate / p0) * sigmoid(gate) * p1 * tanh(up / p1)   (SITU; p1 <= 0: times up)
 //   otherwise:    act = silu(gate) * up
 layout(binding = 7) writeonly buffer BYS { float ysum[]; };
-shared float pv[64];
+shared float pv[WG];
 void write_pairs(float v, uint out0, uint row) {
     uint lid = gl_LocalInvocationID.x;
     pv[lid] = row < pc.n_rows ? v : 0.0;
     barrier();
     float a = 0.0;
+#ifdef ESEG
+    if (lid >= 64u) row = pc.n_rows;   // the lanes of the other parts have nothing to write
+    if ((lid & 1u) == 0u && lid < 64u) {
+        float g = 0.0, u = 0.0;
+        for (uint k = 0u; k < uint(ESEG); k++) { g += pv[lid + 64u * k]; u += pv[lid + 64u * k + 1u]; }
+#else
     if ((lid & 1u) == 0u) {
         float g = pv[lid], u = pv[lid + 1u];
+#endif
         a = (pc.flags & 8u) != 0u ? pc.p0 * tanh(g / pc.p0) * sigmoid(g) * (pc.p1 > 0.0 ? pc.p1 * tanh(u / pc.p1) : u) : silu(g) * u;
         if (row < pc.n_rows) y[out0 + (row >> 1)] = a;
     }
@@ -247,6 +268,28 @@ void write_pairs(float v, uint out0, uint row) {
     pv[lid] = a;
     barrier();
     if ((lid & 31u) == 0u && row < pc.n_rows) { float t = 0.0; for (uint k = 0u; k < 32u; k += 2u) t += pv[lid + k]; ysum[(out0 + (row >> 1)) >> 4] = t; }
+}
+#endif
+
+#ifdef HCMIX
+// The up projection of Qwen 4's stream mixer for one token, with the mixing applied (q4_hcmix.comp
+// as a step of its own was one more that the block had to wait for): the rows are stored by
+// (element, stream), four streams, and instead of them the kernel writes
+//   out[i] = 1/4 * sum_s xn[s][i] * sigmoid(row 4 i + s)
+// and, a workgroup's 64 rows being 16 elements, their sum.
+layout(binding = 6) readonly buffer BXN { float xn[]; };   // the normalised streams, [4][n]
+layout(binding = 7) writeonly buffer BYS { float ysum[]; };
+shared float red[8];
+void write_mix(float v, uint row) {
+    bool on = row < pc.n_rows;
+    uint i = row >> 2, n = pc.n_rows >> 2;
+    float m = on ? 0.25 * xn[(row & 3u) * n + i] * sigmoid(v) : 0.0;
+    float c = subgroupClusteredAdd(m, 4u), tot = subgroupAdd(m);
+    if (gl_SubgroupInvocationID == 0u) red[gl_SubgroupID] = tot;
+    barrier();
+    if (!on) return;
+    if ((row & 3u) == 0u) y[i] = c;
+    if (gl_LocalInvocationID.x == 0u) { float t = 0.0; for (uint k = 0u; k < gl_NumSubgroups; k++) t += red[k]; ysum[i >> 4] = t; }
 }
 #endif
 
@@ -367,6 +410,16 @@ void main() {
 void main() {
 #if defined(BATCH) && defined(ROWS)
     uint row = gl_GlobalInvocationID.x * uint(ROWS);   // the first of this lane's rows (the stride is a multiple of 64)
+#elif defined(ESEG)
+    uint row = gl_WorkGroupID.x * 64u + (gl_LocalInvocationID.x & 63u);
+#elif defined(ROWIDS)
+    // ROWIDS: lane i computes row rowids[i] (if it is one of this chunk's) and writes y[i]; y_stride
+    // is the number of lanes. For the few rows of a large matrix that are wanted exactly.
+    uint lane = gl_GlobalInvocationID.x;
+    if (lane >= pc.y_stride) return;
+    uint rid = rowids[lane];
+    if (rid < pc.row0 || rid >= pc.row0 + pc.n_rows) return;
+    uint row = rid - pc.row0;
 #else
     uint row = gl_GlobalInvocationID.x;
 #endif
@@ -398,7 +451,12 @@ void main() {
     uint pr = gl_WorkGroupID.z * pc.used + gl_WorkGroupID.y, id = ids[pr], src = (pc.flags & 2u) != 0u ? pr : gl_WorkGroupID.z;
     g_x0 = src * pc.x_stride; g_s0 = src * pc.xs_stride;
     uint ebase = id * pc.n_sb * NW * pc.stride;
+#ifdef ESEG
+    uint seg_sb = (pc.n_sb + uint(ESEG) - 1u) / uint(ESEG), s_lo = (gl_LocalInvocationID.x >> 6) * seg_sb, s_hi = min(pc.n_sb, s_lo + seg_sb);
+    for (uint s = s_lo; s < s_hi; s++) {
+#else
     for (uint s = 0u; s < pc.n_sb; s++) {
+#endif
         g_base = ebase + s * NW * pc.stride + row;
         superblock(s * SB, 0u, SB / 64u);
     }
@@ -421,6 +479,14 @@ void main() {
     }
 #ifdef PAIR
     write_pairs(g_tot, pc.row0 >> 1, row);
+    return;
+#endif
+#ifdef ROWIDS
+    y[lane] = g_tot;
+    return;
+#endif
+#ifdef HCMIX
+    write_mix(g_tot, row);
     return;
 #endif
 #if defined(BATCH) && defined(ROWS)

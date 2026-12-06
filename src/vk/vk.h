@@ -25,6 +25,7 @@ struct DeviceCaps {
     bool coop_matrix = false;           // VK_KHR_cooperative_matrix (WMMA on RDNA3)
     bool exec_props = false;            // VK_KHR_pipeline_executable_properties
     bool memory_budget = false;
+    uint64_t sparse_align = 0;          // sparse binding: the granularity of a buffer's ranges (0: not supported)
 };
 
 struct Buffer {
@@ -67,6 +68,8 @@ class Program {
     // Bindings are pushed in order to binding points 0, 1, ...
     void dispatch(const Pipeline *p, const std::vector<Binding> &bindings, const void *pc, size_t pc_bytes, uint32_t gx, uint32_t gy = 1, uint32_t gz = 1);
     // Like dispatch, with the group counts (three uint32) read from `args` at submission time.
+    // The workgroups from base_x on in x (vkCmdDispatchBase): for a pipeline made with base = true.
+    void dispatch_base(const Pipeline *p, const std::vector<Binding> &bindings, const void *pc, size_t pc_bytes, uint32_t base_x, uint32_t gx, uint32_t gy = 1);
     void dispatch_indirect(const Pipeline *p, const std::vector<Binding> &bindings, const void *pc, size_t pc_bytes, const Buffer &args);
     void copy(const Buffer &src, const Buffer &dst);
     // Several ranges in one command; each region is {offset in src, offset in dst, bytes}.
@@ -95,12 +98,17 @@ class Program {
     void barrier();
     void prepare(const Pipeline *p, const std::vector<Binding> &bindings, const void *pc, size_t pc_bytes);
     void next_segment(const std::string &name);
+    void stamp(const std::string &name);
     Device &dev_;
     VkCommandBuffer cmd_ = VK_NULL_HANDLE;
     // Profiling: every step is its own command buffer, submitted and timed on its own.
     bool profile_ = false;
     std::vector<VkCommandBuffer> segs_;
     std::vector<std::string> seg_names_;
+    // Timeline: a timestamp before every step, inside the one submission (see Device::set_timeline).
+    bool stamps_ = false;
+    VkQueryPool stamp_pool_ = VK_NULL_HANDLE;
+    std::vector<std::string> stamp_names_;
     std::string label_;
     VkFence fence_ = VK_NULL_HANDLE;
     std::vector<Range> pending_reads_, pending_writes_;
@@ -124,6 +132,11 @@ class Device {
     Buffer alloc(uint64_t size);
     // Host-visible, persistently mapped memory for small inputs and outputs.
     Buffer alloc_host(uint64_t size);
+    // One buffer on two memories (sparse binding, caps().sparse_align != 0): the ranges given
+    // (offset, bytes; multiples of sparse_align, in order, apart) are in system memory, the rest
+    // on the card. For data of which a kernel reads little at a time: what is in system memory
+    // comes over the bus when it is read.
+    Buffer alloc_split(uint64_t size, const std::vector<std::pair<uint64_t, uint64_t>> &host_ranges);
     void upload(const Buffer &dst, const void *data, uint64_t size);
     // The same in two steps, for data that is produced rather than copied: a host-mapped buffer to
     // write `size` bytes to, and their transfer to dst. `sum` is the sum of the words written (the
@@ -145,7 +158,7 @@ class Device {
 
     // Compute pipeline for an embedded kernel. `spec` are specialization constants with ids 0, 1, ...
     // `subgroup` (0, 32 or 64) requests a wave size where the driver allows choosing one.
-    const Pipeline *pipeline(const std::string &shader, const std::vector<uint32_t> &spec = {}, uint32_t subgroup = 0);
+    const Pipeline *pipeline(const std::string &shader, const std::vector<uint32_t> &spec = {}, uint32_t subgroup = 0, bool base = false);
     // Statistics and disassembly the driver reports for a kernel (RADV: RDNA machine code).
     std::string describe_pipeline(const std::string &shader, const std::vector<uint32_t> &spec, uint32_t subgroup, bool with_code);
 
@@ -155,6 +168,10 @@ class Device {
     // until it has finished to an entry named "<label> <kernel>". That costs a submission per
     // dispatch (see `profile_overhead`), so totals are only meaningful for steps much longer than it.
     void set_profile(bool on) { profile_ = on; }
+    // The other way to profile: programs recorded while this is on stay one submission and write the
+    // device's clock before every step. A step's time is then what passed until the next step could
+    // start, so a step that nothing waits for counts for the step that does. Same table (`profile`).
+    void set_timeline(bool on) { timeline_ = on; }
     bool profiling() const { return profile_; }
     struct ProfileEntry {
         std::string name;
@@ -190,6 +207,11 @@ class Device {
     PFN_vkCmdPushDescriptorSetKHR push_descriptor_ = nullptr;
     DeviceCaps caps_;
     std::vector<Arena> device_arenas_, host_arenas_;
+    struct Split {
+        VkBuffer buf;
+        VkDeviceMemory card, host;
+    };
+    std::vector<Split> splits_;
     Buffer staging_, big_staging_;
     bool note_uploads_ = false;
     struct UploadNote {
@@ -200,7 +222,7 @@ class Device {
     std::map<std::string, std::unique_ptr<Pipeline>> pipelines_;
     std::map<std::string, VkShaderModule> modules_;
     uint64_t allocated_ = 0;
-    bool profile_ = false;
+    bool profile_ = false, timeline_ = false;
     std::map<std::string, ProfileEntry> profile_data_;
 };
 

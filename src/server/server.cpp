@@ -409,6 +409,7 @@ class Service {
             if (body["top_k"].is_number()) sp.top_k = (int)body["top_k"].integer();
         }
         sp.seed = std::random_device{}();
+        cache_.top_blocks(Sampler(sp).blocks_needed());   // before the prompt: its last token's logits are the first sampled from
         if (opt_.log_prompts) logf("prompt:\n%s", b.prompt.text().c_str());
 
         EventStream es(c);
@@ -512,16 +513,15 @@ class Service {
 
             const Clock::time_point t1 = Clock::now();
             bool complete = false;
-            const int nv = (int)cache_.logits().size();
             // Sample the next token from its logits and do everything with it except give it to
             // the engine. Negative: the reply ends here, the token (if any) is not to be evaluated.
-            auto step = [&](const float *logits) -> int32_t {
+            auto step = [&](const LogitView &logits) -> int32_t {
                 if (cancelled) return -1;
                 if (n_out >= max_tokens) {
                     stop_reason = "max_tokens";
                     return -1;
                 }
-                const int32_t token = sampler.sample(logits, nv);
+                const int32_t token = sampler.sample(logits);
                 if (tok_.is_eog(token)) {
                     complete = true;
                     return -1;
@@ -549,9 +549,9 @@ class Service {
             const bool guessing = opt_.lookup > 0;
             if (guessing)
                 for (int32_t t : b.ids) lookup.push(t);
-            int run_len = 4, n_guesses = 0, n_guessed = 0, n_right = 0;
+            int run_len = 4, n_guesses = 0, n_guessed = 0, n_right = 0, n_drafts = 0, n_drafts_right = 0;
             std::vector<int32_t> followed;
-            for (int32_t token = step(cache_.logits().data()); token >= 0;) {
+            for (int32_t token = step(cache_.view()); token >= 0;) {
                 int32_t group[16] = {token};
                 int n = 1;
                 if (guessing) {
@@ -563,23 +563,41 @@ class Service {
                         }
                     lookup.push(token);
                 }
+                // Where lookup has no guess: the model's own, from its prediction block.
+                bool from_block = false;
+                if (n == 1 && opt_.mtp) {
+                    const int32_t guess = cache_.draft_top(token);
+                    if (guess >= 0) {
+                        group[1] = guess;
+                        from_block = !tok_.is_eog(group[1]);
+                        if (from_block) n = 2;
+                    }
+                }
                 followed.clear();
                 if (!cache_.push_guess(group, n, step, followed)) {
                     stop_reason = "max_tokens";
                     break;
                 }   // the context is full
                 const int kept = (int)followed.size();
-                if (n > 1) {
+                if (from_block) {
+                    n_drafts++;
+                    n_drafts_right += kept - 1;
+                } else if (n > 1) {
                     n_guesses++;
                     n_guessed += n - 1;
                     n_right += kept - 1;
                     lookup.result(kept - 1, n - 1);
                 }
                 for (int i = 1; i < kept; i++) lookup.push(group[i]);
+                if (from_block) {
+                    token = followed.back();
+                    continue;
+                }
                 run_len = n > 1 && kept == n ? std::min(2 * run_len, 16) : 4;   // 4, 8, 16 while the guesses hold (the engine takes up to GpuModel::guess_max)
                 token = followed.back();
             }
             if (n_guesses) logf("lookup: %d guesses of %d tokens in all, %d right", n_guesses, n_guessed, n_right);
+            if (n_drafts) logf("mtp: %d guesses, %d right", n_drafts, n_drafts_right);
             t_gen = seconds_since(t1);
             parser.finish(complete, events);
             deliver();

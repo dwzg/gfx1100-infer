@@ -16,6 +16,8 @@
 #include <string>
 #include <vector>
 
+#include "core/sampler.h"
+
 namespace gfx {
 
 class GpuModel;
@@ -57,13 +59,20 @@ class ContextCache {
     // that later conversations will share. Throws ContextFull if the prompt cannot fit.
     Result prepare(const std::vector<int32_t> &prompt, const std::vector<int> &marks = {}, const Progress &progress = {});
     const std::vector<float> &logits() const;
+    // Have the engine send only the blocks of logits that a sampler with k candidates reads, where
+    // it can and k is not 0 (GpuModel::top_blocks); all the logits otherwise.
+    void top_blocks(int k);
+    LogitView view() const;   // of the last token's logits: the blocks a sampler needs where the engine sends those (GpuModel::top_blocks)
     // Append one token to the conversation prepare() selected. False when the context is used up.
     bool push(int32_t token);
     // The same for a token followed by guesses at the next ones (GpuModel::eval_guess): `next`
     // gets the logits after each token and returns the one that really follows, or a negative
     // value to stop; `out` receives what it returned. Only the tokens that turned out right are
     // appended. False when the context is used up (nothing was evaluated then).
-    bool push_guess(const int32_t *tokens, int n, const std::function<int32_t(const float *)> &next, std::vector<int32_t> &out);
+    bool push_guess(const int32_t *tokens, int n, const std::function<int32_t(const LogitView &)> &next, std::vector<int32_t> &out);
+    // The model's own guess at the token after `token`, which is pushed next (GpuModel::draft):
+    // its logits, or null where the engine has no prediction block or no room for two tokens.
+    int32_t draft_top(int32_t token);   // the prediction block's guess for the token after `token`, or -1
     int length() const;                  // tokens in the current conversation
     int limit() const;                   // longest conversation the engine can hold
     void clear();                        // forget everything (after an error)

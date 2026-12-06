@@ -28,69 +28,89 @@ layout(binding = 9) readonly buffer BPT { uint pt[]; };
 shared int sq[gl_WorkGroupSize.x];
 #endif
 layout(push_constant) uniform PC { uint hd; uint nh; uint nkv; uint qw; uint rope_dim; uint flags; float eps; uint stride; uint page_shift; } pc;
+#include "key_cache.glsl"
 // flags: 1 = normalise q and k, 2 = q carries a gate, 4 = rotation pairs are (i, i + rope_dim/2)
+// flags 8 (a batch whose value sums run on the matrix instructions, attn_vsum_w.comp): those
+// multiply the value rows from the batch's end to the next multiple of 16 positions by weights
+// of zero, and on this card's matrix instruction the sign of what a zero is multiplied by shows
+// in the last bit of some sums (lab notes, item 37). The rows are whatever was there: after a
+// conversation that branched off another, or took over its pages, the other's. The last token's
+// workgroups write them as zeros.
+// Shared: the query's and the key's elements for the rotation's other half (sv, sk); the waves'
+// sums of squares (red, red2), and after those are read the key and the value for packing.
 shared float sv[gl_WorkGroupSize.x];
+shared float sk[gl_WorkGroupSize.x];
 shared float red[gl_WorkGroupSize.x];
-
-// Normalise (optionally) and rotate this lane's element; all lanes of the workgroup call it together.
-float norm_rotate(float v, uint w_off) {
-    uint d = gl_LocalInvocationID.x;
-    // each wave adds up its own squares; the waves meet once
-    float part = subgroupAdd(v * v);
-    if (gl_SubgroupInvocationID == 0u) red[gl_SubgroupID] = part;
-    barrier();
-    float tot = 0.0;
-    for (uint i = 0u; i < gl_NumSubgroups; i++) tot += red[i];
-    if ((pc.flags & 1u) != 0u) v *= inversesqrt(tot / float(pc.hd) + pc.eps) * nw[w_off + d];
-    sv[d] = v;
-    barrier();
-    if (d < pc.rope_dim) {
-        uint hf = pc.rope_dim / 2u, pair, other; bool first;
-        if ((pc.flags & 4u) != 0u) { first = d < hf; pair = first ? d : d - hf; other = first ? d + hf : d - hf; }
-        else { first = (d & 1u) == 0u; pair = d >> 1u; other = d ^ 1u; }
-        uint rb = gl_WorkGroupID.y * pc.rope_dim + 2u * pair;
-        float c = ctl.rot[rb], s = ctl.rot[rb + 1u];
-        float x0 = first ? v : sv[other], x1 = first ? sv[other] : v;
-        v = first ? x0 * c - x1 * s : x0 * s + x1 * c;
-    }
-    barrier();
-    return v;
-}
+shared float red2[gl_WorkGroupSize.x];
 
 #ifdef KV8
 #include "kv8_quantise.glsl"
 #endif
 
+// The query and the key go through normalisation and rotation side by side, and everything
+// either needs is loaded before the first of the three barriers: one after the other, each
+// with its loads where they were used, a single token's step took 5.3 us.
 void main() {
     uint g = gl_WorkGroupID.x, d = gl_LocalInvocationID.x, tk = gl_WorkGroupID.y, lpos = ctl.pos + tk;
     uint pos = (pt[lpos >> pc.page_shift] << pc.page_shift) | (lpos & ((1u << pc.page_shift) - 1u));   // place in the cache
     uint qin = tk * pc.nh * pc.qw + g * pc.qw + d, qout = tk * pc.nh * pc.hd + g * pc.hd + d, kin = tk * pc.nkv * pc.hd + g * pc.hd + d;
-    bool has_q = g < pc.nh, has_kv = g < pc.nkv;
-    float qv = has_q ? qfull[qin] : 0.0;
-    qv = norm_rotate(qv, 0u);
+    bool has_q = g < pc.nh, has_kv = g < pc.nkv, normed = (pc.flags & 1u) != 0u, gated = (pc.flags & 2u) != 0u;
+    float qv = has_q ? qfull[qin] : 0.0, kv = has_kv ? kraw[kin] : 0.0, vv = has_kv ? vraw[kin] : 0.0;
+    float gt = has_q && gated ? qfull[qin + pc.hd] : 0.0;
+    float wq = 1.0, wk = 1.0;
+    if (normed) { wq = nw[d]; wk = nw[pc.hd + d]; }
+    // the rotation's pair of this element: its other half and the pair's cos and sin
+    uint hf = pc.rope_dim / 2u, pair = 0u, other = d; bool first = true, rotated = d < pc.rope_dim;
+    float c = 1.0, sn = 0.0;
+    if (rotated) {
+        if ((pc.flags & 4u) != 0u) { first = d < hf; pair = first ? d : d - hf; other = first ? d + hf : d - hf; }
+        else { first = (d & 1u) == 0u; pair = d >> 1u; other = d ^ 1u; }
+        uint rb = tk * pc.rope_dim + 2u * pair;
+        c = ctl.rot[rb]; sn = ctl.rot[rb + 1u];
+    }
+    // each wave adds up its own squares; the waves meet once
+    float pq = subgroupAdd(qv * qv), pk = subgroupAdd(kv * kv);
+    if (gl_SubgroupInvocationID == 0u) { red[gl_SubgroupID] = pq; red2[gl_SubgroupID] = pk; }
+    barrier();
+    float tq = 0.0, tkk = 0.0;
+    for (uint i = 0u; i < gl_NumSubgroups; i++) { tq += red[i]; tkk += red2[i]; }
+    if (normed) { qv *= inversesqrt(tq / float(pc.hd) + pc.eps) * wq; kv *= inversesqrt(tkk / float(pc.hd) + pc.eps) * wk; }
+    sv[d] = qv; sk[d] = kv;
+    barrier();
+    if (rotated) {
+        float x0 = first ? qv : sv[other], x1 = first ? sv[other] : qv;
+        qv = first ? x0 * c - x1 * sn : x0 * sn + x1 * c;
+        x0 = first ? kv : sk[other]; x1 = first ? sk[other] : kv;
+        kv = first ? x0 * c - x1 * sn : x0 * sn + x1 * c;
+    }
     if (has_q) {
         q[qout] = qv;
-        if ((pc.flags & 2u) != 0u) gate[qout] = qfull[qin + pc.hd];
+        if (gated) gate[qout] = gt;
     }
-    float kv = has_kv ? kraw[kin] : 0.0;
-    kv = norm_rotate(kv, pc.hd);
-    float vv = has_kv ? vraw[kin] : 0.0;
 #ifdef KV8
-    uint pk = pc.hd / 4u + pc.hd / 64u, vrow = pos * pc.nkv * pk + g * pk;
+    barrier();
+    uint pk8 = pc.hd / 4u + pc.hd / 64u, vrow = pos * pc.nkv * pk8 + g * pk8;
     quantise8(kv);
-    if (has_kv && (d & 3u) == 0u) kc[(g * pk + (d >> 2)) * pc.stride + pos] = packed4(d);
-    if (has_kv && (d & 63u) == 0u) kc[(g * pk + pc.hd / 4u + (d >> 6)) * pc.stride + pos] = packHalf2x16(vec2(block_scale(d >> 5), block_scale((d >> 5) + 1u)));
+    if (has_kv && (d & 3u) == 0u) kc[KIX(g * pk8 + (d >> 2), pos)] = packed4(d);
+    if (has_kv && (d & 63u) == 0u) kc[KIX(g * pk8 + pc.hd / 4u + (d >> 6), pos)] = packHalf2x16(vec2(block_scale(d >> 5), block_scale((d >> 5) + 1u)));
     barrier();
     quantise8(vv);
     if (has_kv && (d & 3u) == 0u) vc[vrow + (d >> 2)] = packed4(d);
     if (has_kv && (d & 63u) == 0u) vc[vrow + pc.hd / 4u + (d >> 6)] = packHalf2x16(vec2(block_scale(d >> 5), block_scale((d >> 5) + 1u)));
+    if (has_kv && (pc.flags & 8u) != 0u && tk + 1u == gl_NumWorkGroups.y)
+        for (uint a = 1u; ((lpos + a) & 15u) != 0u; a++) {   // (the same page: a page is a multiple of 16 positions)
+            if ((d & 3u) == 0u) vc[vrow + a * pc.nkv * pk8 + (d >> 2)] = 0u;
+            if ((d & 63u) == 0u) vc[vrow + a * pc.nkv * pk8 + pc.hd / 4u + (d >> 6)] = 0u;
+        }
 #else
-    uint pk = pc.hd / 2u;
-    sv[d] = kv; red[d] = vv;
+    uint pw = pc.hd / 2u;
+    red[d] = kv; red2[d] = vv;
     barrier();
     if (has_kv && (d & 1u) == 0u) {
-        kc[(g * pk + (d >> 1)) * pc.stride + pos] = packHalf2x16(vec2(sv[d], sv[d + 1u]));
-        vc[pos * pc.nkv * pk + g * pk + (d >> 1)] = packHalf2x16(vec2(red[d], red[d + 1u]));
+        kc[KIX(g * pw + (d >> 1), pos)] = packHalf2x16(vec2(red[d], red[d + 1u]));
+        vc[pos * pc.nkv * pw + g * pw + (d >> 1)] = packHalf2x16(vec2(red2[d], red2[d + 1u]));
+        if ((pc.flags & 8u) != 0u && tk + 1u == gl_NumWorkGroups.y)
+            for (uint a = 1u; ((lpos + a) & 15u) != 0u; a++) vc[(pos + a) * pc.nkv * pw + g * pw + (d >> 1)] = 0u;   // (the same page: a page is a multiple of 16 positions)
     }
 #endif
 }

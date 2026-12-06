@@ -122,6 +122,15 @@ void GpuModel::dispatch_batched(Program &p, const Matrix &m, size_t c, uint32_t 
     if (bsegs > 1) sums_.push_back({b[3].buf, y.sub(0, 4ull * n_tokens * m.n_out), n_tokens * m.n_out, bsegs, n_tokens * m.n_out});
 }
 
+void GpuModel::matmul_groups(Program &p, const Matrix &m, const Vec &x, const Buffer &y, uint32_t g0, uint32_t g1) {
+    if (g0 >= g1) return;
+    mm_g0_ = g0;
+    mm_g1_ = g1;
+    matmul(p, m, x, y, 1);
+    mm_g0_ = 0;
+    mm_g1_ = UINT32_MAX;
+}
+
 void GpuModel::matmul(Program &p, const Matrix &m, const Vec &x, const Buffer &y, uint32_t n_tokens) {
     const Buffer &bias = m.bias.valid() ? m.bias : dummy_;
     const bool batched = n_tokens > 1;
@@ -132,8 +141,10 @@ void GpuModel::matmul(Program &p, const Matrix &m, const Vec &x, const Buffer &y
     Buffer part;
     if (seg_ && !batched && m.fmt && m.chunks.size() == 1) {
         const bool lut = m.fmt->type == T_IQ4_XS || m.fmt->type == T_IQ4_NL || m.fmt->type == T_NVFP4;
-        uint32_t target = lut ? 1024 : 320;
+        const bool q8 = m.fmt->type == T_Q8_0;
+        uint32_t target = lut ? 1024 : q8 ? seg_target_q8_ : 320;
         if (const char *e = env(Env::SEG_TARGET)) target = (uint32_t)atoi(e) * (lut ? 3 : 1);
+        if (const char *e = env(Env::SEG_Q8)) target = q8 ? (uint32_t)atoi(e) : target;
         const uint32_t n_sb = m.n_in / m.fmt->sb_cols, groups = (m.n_out + 63) / 64;
         segs = std::min(n_sb, (target + groups - 1) / groups);
         if (segs > 1) {
@@ -143,9 +154,13 @@ void GpuModel::matmul(Program &p, const Matrix &m, const Vec &x, const Buffer &y
             if (part_pool_.empty())
                 for (int i = 0; i < 8; i++) part_pool_.push_back(dev_.alloc(4 * part_floats));
             if ((uint64_t)segs * m.n_out > part_floats) throw std::runtime_error("internal: partial-sum buffer too small");
-            part = part_pool_[part_next_++ % part_pool_.size()].sub(0, 4ull * segs * m.n_out);
+            if (mm_g1_ != UINT32_MAX && mm_g0_ > 0) part = mm_part_;   // a later piece of a product in pieces
+            else part = mm_part_ = part_pool_[part_next_++ % part_pool_.size()].sub(0, 4ull * segs * m.n_out);
         }
     }
+    const bool window = mm_g1_ != UINT32_MAX;
+    if (window && (batched || !m.fmt || m.chunks.size() != 1 || use_wmma(m, n_tokens)))
+        throw std::runtime_error("internal: this product cannot be dispatched in pieces");
     // Half-precision matrices have batched kernels for tiles of 2 and 4 tokens.
     const uint32_t Tf = batch_tile(n_tokens) == 2 ? 2 : 4, tiles_f = (n_tokens + Tf - 1) / Tf;
     const std::string batched_f16 = Tf == 2 ? "matmat2_f16" : "matmat_f16";
@@ -165,11 +180,16 @@ void GpuModel::matmul(Program &p, const Matrix &m, const Vec &x, const Buffer &y
             } else if (segs > 1) {
                 PcMatvecQ pc{m.n_in / m.fmt->sb_cols, stride, rows, row0, flags, 0, 0, seg_sb, m.n_out};
                 b[3] = W(part);
-                p.dispatch(dev_.pipeline(m.fmt->kernel, {}, wave_single()), b, &pc, sizeof pc, groups, segs);
-                sums_.push_back({part, y.sub(0, 4ull * m.n_out), m.n_out, segs, m.n_out});
+                if (window)
+                    p.dispatch_base(dev_.pipeline(m.fmt->kernel, {}, wave_single(), true), b, &pc, sizeof pc, mm_g0_, std::min(mm_g1_, groups) - mm_g0_, segs);
+                else p.dispatch(dev_.pipeline(m.fmt->kernel, {}, wave_single()), b, &pc, sizeof pc, groups, segs);
+                if (!window || mm_g1_ >= groups) sums_.push_back({part, y.sub(0, 4ull * m.n_out), m.n_out, segs, m.n_out});
             } else {
                 PcMatvecQ pc{m.n_in / m.fmt->sb_cols, stride, rows, row0, flags};
-                p.dispatch(dev_.pipeline(m.fmt->kernel, {}, wave_single()), b, &pc, sizeof pc, groups);
+                const char *kernel = m.fmt->kernel;
+                if (coarse_ && m.fmt->type == T_Q6_K) kernel = "coarse_q6_k";
+                if (window) p.dispatch_base(dev_.pipeline(kernel, {}, wave_single(), true), b, &pc, sizeof pc, mm_g0_, std::min(mm_g1_, groups) - mm_g0_);
+                else p.dispatch(dev_.pipeline(kernel, {}, wave_single()), b, &pc, sizeof pc, groups);
             }
         } else if (batched) {
             PcMatmat pc{m.n_in, rows, row0, flags, n_tokens, m.n_out};
@@ -190,11 +210,22 @@ bool GpuModel::use_wmma(const Matrix &m, uint32_t n_tokens) const {
 
 // Buffers for the partial results of batched products whose columns are split; used in turn, so
 // a result must be summed (or read by the kernel that sums it) before five more are split.
-// Matrix-instruction kernels: segments * rows is at most about k_wmma_waves * 32 + rows, per token.
-// Portable kernels: segments * rows * tokens is at most about 1024 * 64 * 4 + rows * tokens.
-uint64_t GpuModel::batch_part_bytes() const {
-    return 4ull * (std::max(batch_cap_, 64) * (k_wmma_waves * 32ull + 16384) + (1ull << 20));
-}   // room for a small batch's parts whatever the capacity
+// One holds the parts of any product, whatever the batch: a product is split only while it has
+// fewer waves than the target, and that bounds segments * rows * tokens.
+// Matrix-instruction kernels (dispatch_wmma): segments <= W / (groups * tgroups) + 1 with W =
+// k_wmma_waves, groups >= rows / 32 and at most k_wmma_group tokens per token group, so the
+// parts are at most 32 * W * k_wmma_group floats plus one result, and a result that is split
+// (groups * tgroups < W) is less than as much again.
+// Portable kernels (dispatch_batched): likewise 64 rows and 16 tokens per workgroup and a
+// target of at most 2,560: 2 * 64 * 16 * 2,560 floats, which is less.
+// (Until item 33 of the lab notes it was the bound per token times the batch capacity: 96 MiB
+// each for batches of 512.)
+uint64_t GpuModel::batch_part_bytes() { return 4ull * 2 * 32 * k_wmma_waves * k_wmma_group; }
+
+// (declared in the header: what `gfxi plan` counts for the same)
+uint64_t GpuModel::first_use_bytes(uint64_t n_logits, uint64_t state, uint64_t replay) {
+    return 5 * batch_part_bytes() + 8 * 4 * (1024ull * 64 + 65536) + 4ull * k_guess_max * n_logits + state + replay + (2ull << 20);
+}
 
 Buffer GpuModel::batch_part(uint64_t bytes) {
     if (bpart_pool_.empty())
@@ -256,6 +287,8 @@ void GpuModel::verify_wmma() {
     all.push_back(&output_);
     if (ink_)
         for (const Matrix *m : ink_matrices()) all.push_back(m);
+    if (q4_)
+        for (const Matrix *m : q4_matrices()) all.push_back(m);
     std::vector<uint32_t> seen;
     std::string ok_names, bad_names;
     const uint32_t N = k_wmma_tile;
