@@ -1312,13 +1312,13 @@ lanes, so `q4_route_pick8` counts within the 32 first and the eight of each 32 a
 
 | | before | now |
 |---|---|---|
-| One token at the start, the pass alone (`UD-Q4_K_S` / `UD-IQ2_XXS`) | 186.4 / 203 tok/s | 193.0 / 214.7 |
-| 28,672 tokens into a text, the pass alone | 170.5 / 188.5 (with the old choice and dispatch) | 183.5 / 200.5 |
+| One token at the start, the pass alone (`UD-Q4_K_S` / `UD-IQ2_XXS`) | 186.4 / 203 tok/s | 194.1 / 215.9 |
+| 28,672 tokens into a text, the pass alone | 170.5 / 188.5 (with the old choice and dispatch) | 184.4 / 202.0 |
 | The same by the timeline | 5.99 ms | 5.52 |
 | `gfxi run` 28,772 tokens into the text | 166.4 | 182.5 (the same text) |
 | Over a zero cache at 30,000 (`--skip`) | 165.3 / 183.8 | 180.2 / 200.4 |
 | `gfxi run`, 400 tokens of code / prose / a rewrite | 178 to 180 | 183.7 / 185.3 / 182.7 |
-| the same with `--mtp` | 231.6 / 222.7 / 238.7 | 235.1 / 220.4 / 242.8 |
+| the same with `--mtp` | 231.6 / 222.7 / 238.7 | 237.1 / 222.4 / 244.6 |
 
 (The prose task's acceptance moved from 168 of 231 to 165 of 235 with the experts' weights
 summed in another order: its text has the near-ties of [item 30](#item-30).)
@@ -1448,6 +1448,14 @@ by 5e-9, and an expert that falls the other way moves the logits by more than an
 (0.55 at token 58). At token 76 the two best logits are 0.11 apart and the texts part.
 Against the reference, which takes the card's choices, 204 tokens one at a time are 5.54e-4
 off with the parts and 5.53e-4 without. With `--mtp` the rewrite is still the old text.
+
+**Two residuals that had kept the old way.** Where no mixer follows a block at once (before
+the layer with the n-gram embedding, and after the last layer) the residual was
+`q4_combine`, which waits for one load per expert and needs the block's partial results
+added up in a step before it: 18 us for the two, twice a token. A single token now takes
+`q4_resnorm4` there too, with any mixer's weights for the norm nobody reads (2.7 us), and
+after the last layer the output's own, so that its mixer finds the streams normalised.
+A token: 5.17 to 5.15 ms.
 
 **Deep, what is left** (per attention layer, us): the 45 before the attention, of which the
 choice's 12 and the indexer's scores' 9 are the floors; then the attention's five steps, 25

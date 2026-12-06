@@ -64,6 +64,7 @@ namespace gfx {
     X(Q4_DRAFT_EXACT,    "fallback", "Qwen 4: the prediction block's guess from the whole output projection, not through a coarse one (Q6_K)") \
     X(Q4_SCORE_INDIRECT, "fallback", "Qwen 4: a single query's block scores dispatched with the count read from the host's buffer, not for the whole context") \
     X(Q4_KEYS_BY_PLANE,  "fallback", "Qwen 4: the key cache ordered by plane as the other models', not four planes interleaved") \
+    X(Q4_COMBINE,        "fallback", "Qwen 4: a residual that no mixer follows at once by q4_combine, for single tokens and small batches too") \
     X(Q4_Q_WHOLE,        "fallback", "Qwen 4: a single token's attention products after the indexer's steps, not beside them") \
     X(Q4_PICK_SCAN,      "fallback", "Qwen 4: the choice of attention blocks reads the scores in every pass, not once into registers") \
     X(Q4_PICK_ALL,       "fallback", "Qwen 4: the choice of experts by counting among all of them, not within 32 lanes first") \

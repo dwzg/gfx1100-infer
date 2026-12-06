@@ -37,7 +37,7 @@ What is open, roughly in the order it would be taken up.
      tokens; [item 27](lab-notes.md#item-27)). Only fewer reads would help: the table on the
      card fits beside the 2-bit file only.
    - Not measured: the other quantisations (`gfxi plan` only), the model behind `gfxi serve` with Claude Code.
-   - Generation (items [30](lab-notes.md#item-30), [31](lab-notes.md#item-31)): 5.18 ms a token where reading the weights
+   - Generation (items [30](lab-notes.md#item-30), [31](lab-notes.md#item-31)): 5.15 ms a token where reading the weights
      takes 3.5; the rest is about 680 steps at 2 to 3 us each. Steps that could be merged:
      the delta-net's three small steps; the mixer's four (its activation inside the up
      projection was slower). The output projection is 0.58 ms of

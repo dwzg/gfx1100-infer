@@ -84,7 +84,7 @@ quantiser), `key_cache.glsl` (where a word of the key cache is: by plane, or wit
 | `q4_hcmix.comp` | `q4_hcmix` | Stream mixer, batches: a block's input, the gated mean of the normalised streams, from the up projection's column segments |
 | `matvec_q.comp` | `mixup_<fmt>` | Stream mixer, a single token: the up projection with the mixing applied (its rows are stored by element and stream) |
 | `q4_resnorm.comp` | `q4_resnorm`, `q4_resnorm4` (small batches: four elements per lane, every load sent first) | A block's output (or the experts' weighted sum and the shared expert) added back to each stream, and the streams normalised for the mixer that follows |
-| `q4_combine.comp` | `q4_combine` | The same residual without the norm, where no mixer follows at once (before the n-gram embedding and the logits) |
+| `q4_combine.comp` | `q4_combine` | The same residual without the norm, where no mixer follows at once (before the n-gram embedding and the logits), for large batches; single tokens and small batches take `q4_resnorm4` there too |
 | `q4_route.comp`, `q4_route_pick.comp` | `q4_route`, `q4_route_pick`, `q4_route_pick8` | Expert routing: the router's logits in 16 column segments, then the choice of experts and their softmax weights; `8`: for at most eight experts, counting within 32 lanes first |
 | `q4_ple_gate.comp` | `q4_ple_gate` | n-gram embedding: the gate of each stream and the normalised gated value |
 | `q4_ple_conv.comp` | `q4_ple_conv` | n-gram embedding: the dilated causal convolution into the streams, and its history |

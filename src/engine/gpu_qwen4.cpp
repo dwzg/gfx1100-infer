@@ -969,7 +969,13 @@ void GpuModel::q4_layer(Pass &pass, int il, const Buffer &res, bool &normed, con
     auto residual = [&](const Q4::Layer &ql, bool experts, bool grouped, const Q4Mix *next) {
         p.label("residual");
         const bool shexp = experts && ql.shexp_gate.valid();
-        if (next && !env(Env::Q4_NO_RESNORM)) {
+        // Without a mixer to follow at once (before the n-gram embedding, before the prediction
+        // block or the logits), a single token and a small batch take the same kernel with this
+        // layer's mixer's weights, and nothing reads the normalised streams: q4_combine waits
+        // for one load per expert and needs the block's partial results added up before it, 18
+        // us for the two steps where this one is 3.
+        const bool small = !pass.halves && N < q.group_min && U <= 8 && !env(Env::Q4_RESNORM16);
+        if ((next || (small && !env(Env::Q4_COMBINE))) && !env(Env::Q4_NO_RESNORM)) {
             const Parts pa = !experts || shexp ? take_parts(a.a) : Parts{dummy_, 0, 0};
             struct {
                 uint32_t n, segs, seg_stride;
@@ -977,12 +983,13 @@ void GpuModel::q4_layer(Pass &pass, int il, const Buffer &res, bool &normed, con
                 uint32_t flags, hc, used;
             } pc{n, pa.segs, pa.stride, d_.norm_eps, (pass.halves ? 1u : 0u) | (experts ? 2u : 0u) | (shexp ? 12u : 0u) | (grouped ? 16u : 0u), hc, U};
             // four elements per lane where the step is waited for and not a matter of throughput
-            const bool el4 = !pass.halves && N < q.group_min && pa.segs <= 16 && U <= 8 && !env(Env::Q4_RESNORM16);
+            const bool el4 = small && pa.segs <= 16;
             p.dispatch(dev_.pipeline(el4 ? "q4_resnorm4" : "q4_resnorm"),
-                       {W(res), R(pa.buf), R(next->norm), W(q.xn.v), W(q.xn.s), W(pass.halves ? q.xn.h : dummy_), R(q.inj), R(experts ? q.dn : dummy_),
-                        R(experts ? q.wts : dummy_), R(grouped ? q.qof : dummy_), R(shexp ? a.h.v : dummy_), R(shexp ? ql.shexp_gate : dummy_)},
+                       {W(res), R(pa.buf), R(next ? next->norm : ql.attn_mix.norm), W(q.xn.v), W(q.xn.s), W(pass.halves ? q.xn.h : dummy_), R(q.inj),
+                        R(experts ? q.dn : dummy_), R(experts ? q.wts : dummy_), R(grouped ? q.qof : dummy_), R(shexp ? a.h.v : dummy_),
+                        R(shexp ? ql.shexp_gate : dummy_)},
                        &pc, sizeof pc, N * hc);
-            return true;
+            return next != nullptr;
         }
         struct {
             uint32_t n, hc, used, flags;
@@ -1247,7 +1254,9 @@ void GpuModel::record_qwen4(Program &p, uint32_t N, bool all_logits, uint32_t at
             p.split();
         }
         // The mixer after this layer's feed-forward, if it follows at once.
-        const Q4Mix *after = il + 1 < D.n_layer && !D.layers[il + 1].ple ? &q.layers[il + 1].attn_mix : nullptr;
+        // After the last layer that is the output's, where it follows at once and for every token.
+        const bool head_next = il + 1 == D.n_layer && !mtp_ && !no_logits && (all_logits || N == 1);
+        const Q4Mix *after = il + 1 < D.n_layer && !D.layers[il + 1].ple ? &q.layers[il + 1].attn_mix : head_next ? &q.head : nullptr;
         q4_layer(pass, il, q.res, normed, after);
     }
     if (mtp_) {
@@ -1261,7 +1270,7 @@ void GpuModel::record_qwen4(Program &p, uint32_t N, bool all_logits, uint32_t at
     }
     if (all_logits) {
         // A guess (eval_guess): the logits after every token, one read of the output projection for all of them.
-        q4_mix(pass, q.res, N, q.head, a.h, pass.halves, false);
+        q4_mix(pass, q.res, N, q.head, a.h, pass.halves, normed);
         p.label("output");
         matmul(p, output_, a.h, logits_all_, N);
         flush_sums(p);
@@ -1269,7 +1278,7 @@ void GpuModel::record_qwen4(Program &p, uint32_t N, bool all_logits, uint32_t at
     } else if (no_logits) flush_sums(p);
     else {
         // The last mixer is the output norm; the logits of the last token.
-        q4_mix(pass, q.res.sub(4ull * (N - 1) * hcn, 4ull * hcn), 1, q.head, a.h_last, false, false);
+        q4_mix(pass, q.res.sub(4ull * (N - 1) * hcn, 4ull * hcn), 1, q.head, a.h_last, false, normed && N == 1);
         p.label("output");
         matmul(p, output_, a.h_last, a.logits, 1);
         flush_sums(p);
