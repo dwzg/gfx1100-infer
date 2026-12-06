@@ -22,6 +22,7 @@
 #include <thread>
 #include <unordered_map>
 
+#include "core/chat.h"
 #include "core/lookup.h"
 #include "core/tokenizer.h"
 #include "engine/gpu_model.h"
@@ -392,7 +393,26 @@ class Service {
                 fclose(f);
             }
         }
-        const Json body = parse_body(req);
+        const Json asked = parse_body(req);
+        // A model can take its next step from its last ones in the context, and with every copy
+        // the next is surer: one session made the same call 262 times, another two calls in turn,
+        // until the context was full. The model is told (a note after the last result), and if
+        // it goes on regardless the server answers in its place, which ends the client's turn.
+        const Repeat repeat = opt_.repeat_note > 0 || opt_.repeat_stop > 0 ? trailing_repeat(asked["messages"]) : Repeat{};
+        const bool stop_repeat = opt_.repeat_stop > 0 && repeat.times >= opt_.repeat_stop;
+        Json noted;
+        if (opt_.repeat_note > 0 && repeat.times >= opt_.repeat_note && !stop_repeat) {
+            noted = asked;
+            noted.set("messages", with_repeat_note(asked["messages"], repeat));
+        }
+        const Json &body = noted.is_null() ? asked : noted;
+        std::string canned;
+        if (stop_repeat)
+            canned =
+                "Stopped by the server that runs the model: the model was repeating itself. " +
+                (repeat.period == 1 ? "The same tool call was made " + std::to_string(repeat.times) + " times in a row"
+                                    : "The same " + std::to_string(repeat.period) + " tool calls were made " + std::to_string(repeat.times) + " times over") +
+                ", with the same result each time. Say how to go on, or what it should do differently.";
         const bool stream = body["stream"].boolean(false);
         const std::string model = body["model"].is_string() ? body["model"].str() : opt_.model_id;
         Built b = build(body);
@@ -573,7 +593,13 @@ class Service {
                 for (int32_t t : b.ids) lookup.push(t);
             int run_len = 4, n_guesses = 0, n_guessed = 0, n_right = 0, n_drafts = 0, n_drafts_right = 0;
             std::vector<int32_t> followed;
-            for (int32_t token = step(cache_.view()); token >= 0;) {
+            if (!canned.empty()) {
+                parser.feed((parser.reasoning() ? "</think>" : "") + canned, events);
+                deliver();
+                complete = true;
+                n_out = (int)tok_.encode(canned, false, false).size();
+            }
+            for (int32_t token = canned.empty() ? step(cache_.view()) : -1; token >= 0;) {
                 int32_t group[16] = {token};
                 int n = 1;
                 if (guessing) {
@@ -620,6 +646,9 @@ class Service {
             }
             if (n_guesses) logf("lookup: %d guesses of %d tokens in all, %d right", n_guesses, n_guessed, n_right);
             if (n_drafts) logf("mtp: %d guesses, %d right", n_drafts, n_drafts_right);
+            if (repeat.times >= 2 && (!noted.is_null() || stop_repeat))
+                logf("the last %d step(s) of the conversation, %d times over: %s", repeat.period, repeat.times,
+                     stop_repeat ? "answered in the model's place (--repeat-stop)" : "the model is told (--repeat-note)");
             if (think_closed) logf("reasoning ended by the server after %d tokens (--think-budget)", n_reasoning);
             t_gen = seconds_since(t1);
             parser.finish(complete, events);
@@ -627,7 +656,7 @@ class Service {
             if (complete && parser.has_tool_call()) stop_reason = "tool_use";
             blocks = parser.blocks();
             if (complete) raw.insert(raw.end(), body_end_ids_.begin(), body_end_ids_.end());   // part of the message as it is sent back
-            if (!cancelled) remember(blocks, std::move(raw));
+            if (!cancelled && canned.empty()) remember(blocks, std::move(raw));
         } catch (const ContextFull &e) {
             if (!stream) throw;
             es.event("error", Json::object().set("type", "error").set("error", Json::object().set("type", "invalid_request_error").set("message", e.what())));

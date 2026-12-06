@@ -138,6 +138,47 @@ void test_quant_types() {
 // The chat format is told from the template's text. Qwen 3.8's and Qwen 4's templates both speak
 // of a "Reasoning effort": the first as sentences inside its system message, the second as a
 // system turn of its own with the level as a variable, and only the second is the Qwen 4 format.
+// Steps repeated at the end of a conversation: one call over and over, two calls in turn; not
+// across a message of the user's, not with another result, and reasoning or ids do not count.
+void test_repeat() {
+    auto step = [](const std::string &cmd, const std::string &result, int id, const std::string &thought = "") {
+        return std::string(R"({"role":"assistant","content":[)") + (thought.empty() ? "" : R"({"type":"thinking","thinking":")" + thought + R"("},)") +
+               R"({"type":"tool_use","id":"t)" + std::to_string(id) + R"(","name":"Bash","input":{"command":")" + cmd + R"("}}]},)" +
+               R"({"role":"user","content":[{"type":"tool_result","tool_use_id":"t)" + std::to_string(id) + R"(","content":")" + result + R"("}]})";
+    };
+    auto conv = [](const std::vector<std::string> &parts) {
+        std::string s = R"([{"role":"user","content":"Find it."})";
+        for (const std::string &p : parts) s += "," + p;
+        return Json::parse(s + "]");
+    };
+    Repeat r = trailing_repeat(conv({step("ls", "a", 1), step("grep x", "none", 2), step("grep x", "none", 3, "hm"), step("grep x", "none", 4)}));
+    CHECK(r.period == 1 && r.times == 3);
+    r = trailing_repeat(conv({step("a", "1", 1), step("b", "2", 2), step("a", "1", 3), step("b", "2", 4), step("a", "1", 5), step("b", "2", 6)}));
+    CHECK(r.period == 2 && r.times == 3);
+    r = trailing_repeat(conv({step("a", "1", 1), step("a", "1", 2), step("a", "1", 3), step("a", "1", 4), step("a", "1", 5), step("a", "1", 6)}));
+    CHECK(r.period == 1 && r.times == 6);
+    CHECK(trailing_repeat(conv({step("a", "1", 1), step("a", "2", 2), step("a", "3", 3)})).times < 2);   // a poll whose answer changes
+    CHECK(trailing_repeat(conv({step("a", "1", 1), step("b", "1", 2), step("c", "1", 3)})).times < 2);
+    CHECK(trailing_repeat(conv({step("a", "1", 1), step("a", "1", 2), R"({"role":"assistant","content":[{"type":"text","text":"Done."}]})"})).times < 2);
+    r = trailing_repeat(conv({step("a", "1", 1), step("a", "1", 2), R"({"role":"assistant","content":"x"},{"role":"user","content":"again"})",
+                              step("a", "1", 3), step("a", "1", 4)}));
+    CHECK(r.period == 1 && r.times == 2);
+    // text the client puts beside a result does not hide the repetition
+    const std::string with_text =
+        R"({"role":"assistant","content":[{"type":"tool_use","id":"t9","name":"Bash","input":{"command":"a"}}]},)"
+        R"({"role":"user","content":[{"type":"tool_result","tool_use_id":"t9","content":"1"},{"type":"text","text":"<system-reminder>todo</system-reminder>"}]})";
+    r = trailing_repeat(conv({step("a", "1", 1), step("a", "1", 2), with_text}));
+    CHECK(r.period == 1 && r.times == 3);
+    const Json noted = with_repeat_note(conv({step("a", "1", 1), step("a", "1", 2), step("a", "1", 3)}), {1, 3});
+    const Json &last = noted.items().back()["content"];
+    CHECK(noted.items().size() == 7 && last.items().size() == 2 && last.items()[0]["type"].str() == "tool_result");
+    CHECK(last.items()[1]["text"].str().find("The last 3 tool calls were identical") != std::string::npos);
+    CHECK(trailing_repeat(noted).times == 3);   // the note itself changes nothing
+    // a search whose lines come in another order is the same result
+    r = trailing_repeat(conv({step("grep -r", "a.rs:1\\nb.rs:2", 1), step("grep -r", "b.rs:2\\na.rs:1", 2), step("grep -r", "a.rs:1\\nb.rs:2", 3)}));
+    CHECK(r.period == 1 && r.times == 3);
+}
+
 void test_chat_format() {
     auto detect = [](const std::string &tmpl) { return detect_chat_format(tmpl); };
     const ChatFormat q38 = detect("{%- if enable_thinking %}{%- set reasoning_instructions = 'Reasoning effort is set to xhigh. Please think carefully.' %}"
@@ -235,6 +276,7 @@ static void test_sampler() {
 int main() {
     test_sampler();
     test_chat_format();
+    test_repeat();
     test_json();
     test_lookup();
     test_env();

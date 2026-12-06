@@ -6,6 +6,7 @@
 namespace gfx {
 
 class GGUF;
+class Json;
 
 struct ChatFormat {
     bool supported = false;   // only ChatML-style templates (<|im_start|>role ... <|im_end|>) so far
@@ -25,6 +26,19 @@ struct ChatFormat {
     // What closes a reply before the next message.
     std::string reply_end() const;
 };
+
+// The end of a Messages API conversation, read as steps (the tool calls of an assistant message
+// and the results that came back): the last `period` steps have now been made `times` times in
+// a row, with the same calls and the same results. A model that copies its last step from the
+// context does this without end: 262 times the same grep, or two calls in turn. times < 2: the
+// end repeats nothing. Reasoning, text and the ids of the calls are not compared, and a result's
+// lines count in any order.
+struct Repeat {
+    int period = 0, times = 0;
+};
+Repeat trailing_repeat(const Json &messages, int max_period = 4);
+// The messages with a note for the model after the last tool results, saying so.
+Json with_repeat_note(const Json &messages, Repeat r);
 
 // Whether a chat template's text is Qwen 4's format: a system turn that opens with the
 // reasoning effort. The official template writes the level as a variable; rewritten ones that
