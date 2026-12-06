@@ -87,7 +87,36 @@ Options: `--think auto|on|off` (default: reason when the request enables thinkin
 Code does), `--effort low|medium|high` (overrides the request; Qwen 3.8's template has effort
 levels), `--temp/--top-k/--top-p` (defaults 0.6 / 20 / 0.95; the request's own sampling settings
 are ignored unless `--client-sampling`), `--host`, `--port`, `--api-key`, `--model-id`,
-`--conversations N`, `--checkpoints N`, `--prompt-cache DIR`, `--log-prompts`, `--dump-requests DIR`.
+`--conversations N`, `--checkpoints N`, `--prompt-cache DIR`, `--log-prompts`, `--dump-requests DIR`,
+`--idle-exit S` (the server exits after S seconds without a connection and gives the card back:
+for a service that is started when it is needed; started by a systemd socket unit, it takes
+the listening socket from it, so the next connection starts it again and waits for the model).
+
+**As a service that is started when it is needed.** A model that fills the card should not hold
+it while nobody asks. With `--idle-exit S` the server exits after S seconds without a
+connection, and a systemd socket unit starts it again at the next one: the connection waits
+while the model loads (about 5 s with the file in the page cache).
+
+```ini
+# ~/.config/systemd/user/gfxi-serve.socket          (systemctl --user start gfxi-serve.socket)
+[Socket]
+ListenStream=127.0.0.1:8080
+
+# ~/.config/systemd/user/gfxi-serve.service
+[Unit]
+Requires=gfxi-serve.socket
+[Service]
+ExecCondition=/bin/sh -c '! pgrep -x "gfxi|llama-server" >/dev/null'   # one GPU process at a time
+ExecStart=%h/.local/bin/gfxi serve %h/models/model.gguf --kv8 --prompt-cache %h/.cache/gfxi --idle-exit 600
+Restart=on-failure
+```
+
+With `--prompt-cache` a start does not process Claude Code's system prompt again. Run a copy of
+the binary, not the one in the build directory, if the tree is rebuilt while the server runs.
+
+A fine-tune of Qwen 4 may carry a rewritten chat template in its file. The server recognises
+the format by the effort line that opens the system turn and writes the prompt as Qwen 4's own
+template does, tool list included; what such a template does differently is not followed.
 
 Limits to know about:
 

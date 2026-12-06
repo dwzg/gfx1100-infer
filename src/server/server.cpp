@@ -692,21 +692,30 @@ void serve_connection(Service &svc, int fd) {
 }   // namespace
 
 int serve(GpuModel &model, const Tokenizer &tok, const ChatTemplate &tmpl, const ServerOptions &opt) {
-    struct addrinfo hints{}, *res = nullptr;
-    hints.ai_family = AF_UNSPEC;
-    hints.ai_socktype = SOCK_STREAM;
-    hints.ai_flags = AI_PASSIVE;
-    if (getaddrinfo(opt.host.c_str(), std::to_string(opt.port).c_str(), &hints, &res) != 0 || !res) throw std::runtime_error("cannot resolve " + opt.host);
-    int ls = socket(res->ai_family, res->ai_socktype, res->ai_protocol);
-    int one = 1;
-    setsockopt(ls, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
-    if (ls < 0 || bind(ls, res->ai_addr, res->ai_addrlen) != 0 || listen(ls, 64) != 0) {
-        std::string why = strerror(errno);
+    int ls = -1, one = 1;
+    // A listening socket handed over by the service manager (systemd's socket activation: it
+    // listens, starts the server at the first connection and listens again once the server has
+    // exited, which with --idle-exit gives the card back between uses) takes the place of ours.
+    const char *listen_pid = getenv("LISTEN_PID"), *listen_fds = getenv("LISTEN_FDS");
+    const bool handed = listen_pid && listen_fds && atol(listen_pid) == (long)getpid() && atoi(listen_fds) >= 1;
+    if (handed) {
+        ls = 3;   // SD_LISTEN_FDS_START
+    } else {
+        struct addrinfo hints{}, *res = nullptr;
+        hints.ai_family = AF_UNSPEC;
+        hints.ai_socktype = SOCK_STREAM;
+        hints.ai_flags = AI_PASSIVE;
+        if (getaddrinfo(opt.host.c_str(), std::to_string(opt.port).c_str(), &hints, &res) != 0 || !res) throw std::runtime_error("cannot resolve " + opt.host);
+        ls = socket(res->ai_family, res->ai_socktype, res->ai_protocol);
+        setsockopt(ls, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
+        if (ls < 0 || bind(ls, res->ai_addr, res->ai_addrlen) != 0 || listen(ls, 64) != 0) {
+            std::string why = strerror(errno);
+            freeaddrinfo(res);
+            if (ls >= 0) close(ls);
+            throw std::runtime_error("cannot listen on " + opt.host + ":" + std::to_string(opt.port) + ": " + why);
+        }
         freeaddrinfo(res);
-        if (ls >= 0) close(ls);
-        throw std::runtime_error("cannot listen on " + opt.host + ":" + std::to_string(opt.port) + ": " + why);
     }
-    freeaddrinfo(res);
     signal(SIGPIPE, SIG_IGN);
     struct sigaction sa{};
     sa.sa_handler = on_signal;
@@ -715,12 +724,23 @@ int serve(GpuModel &model, const Tokenizer &tok, const ChatTemplate &tmpl, const
 
     Service svc(model, tok, tmpl, opt);
     std::atomic<int> active{0};
-    logf("listening on http://%s:%d (model id \"%s\", context %d tokens)", opt.host.c_str(), opt.port, opt.model_id.c_str(), model.n_ctx());
+    if (handed) logf("listening on the socket of the service manager (model id \"%s\", context %d tokens)", opt.model_id.c_str(), model.n_ctx());
+    else logf("listening on http://%s:%d (model id \"%s\", context %d tokens)", opt.host.c_str(), opt.port, opt.model_id.c_str(), model.n_ctx());
+    // Idle: no connection open. A request that waits for the card, or streams, holds its connection.
+    auto last_busy = std::chrono::steady_clock::now();
     while (!g_stop) {
         struct pollfd p{ls, POLLIN, 0};
-        if (poll(&p, 1, 200) <= 0) continue;
+        if (poll(&p, 1, 200) <= 0) {
+            if (active > 0) last_busy = std::chrono::steady_clock::now();
+            else if (opt.idle_exit > 0 && std::chrono::steady_clock::now() - last_busy >= std::chrono::seconds(opt.idle_exit)) {
+                logf("idle for %d s", opt.idle_exit);
+                break;
+            }
+            continue;
+        }
         int fd = accept(ls, nullptr, nullptr);
         if (fd < 0) continue;
+        last_busy = std::chrono::steady_clock::now();
         setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
         active++;
         std::thread([&svc, &active, fd] {
