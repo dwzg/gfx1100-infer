@@ -27,6 +27,7 @@ class ReplyParser {
     void finish(bool complete, std::vector<ReplyEvent> &out);
 
     bool stopped() const { return stopped_; }                       // a stop sequence was reached
+    bool reasoning() const;                                         // inside the reply's reasoning
     const std::string &stop_sequence() const { return stop_hit_; }
     bool has_tool_call() const { return n_tools_ > 0; }
     // The reply as content blocks (thinking, text, tool_use), as far as it has been parsed.

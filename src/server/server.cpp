@@ -256,6 +256,7 @@ class Service {
     Service(GpuModel &model, const Tokenizer &tok, const ChatTemplate &tmpl, const ServerOptions &opt)
         : tok_(tok), tmpl_(tmpl), opt_(opt), cache_(model, opt.cache) {
         if (!tmpl.body_end.empty()) body_end_ids_ = tok.encode(tmpl.body_end, false, true);
+        if (tmpl.reasoning && tmpl.family != ChatTemplate::Family::Inkling) think_close_ids_ = tok.encode("</think>", false, true);
     }
 
     void handle(Conn &c, const HttpRequest &req) {
@@ -515,13 +516,33 @@ class Service {
             bool complete = false;
             // Sample the next token from its logits and do everything with it except give it to
             // the engine. Negative: the reply ends here, the token (if any) is not to be evaluated.
+            // A model that reasons until max_tokens cuts it off has answered nothing, and a client
+            // that asks again gets the same (Qwen 4 at high effort does this on a hard question:
+            // sixteen thousand tokens of "let me reconsider"). Past the budget the end of the
+            // reasoning is written for it, and it goes on from there to the answer.
+            int think_budget = opt_.think_budget == 0 ? 0 : max_tokens - max_tokens / 4;
+            if (opt_.think_budget > 0) think_budget = std::min(think_budget, opt_.think_budget);
+            if (const int64_t asked = body["thinking"]["budget_tokens"].integer(0); asked > 0 && think_budget > 0)
+                think_budget = (int)std::min<int64_t>(think_budget, asked);
+            if (think_close_ids_.empty()) think_budget = 0;
+            int n_reasoning = 0;
+            bool think_closed = false;
+            std::deque<int32_t> forced;
             auto step = [&](const LogitView &logits) -> int32_t {
                 if (cancelled) return -1;
                 if (n_out >= max_tokens) {
                     stop_reason = "max_tokens";
                     return -1;
                 }
-                const int32_t token = sampler.sample(logits);
+                int32_t token;
+                if (!forced.empty()) {
+                    token = forced.front();
+                    forced.pop_front();
+                } else if (think_budget > 0 && !think_closed && n_reasoning >= think_budget && parser.reasoning()) {
+                    think_closed = true;
+                    token = think_close_ids_[0];
+                    forced.assign(think_close_ids_.begin() + 1, think_close_ids_.end());
+                } else token = sampler.sample(logits);
                 if (tok_.is_eog(token)) {
                     complete = true;
                     return -1;
@@ -529,6 +550,7 @@ class Service {
                 n_out++;
                 raw.push_back(token);
                 parser.feed(tok_.piece(token), events);
+                n_reasoning += parser.reasoning();
                 deliver();
                 if (parser.stopped()) {
                     stop_reason = "stop_sequence";
@@ -598,6 +620,7 @@ class Service {
             }
             if (n_guesses) logf("lookup: %d guesses of %d tokens in all, %d right", n_guesses, n_guessed, n_right);
             if (n_drafts) logf("mtp: %d guesses, %d right", n_drafts, n_drafts_right);
+            if (think_closed) logf("reasoning ended by the server after %d tokens (--think-budget)", n_reasoning);
             t_gen = seconds_since(t1);
             parser.finish(complete, events);
             deliver();
@@ -664,6 +687,7 @@ class Service {
     std::unordered_map<std::string, std::vector<int32_t>> generated_;   // reply body text -> the tokens it was generated as
     std::deque<std::string> generated_order_;
     std::vector<int32_t> body_end_ids_;
+    std::vector<int32_t> think_close_ids_;   // "</think>" where the format ends reasoning with it
 };
 
 void serve_connection(Service &svc, int fd) {

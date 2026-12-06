@@ -467,6 +467,8 @@ int cmd_serve(int argc, char **argv) {
                 "                  [--think auto|on|off] [--effort low|medium|high|xhigh] [--drop-thinking]\n"
                 "                  [--temp T] [--top-k K] [--top-p P] [--client-sampling]\n"
                 "                  [--conversations N] [--checkpoints N] [--prompt-cache DIR] [--log-prompts] [--dump-requests DIR]\n"
+                "                  [--think-budget N]  end a reply's reasoning after at most N tokens, so that the answer still fits\n"
+                "                                 (always after three quarters of the request's max_tokens; 0: never)\n"
                 "                  [--idle-exit S]  exit after S seconds without a connection, to give the card back (for a service started on demand)\n"
                 "                  [--lookup N]   guess the next tokens where the last N repeat something in the context (default 4, 0: off)\n"
                 "                  [--mtp | --no-mtp]  Qwen 4: where lookup has no guess, the model's own prediction block gives one (faster).\n"
@@ -514,6 +516,7 @@ int cmd_serve(int argc, char **argv) {
         else if (a == "--checkpoints") so.cache.max_checkpoints = std::max(1, atoi(next()));
         else if (a == "--log-prompts") so.log_prompts = true;
         else if (a == "--idle-exit") so.idle_exit = std::max(0, atoi(next()));
+        else if (a == "--think-budget") so.think_budget = std::max(0, atoi(next()));
         else if (a == "--dump-requests") so.dump_dir = next();
         else if (a == "--prompt-cache") so.cache.store_dir = next();
         else if (a == "--prompt-cache-min") so.cache.store_min_tokens = std::max(1, atoi(next()));
