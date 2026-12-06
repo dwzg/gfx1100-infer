@@ -567,7 +567,9 @@ GpuModel::GpuModel(Device &dev, const GGUF &g, const Qwen4Desc &desc, int n_ctx,
     // The sparse attention reads the keys of chosen blocks of q.kp positions: with four planes of
     // the key cache interleaved a block of four is whole 64-byte lines, not a quarter of each.
     key_shift_ = q.kp != 0 && q.kp % 4 == 0 && !env(Env::Q4_KEYS_BY_PLANE) ? 2 : 0;
-    init_context(reserve_bytes, fixed_for(mtp_), caches_for(mtp_), per_pos_for(mtp_));
+    // The raw indexer keys are read where a block is pooled, the caches where attention chose: both may be in system memory.
+    const int sparse_layers = n_sparse_trunk + (mtp_ && block_sparse ? 1 : 0);
+    init_context(reserve_bytes, fixed_for(mtp_), caches_for(mtp_), per_pos_for(mtp_), sparse_layers * idx_row, sparse_layers == caches_for(mtp_));
     if (q.kp && page_ % q.kp) throw std::runtime_error("internal: pages must hold whole indexer blocks");
     size_t ci = 0;
     for (int il = 0; il < D.n_layer + (mtp_ ? 1 : 0); il++) {
@@ -578,7 +580,7 @@ GpuModel::GpuModel(Device &dev, const GGUF &g, const Qwen4Desc &desc, int n_ctx,
         ci++;
         Q4::Layer &ql = il == D.n_layer ? q.mtp : q.layers[il];
         if (!ql.kp) continue;
-        ql.raw = dev_.alloc(idx_row * n_ctx_);
+        ql.raw = alloc_rows(idx_row, true);
         ql.pooled = dev_.alloc(pool_row * n_ctx_);
         dev_.fill_zero(ql.raw);
         dev_.fill_zero(ql.pooled);
@@ -846,6 +848,21 @@ bool GpuModel::q4_dense(uint32_t pos0, int n) const {
 bool GpuModel::q4_wide(uint32_t pos0, int n) const {
     const Q4 &q = *q4_;
     return gather_cap_ != 0 && n >= (int)wmma_min_ && !q4_dense(pos0, n) && (uint64_t)pos0 + n <= 3ull * (q.d.idx_top_k / q.kp) * q.kp;
+}
+
+// The choice of blocks in registers (q4_idx_take) holds 32 blocks a lane, 32,768 in a workgroup:
+// 131,072 positions. What a pass sees decides, not the context's capacity (a token 28,672 deep
+// in a context of 262,144 cost 5.02 ms where one of 65,536 gives 4.88): beyond that the
+// kernels with two and four words of blocks a lane, and beyond 524,288 positions the one that
+// reads the scores in every pass (q4_idx_pick).
+int GpuModel::q4_far(uint32_t pos0, int n) const {
+    const Q4 &q = *q4_;
+    if (!q.kp) return 0;
+    const uint32_t seen = (pos0 + (uint32_t)n) / q.kp, cap = 32u * 1024;
+    int far = seen <= cap ? 0 : seen <= 2 * cap ? 1 : seen <= 4 * cap ? 2 : 3;
+    if (const char *e = env(Env::Q4_TAKE_WORDS)) far = far && atoi(e) < (1 << far) ? 3 : far;   // (1: no wider kernels; 2: not the four-word one)
+    if (const char *e = env(Env::Q4_TAKE_WIDE)) far = std::max(far, atoi(e) >= 4 ? 2 : atoi(e) >= 2 ? 1 : 0);   // testing aid: a wider kernel than needed
+    return far;
 }
 
 // The host's part of a batch: the n-gram rows of each token, decoded, and the rotations from
@@ -1202,11 +1219,12 @@ void GpuModel::q4_layer(Pass &pass, int il, const Buffer &res, bool &normed, con
                                         q.idx_ind.sub(0, 12));
                 // a lane per 32 blocks of the context where 1,024 lanes are enough for that (q4_idx_take.comp)
                 const uint32_t words = ((uint32_t)n_ctx_ / ql.kp + 31) / 32, lanes = words <= 256 ? 256 : words <= 512 ? 512 : 1024;
-                const bool take = words <= 1024 && !env(Env::Q4_PICK_SCAN);
+                const bool take = pass.far < 3 && !env(Env::Q4_PICK_SCAN);   // (pass.far: see q4_far)
+                const std::string kernel = std::string(take ? "q4_idx_take" : "q4_idx_pick") + (take && pass.far ? pass.far == 1 ? "2" : "4" : "");
+                const std::vector<uint32_t> spec = take ? std::vector<uint32_t>{pass.far ? 1024u : lanes} : std::vector<uint32_t>{};
                 if (pass.lists)
-                    p.dispatch(take ? dev_.pipeline("q4_idx_take_l", {lanes}) : dev_.pipeline("q4_idx_pick_l"),
-                               {R(ctl_), R(q.scr), W(q.sel), W(gather_list_), W(gather_cnt_)}, &ps, sizeof ps, N);
-                else p.dispatch(take ? dev_.pipeline("q4_idx_take", {lanes}) : dev_.pipeline("q4_idx_pick"), {R(ctl_), R(q.scr), W(q.sel)}, &ps, sizeof ps, N);
+                    p.dispatch(dev_.pipeline(kernel + "_l", spec), {R(ctl_), R(q.scr), W(q.sel), W(gather_list_), W(gather_cnt_)}, &ps, sizeof ps, N);
+                else p.dispatch(dev_.pipeline(kernel, spec), {R(ctl_), R(q.scr), W(q.sel)}, &ps, sizeof ps, N);
             } else {
                 p.dispatch(dev_.pipeline("q4_idx_select"), {R(ctl_), R(q.iq), R(ql.idx_q_norm), R(q.rot), R(ql.pooled), R(pt_), W(q.scr), W(q.sel)}, &ps,
                            sizeof ps, N);
@@ -1339,11 +1357,12 @@ void GpuModel::q4_layer(Pass &pass, int il, const Buffer &res, bool &normed, con
     normed = residual(ql, true, grouped, after);
 }
 
-void GpuModel::record_qwen4(Program &p, uint32_t N, bool all_logits, uint32_t attn_subs, bool no_logits, bool dense, bool wide) {
+void GpuModel::record_qwen4(Program &p, uint32_t N, bool all_logits, uint32_t attn_subs, bool no_logits, bool dense, bool wide, int far) {
     Q4 &q = *q4_;
     const Qwen4Desc &D = q.d;
     Pass pass{p, N, all_logits, attn_subs, wmma_ && !wmma_ok_.empty() && N >= wmma_min_, (N + k_wmma_tile - 1) / k_wmma_tile * k_wmma_tile, dense};
     pass.wide = wide;
+    pass.far = far;
     Act &a = act_;
     const uint32_t n = d_.n_embd, hc = D.n_stream, hcn = n * hc;
     // Every stream starts as the token's embedding.

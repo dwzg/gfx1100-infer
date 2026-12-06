@@ -140,7 +140,7 @@ n-gram table in main memory, so the weights on the card decide. `gfxi plan` for 
 
 | File | Weights on GPU | Context, half-precision cache | Context, 8-bit cache |
 |---|---|---|---|
-| `UD-IQ3_S` | 16.36 GiB | 249,690 | 388,407 |
+| `UD-IQ3_S` | 16.36 GiB | 249,690 (measured as the row below: 225,280 with `--no-mtp`, 187,392 with the prediction block) | 388,407 (measured: 337,920 with `--no-mtp`, 282,624 with the block, 296,960 with it and batches of 256) |
 | `UD-Q3_K_XL` | 17.40 GiB | 208,240 | 323,929 |
 | `UD-IQ4_XS` | 18.22 GiB | 175,297 | 272,684 |
 | `UD-Q4_K_S` (loaded on the card: 20.32 GiB) | 20.27 GiB | 93,396 (measured with `--ctx max`, the desktop running and 0.25 GiB reserved: with `--no-mtp` 88,064 with batches of 256, 80,896 with the default 512, 65,536 with 1,024; with the prediction block, which is loaded by default, 51,200) | 145,283 (measured: 120,832) |
@@ -159,6 +159,19 @@ mapped file: the first prompt after a cold start gets its rows from the disk and
 under half the speed of the next. The engine reads the table into the page cache in the
 background after loading (`GFX_Q4_TABLE_LAZY=1`: not), which needs its 10.7 GiB of free memory
 to stay there.
+
+A context longer than the table says can be asked for: `--ctx 262144` (`gfxi run`, `gfxi
+serve`). Qwen 4's attention reads only the positions it chose, so the caches of the older
+positions can be in system memory, where the card reads them over the bus
+([lab notes, item 35](lab-notes.md#item-35)). The engine keeps as many of the newest
+positions on the card as fit and says how many: beside `UD-Q4_K_S` 57,344 of 262,144
+(90,112 with `--kv8`), the other 204,800 in 4.9 GiB of system memory. A conversation within
+the card's part runs as before; 245,760 tokens deep generation is 130 tok/s (143 with
+`--kv8`) and prompts average 1,770 tok/s over the whole text (2,140), where the 2-bit file,
+which holds all of it on the card, gives 173 and 2,740. The prediction block is left out of
+such a context (`--mtp` loads it: 24,576 positions on the card). `--ctx max` and the
+server's default never do this: they size the context to the card. `GFX_NO_TIER=1` makes a
+context that does not fit an error again.
 
 Inkling 2 Mini (`UD-Q4_K_M`, 15.0 GiB of weights on the GPU) keeps a context-length cache in only
 8 of its 48 cache slots; the other 40 keep a 1,024-token sliding window. Its cache therefore costs

@@ -158,6 +158,9 @@ int cmd_run(int argc, char **argv) {
         gpu = make_engine(*dev, g, ctx_max ? 0 : n_ctx, kv8, reserve_gib, batch, true, mtp);
         if (mtp == GpuModel::k_mtp_on && !gpu->has_draft()) fprintf(stderr, "[--mtp: this model has no multi-token-prediction block]\n");
         if (!gpu->draft_note().empty()) fprintf(stderr, "[%s]\n", gpu->draft_note().c_str());
+        if (gpu->card_ctx() < gpu->n_ctx())
+            fprintf(stderr, "[of the context, the caches of %d tokens are on the card (the newest) and of %d in system memory: slower the deeper]\n",
+                    gpu->card_ctx(), gpu->n_ctx() - gpu->card_ctx());
         if (dev->caps().coop_matrix)
             fprintf(stderr, "[matrix instructions verified for: %s]\n", gpu->wmma_report().empty() ? "(disabled)" : gpu->wmma_report().c_str());
         if ((int)ids.size() >= gpu->n_ctx())
@@ -538,6 +541,10 @@ int cmd_serve(int argc, char **argv) {
     fprintf(stderr, "[%s] weights %.2f GiB, context %d tokens in %d pages (%s cache, %.2f GiB)\n", dev.caps().name.c_str(), gpu.weight_bytes() / 1073741824.0,
             gpu.n_ctx(), gpu.pages_total(), kv8 ? "8-bit" : "half-precision", gpu.state_bytes() / 1073741824.0);
     if (!gpu.draft_note().empty()) fprintf(stderr, "[%s]\n", gpu.draft_note().c_str());
+    if (gpu.card_ctx() < gpu.n_ctx())
+        fprintf(stderr,
+                "[of the context, the caches of %d tokens are on the card (the newest of a conversation) and of %d in system memory: slower the deeper]\n",
+                gpu.card_ctx(), gpu.n_ctx() - gpu.card_ctx());
     fprintf(stderr, "[chat format: %s]\n", tmpl.describe().c_str());
     if (gpu.has_recurrent_state())
         fprintf(

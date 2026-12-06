@@ -610,6 +610,9 @@ def check_gpu(gfxi, work):
         # all the logits; and the conversation cache with them, whose saved states fetch the logits from the card
         "the blocks of logits sent to a sampler, against all the logits": ["test-top", path],
         "conversation cache, with only a sampler's blocks of logits sent": ["test-context", path, "--top", "20"],
+        # a context of which only some pages are on the card: with two of the sixteen counted so, the pages of old positions
+        # and of the conversations not in use are moved to the others all the time
+        "conversation cache, pages moving off the card": (["test-context", path], {"GFX_CARD_PAGES": "2"}),
     }
     for what, cmd in runs.items():
         cmd, env = cmd if isinstance(cmd, tuple) else (cmd, {})
@@ -628,6 +631,29 @@ def check_gpu(gfxi, work):
         print(f"{'ok  ' if ok else 'FAIL'} {what}: {'loaded and used' if '[mtp:' in r.stderr else 'not loaded'}")
         if not ok:
             print(r.stdout + r.stderr)
+    # A context that does not fit on the card has the caches of its older positions in system memory, in the same
+    # buffers (sparse binding). Forced here: the logits after 9,733 tokens with 8,192 positions on the card must be
+    # the bits of a run with all of them there. (A driver without sparse binding ignores the switch.) 9,733: nineteen
+    # batches of 512 and one of 5, which is small enough to go by lists of positions as single tokens do.
+    long_text = os.path.join(work, "long.txt")
+    with open(long_text, "w") as f:
+        f.write(("The quick brown fox jumps over the lazy dog; it then naps in the warm sun and wakes up. " * 120)[:9733])
+    # The same run with the choice of blocks by the kernels for queries that see more than 131,072 positions
+    # (two and four words of blocks a lane) and by the one that takes over beyond them: the same bits again.
+    outs, split = [], False
+    for env in ({}, {"GFX_TIER_CARD": "8192"}, {"GFX_Q4_TAKE_WIDE": "2"}, {"GFX_Q4_TAKE_WIDE": "4"}, {"GFX_Q4_PICK_SCAN": "1"}):
+        out = os.path.join(work, f"long{len(outs)}.bin")
+        r = subprocess.run([gfxi, "run", path, "-p", "@" + long_text, "-n", "1", "--temp", "0", "--ctx", "16384", "--batch", "512", "--logits", out],
+                           capture_output=True, text=True, errors="replace", env={**os.environ, **env})
+        split |= "in system memory" in r.stderr
+        outs.append(open(out, "rb").read() if r.returncode == 0 and os.path.exists(out) else None)
+    ok = outs[0] is not None and outs[0] == outs[1]
+    failed += not ok
+    print(f"{'ok  ' if ok else 'FAIL'} a context partly in system memory, the same logits after 9,733 tokens: "
+          f"{'2 of 10 pages moved off the card' if split else 'no sparse binding on this driver, nothing moved'}")
+    ok = outs[0] is not None and all(o == outs[0] for o in outs[2:])
+    failed += not ok
+    print(f"{'ok  ' if ok else 'FAIL'} the choice of blocks with two and four words a lane and by the scan, the same logits after 9,733 tokens")
     return failed
 
 

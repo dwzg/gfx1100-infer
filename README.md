@@ -71,7 +71,10 @@ Two things to know before relying on it:
   beside it (227 to 251 tok/s instead of 190; `--no-mtp` for the context instead).
 - **Long contexts:** a half-precision or 8-bit attention cache, sized automatically
   (`--ctx max`: over 200,000 tokens for the 27B model with the 8-bit cache), saved to and
-  restored from disk, and shared between conversations in the server.
+  restored from disk, and shared between conversations in the server. Qwen 4, whose
+  attention reads only the positions it chose, takes a context longer than the card holds
+  (`--ctx 262144` beside 20 GiB of weights): the older positions' caches go to system
+  memory, at 130 tok/s 245,000 tokens deep.
 - **A Messages API server** with streaming, tool calls, reasoning blocks and token counting,
   which drives the Claude Code CLI.
 - **Not yet:** images, chat templates other than ChatML and Inkling's, YaRN context extension,

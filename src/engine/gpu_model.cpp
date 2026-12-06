@@ -189,14 +189,37 @@ uint64_t GpuModel::context_fit(uint64_t freeb, uint64_t reserve_bytes, uint64_t 
     return fit >= k_page ? fit / k_page * k_page : fit;
 }
 
-void GpuModel::init_context(uint64_t reserve_bytes, uint64_t fixed, int n_caches, uint64_t extra_per_pos) {
+void GpuModel::init_context(uint64_t reserve_bytes, uint64_t fixed, int n_caches, uint64_t extra_per_pos, uint64_t movable, bool may_tier) {
     const uint64_t per_pos_layer = 4ull * d_.n_head_kv * kv_words_;
     const uint64_t limit_ctx = dev_.caps().max_storage_range / std::max<uint64_t>(per_pos_layer, 4ull * d_.n_head) / 64 * 64;
+    uint64_t card_ctx = 0;   // tiered: the positions on the card
     if (n_ctx_ <= 0) {
         const uint64_t freeb = dev_.vram_free();
         if (freeb <= reserve_bytes + fixed + first_use_bytes()) throw std::runtime_error("no GPU memory left for context after loading the weights");
         n_ctx_ = (int)context_fit(freeb, reserve_bytes, fixed, n_caches, extra_per_pos);
         if (n_ctx_ < 64) throw std::runtime_error("not enough GPU memory left for any context");
+    } else if (may_tier && dev_.caps().sparse_align && !env(Env::NO_TIER) && !env(Env::KV_HOST)) {
+        // A context that was asked for and does not fit: what a kernel reads of every position
+        // (the indexer's block keys, the scores of a batch) stays on the card for all of it; the
+        // caches of which only the chosen positions are read, for as many positions as fit, and
+        // for the others in system memory (lab notes, item 35).
+        const uint64_t freeb = dev_.vram_free(), fit = context_fit(freeb, reserve_bytes, fixed, n_caches, extra_per_pos);
+        const char *force = env(Env::TIER_CARD);   // testing aid
+        if (fit < (uint64_t)n_ctx_ || force) {
+            // the ranges of a split buffer are whole multiples of the driver's granularity: positions in units of
+            const uint64_t al = dev_.caps().sparse_align, kb = 4ull << key_shift_;
+            uint64_t unit = k_page;
+            while ((unit * kb) % al) unit *= 2;
+            const uint64_t n = ((uint64_t)n_ctx_ + unit - 1) / unit * unit;
+            const uint64_t card_only = extra_per_pos - movable + (attn_wmma_ ? 6ull * k_attn_tile * d_.n_head : 0);
+            const uint64_t move = 2 * per_pos_layer * n_caches + movable, taken = reserve_bytes + fixed + first_use_bytes() + n * card_only;
+            card_ctx = freeb > taken ? std::min(n, (freeb - taken) / move / unit * unit) : 0;
+            if (force) card_ctx = std::min<uint64_t>(card_ctx, std::max<uint64_t>(2 * unit, (uint64_t)atoll(force) / unit * unit));
+            if (card_ctx < 2 * unit)
+                throw std::runtime_error("not enough GPU memory left for a context of " + std::to_string(n_ctx_) +
+                                         " tokens, even with most of its cache in system memory");
+            n_ctx_ = (int)n;
+        }
     }
     // Pages: 1024 positions, or less for contexts smaller than that. A requested size is rounded
     // up to whole pages.
@@ -211,6 +234,10 @@ void GpuModel::init_context(uint64_t reserve_bytes, uint64_t fixed, int n_caches
     stride_ = (uint32_t)n_ctx_;
     const uint32_t n_pages = (uint32_t)n_ctx_ / page_;
     page_ref_.assign(n_pages, 0);
+    if (card_ctx) {
+        tiered_ = true;
+        card_pages_ = (uint32_t)(card_ctx / page_);
+    } else if (const char *e = env(Env::CARD_PAGES)) card_pages_ = (uint32_t)std::max(1, atoi(e));   // testing aid: the page logic alone
     const bool backwards = env(Env::PAGE_REVERSE) != nullptr;   // testing aid: hand pages out from the top
     for (uint32_t i = 0; i < n_pages; i++) free_pages_.push_back(backwards ? i : n_pages - 1 - i);
     pt_ = dev_.alloc_host(4ull * n_pages);
@@ -221,10 +248,26 @@ void GpuModel::init_context(uint64_t reserve_bytes, uint64_t fixed, int n_caches
         // the keys' planes in whole groups of 2^key_shift_
         const uint64_t planes = (uint64_t)d_.n_head_kv * kv_words_, group = 1ull << key_shift_;
         uint64_t kbytes = 4ull * ((planes + group - 1) / group * group) * stride_, vbytes = per_pos_layer * (uint64_t)n_ctx_;
-        caches_.emplace_back(dev_.alloc(kbytes), dev_.alloc(vbytes));
+        if (tiered_) {
+            // the keys: in every group of planes, the positions from card_ctx on
+            std::vector<std::pair<uint64_t, uint64_t>> host;
+            const uint64_t groups = (planes + group - 1) / group, gb = 4ull * group;
+            for (uint64_t g = 0; g < groups; g++) host.emplace_back((g * stride_ + card_ctx) * gb, ((uint64_t)stride_ - card_ctx) * gb);
+            caches_.emplace_back(dev_.alloc_split(kbytes, host), alloc_rows(per_pos_layer, true));
+        } else if (env(Env::KV_HOST)) caches_.emplace_back(dev_.alloc_host(kbytes), dev_.alloc_host(vbytes));
+        else caches_.emplace_back(dev_.alloc(kbytes), dev_.alloc(vbytes));
         state_bytes_ += kbytes + vbytes;
         cache_bytes_ += kbytes + vbytes;
     }
+}
+
+Buffer GpuModel::alloc_rows(uint64_t row_bytes, bool movable) {
+    const uint64_t bytes = row_bytes * (uint64_t)n_ctx_, card = (uint64_t)card_pages_ * page_;
+    if (!tiered_ || !movable) return dev_.alloc(bytes);
+    // (a row size that does not divide the driver's granularity: the boundary moves up to the next multiple)
+    const uint64_t al = dev_.caps().sparse_align, from = (card * row_bytes + al - 1) / al * al, end = (bytes + al - 1) / al * al;
+    if (from >= end) return dev_.alloc_split(bytes, {});
+    return dev_.alloc_split(bytes, {{from, end - from}});
 }
 
 // Host copy of the state outside the paged caches, filled and read back with one submission each.
@@ -278,7 +321,7 @@ void GpuModel::eval_batch(const int32_t *tokens, int n, bool all_logits, bool no
         fprintf(stderr, "[batch of %d at position %u]\n", n, pos0);
         fflush(stderr);
     }
-    program(n, all_logits, attn_subs, no_logits, q4_ && q4_dense(pos0, n), q4_ && q4_wide(pos0, n)).run();
+    program(n, all_logits, attn_subs, no_logits, q4_ && q4_dense(pos0, n), q4_ && q4_wide(pos0, n), q4_ ? q4_far(pos0, n) : 0).run();
     seqs_[active_].len += n;
     if (q4_) seqs_[active_].toks.insert(seqs_[active_].toks.end(), tokens, tokens + n);
 }

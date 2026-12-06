@@ -190,6 +190,7 @@ Device::Device(const std::string &select_in) {
             queue_family_ = i;
             found = true;
         }
+    const bool sparse = found && f2.features.sparseBinding && (qf[queue_family_].queueFlags & VK_QUEUE_SPARSE_BINDING_BIT);
     if (!found) throw std::runtime_error("device has no compute queue");
 
     // Enable exactly the features the kernels use.
@@ -201,6 +202,7 @@ Device::Device(const std::string &select_in) {
     VkPhysicalDevicePipelineExecutablePropertiesFeaturesKHR epe{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_EXECUTABLE_PROPERTIES_FEATURES_KHR};
     e2.features.shaderInt16 = VK_TRUE;
     e2.features.shaderInt64 = f2.features.shaderInt64;
+    e2.features.sparseBinding = sparse ? VK_TRUE : VK_FALSE;
     e11.storageBuffer16BitAccess = VK_TRUE;
     e12.shaderFloat16 = VK_TRUE;
     e12.shaderInt8 = VK_TRUE;
@@ -241,6 +243,19 @@ Device::Device(const std::string &select_in) {
     dci.ppEnabledExtensionNames = enabled.data();
     check(vkCreateDevice(phys_, &dci, nullptr, &dev_), "vkCreateDevice");
     vkGetDeviceQueue(dev_, queue_family_, 0, &queue_);
+    if (sparse) {   // the granularity of a sparse buffer's ranges
+        VkBufferCreateInfo bci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+        bci.flags = VK_BUFFER_CREATE_SPARSE_BINDING_BIT;
+        bci.size = 1 << 20;
+        bci.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
+        VkBuffer b;
+        if (vkCreateBuffer(dev_, &bci, nullptr, &b) == VK_SUCCESS) {
+            VkMemoryRequirements req;
+            vkGetBufferMemoryRequirements(dev_, b, &req);
+            caps_.sparse_align = req.alignment;
+            vkDestroyBuffer(dev_, b, nullptr);
+        }
+    }
     push_descriptor_ = (PFN_vkCmdPushDescriptorSetKHR)vkGetDeviceProcAddr(dev_, "vkCmdPushDescriptorSetKHR");
     if (!push_descriptor_) throw std::runtime_error("vkCmdPushDescriptorSetKHR is not available");
     {
@@ -288,6 +303,11 @@ Device::~Device() {
                 vkDestroyBuffer(dev_, a.buf, nullptr);
                 vkFreeMemory(dev_, a.mem, nullptr);
             }
+        for (auto &s : splits_) {
+            vkDestroyBuffer(dev_, s.buf, nullptr);
+            if (s.card) vkFreeMemory(dev_, s.card, nullptr);
+            if (s.host) vkFreeMemory(dev_, s.host, nullptr);
+        }
         if (cache_) vkDestroyPipelineCache(dev_, cache_, nullptr);
         if (layout_) vkDestroyPipelineLayout(dev_, layout_, nullptr);
         if (set_layout_) vkDestroyDescriptorSetLayout(dev_, set_layout_, nullptr);
@@ -362,6 +382,72 @@ Buffer Device::alloc_from(std::vector<Arena> &arenas, uint64_t size, bool host) 
     a.used = size;
     return Buffer{a.buf, 0, size, a.mapped};
 }
+Buffer Device::alloc_split(uint64_t size, const std::vector<std::pair<uint64_t, uint64_t>> &host_ranges) {
+    const uint64_t al = caps_.sparse_align;
+    if (!al) throw std::runtime_error("internal: this device has no sparse binding");
+    size = (size + al - 1) / al * al;
+    if (size > caps_.max_storage_range)
+        throw std::runtime_error("internal: buffer of " + std::to_string(size) + " bytes exceeds the device's storage binding limit");
+    Split sp{};
+    VkBufferCreateInfo bci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+    bci.flags = VK_BUFFER_CREATE_SPARSE_BINDING_BIT;
+    bci.size = size;
+    bci.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+    check(vkCreateBuffer(dev_, &bci, nullptr, &sp.buf), "vkCreateBuffer (sparse)");
+    VkMemoryRequirements req;
+    vkGetBufferMemoryRequirements(dev_, sp.buf, &req);
+    // the ranges of each kind, in the buffer's order, packed into one allocation per kind
+    std::vector<VkSparseMemoryBind> binds;
+    uint64_t at = 0, card_bytes = 0, host_bytes = 0;
+    auto add = [&](uint64_t off, uint64_t bytes, bool host) {
+        if (!bytes) return;
+        VkSparseMemoryBind b{};
+        b.resourceOffset = off;
+        b.size = bytes;
+        b.memoryOffset = host ? host_bytes : card_bytes;
+        b.flags = host ? 1u : 0u;   // (which memory: replaced by the handle below)
+        binds.push_back(b);
+        (host ? host_bytes : card_bytes) += bytes;
+    };
+    for (auto [off, bytes] : host_ranges) {
+        if (off % al || bytes % al || off < at || off + bytes > size)
+            throw std::runtime_error("internal: split buffer ranges must be aligned, ordered and apart");
+        add(at, off - at, false);
+        add(off, bytes, true);
+        at = off + bytes;
+    }
+    add(at, size - at, false);
+    auto memory = [&](uint64_t bytes, bool host) -> VkDeviceMemory {
+        if (!bytes) return VK_NULL_HANDLE;
+        VkMemoryAllocateInfo mai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+        mai.allocationSize = bytes;
+        mai.memoryTypeIndex = find_memory_type(req.memoryTypeBits, host);
+        VkDeviceMemory m;
+        if (vkAllocateMemory(dev_, &mai, nullptr, &m) != VK_SUCCESS)
+            throw std::runtime_error("out of " + std::string(host ? "system" : "GPU") + " memory allocating " + std::to_string(bytes >> 20) + " MiB (" +
+                                     std::to_string(allocated_ >> 20) + " MiB of GPU memory already in use)");
+        return m;
+    };
+    sp.card = memory(card_bytes, false);
+    sp.host = memory(host_bytes, true);
+    for (VkSparseMemoryBind &b : binds) {
+        b.memory = b.flags ? sp.host : sp.card;
+        b.flags = 0;
+    }
+    VkSparseBufferMemoryBindInfo bi{};
+    bi.buffer = sp.buf;
+    bi.bindCount = (uint32_t)binds.size();
+    bi.pBinds = binds.data();
+    VkBindSparseInfo info{VK_STRUCTURE_TYPE_BIND_SPARSE_INFO};
+    info.bufferBindCount = 1;
+    info.pBufferBinds = &bi;
+    check(vkQueueBindSparse(queue_, 1, &info, VK_NULL_HANDLE), "vkQueueBindSparse");
+    check(vkQueueWaitIdle(queue_), "vkQueueWaitIdle");
+    allocated_ += card_bytes;
+    splits_.push_back(sp);
+    return Buffer{sp.buf, 0, size, nullptr};
+}
+
 uint64_t Device::vram_free() const {
     VkPhysicalDeviceMemoryBudgetPropertiesEXT budget{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT};
     VkPhysicalDeviceMemoryProperties2 mp{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PROPERTIES_2};

@@ -122,8 +122,7 @@ void GpuModel::take_pages(uint32_t pos0, uint32_t n) {
     for (size_t pi = pos0 / page_; pi <= (pos0 + n - 1) / page_; pi++) {
         if (pi < s.pages.size() && page_ref_[s.pages[pi]] == 1) continue;
         if (free_pages_.empty()) throw std::runtime_error("context is full");
-        uint32_t pg = free_pages_.back();
-        free_pages_.pop_back();
+        uint32_t pg = free_page(pi);
         page_ref_[pg] = 1;
         if (pi < s.pages.size()) {
             copy_page(s.pages[pi], pg);
@@ -132,6 +131,42 @@ void GpuModel::take_pages(uint32_t pos0, uint32_t n) {
         } else s.pages.push_back(pg);
         pt[pi] = pg;
     }
+}
+
+// A free page for new positions of the selected sequence, which are its logical pages from
+// first_new on. With all of a context on the card: any. With part of it in system memory
+// (pages from card_pages_ on): one on the card, since the newest positions are the ones
+// attention chooses most (a third of its choices are among the newest 4,096 positions). When
+// the card's are all taken, one of them is moved to system memory first: a page the selected
+// sequence does not use, else the page of its oldest positions on the card.
+uint32_t GpuModel::free_page(size_t first_new) {
+    for (size_t i = free_pages_.size(); i-- > 0;)
+        if (free_pages_[i] < card_pages_) {
+            const uint32_t pg = free_pages_[i];
+            free_pages_.erase(free_pages_.begin() + (long)i);
+            return pg;
+        }
+    const uint32_t h = free_pages_.back();   // (every free page is in system memory)
+    free_pages_.pop_back();
+    Seq &s = seqs_[active_];
+    std::vector<char> mine(page_ref_.size(), 0);
+    for (uint32_t pg : s.pages) mine[pg] = 1;
+    int64_t victim = -1;
+    for (uint32_t pg = 0; pg < card_pages_ && pg < page_ref_.size() && victim < 0; pg++)
+        if (page_ref_[pg] > 0 && !mine[pg]) victim = pg;
+    size_t keep = 0;
+    if (const char *e = env(Env::TIER_KEEP)) keep = (size_t)std::max(0, atoi(e));
+    for (size_t pi = keep; pi < std::min(first_new, s.pages.size()) && victim < 0; pi++)
+        if (s.pages[pi] < card_pages_) victim = s.pages[pi];
+    if (victim < 0) return h;
+    copy_page((uint32_t)victim, h);
+    for (Seq &q : seqs_)
+        for (uint32_t &pg : q.pages)
+            if (pg == (uint32_t)victim) pg = h;
+    page_ref_[h] = page_ref_[victim];
+    page_ref_[victim] = 0;
+    write_page_table();
+    return (uint32_t)victim;
 }
 
 void GpuModel::copy_page(uint32_t from, uint32_t to) {

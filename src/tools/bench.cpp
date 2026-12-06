@@ -162,6 +162,21 @@ int cmd_bench(int argc, char **argv) {
                     for (char c : all) n_all += c;
                     printf("  layer %2zu: %.0f per query, %.0f per tile of 16 queries (%.0f groups of 8 blocks), %zu in the batch, of %zu blocks\n", il,
                            per_q / nb, per_tile / tiles, groups / tiles, n_all, all.size());
+                    // where in the context the choices fall: by fifths, oldest first, and the newest 4,096 positions
+                    double fifth[5] = {0, 0, 0, 0, 0}, recent = 0, first[3] = {0, 0, 0}, total = 0;
+                    for (int i = 0; i < nb; i++)
+                        for (int b : of[i][il]) {
+                            const double at = std::min(1.0, (4.0 * b + 2) / std::max(1, np));
+                            fifth[std::min(4, (int)(at * 5))]++;
+                            recent += 4 * b + 4096 >= np;
+                            for (int k = 0; k < 3; k++) first[k] += 4 * b < (4096 << (2 * k));
+                            total++;
+                        }
+                    if (total > 0)
+                        printf("            by fifths of the context, oldest first: %.0f %.0f %.0f %.0f %.0f %%; in the newest 4,096 positions %.0f %%, in the "
+                               "oldest 4,096 / 16,384 / 65,536 %.0f / %.0f / %.0f %%\n",
+                               100 * fifth[0] / total, 100 * fifth[1] / total, 100 * fifth[2] / total, 100 * fifth[3] / total, 100 * fifth[4] / total,
+                               100 * recent / total, 100 * first[0] / total, 100 * first[1] / total, 100 * first[2] / total);
                 }
             }
             if (!deep) gpu.reset();

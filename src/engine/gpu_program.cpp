@@ -19,15 +19,15 @@ namespace gfx {
 // The forward pass for N tokens at consecutive positions, recorded once per N and resubmitted.
 // Everything position dependent (first position, rotation tables, dispatch sizes of the
 // position-parallel attention kernels) is read from host buffers at submission time.
-Program &GpuModel::program(int n_tokens, bool all_logits, uint32_t attn_subs, bool no_logits, bool dense, bool wide) {
+Program &GpuModel::program(int n_tokens, bool all_logits, uint32_t attn_subs, bool no_logits, bool dense, bool wide, int far) {
     if (ink_) no_logits = false;
-    auto &slot = programs_[n_tokens + (wide ? k_wide : 0) + (dense ? k_dense : 0) + (all_logits ? k_all_logits : 0) + (no_logits ? k_no_logits : 0) +
-                           (top_active() && !no_logits ? k_top : 0) + (int)attn_subs * k_attn_subs];
+    auto &slot = programs_[n_tokens + (wide ? k_wide : 0) + far * k_far + (dense ? k_dense : 0) + (all_logits ? k_all_logits : 0) +
+                           (no_logits ? k_no_logits : 0) + (top_active() && !no_logits ? k_top : 0) + (int)attn_subs * k_attn_subs];
     if (slot) return *slot;
     if (ink_ || q4_) {
         slot = std::make_unique<Program>(dev_);
         if (ink_) record_inkling(*slot, (uint32_t)n_tokens, all_logits, attn_subs);
-        else record_qwen4(*slot, (uint32_t)n_tokens, all_logits, attn_subs, no_logits, dense, wide);
+        else record_qwen4(*slot, (uint32_t)n_tokens, all_logits, attn_subs, no_logits, dense, wide, far);
         slot->finish();
         return *slot;
     }

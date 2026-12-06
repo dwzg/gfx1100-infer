@@ -39,7 +39,20 @@ What is open, roughly in the order it would be taken up.
      random reads a second this disk gives (1,717 tok/s instead of 3,911 for a text of 5,476
      tokens; [item 27](lab-notes.md#item-27)). Only fewer reads would help: the table on the
      card fits beside the 2-bit file only.
-   - Not measured: the other quantisations (`gfxi plan` only), the model behind `gfxi serve` with Claude Code.
+   - Not measured: the quantisations other than `UD-Q4_K_S`, `UD-IQ3_S` and `UD-IQ2_XXS` (`gfxi plan` only), the model behind `gfxi serve` with Claude Code.
+   - A context partly in system memory ([item 35](lab-notes.md#item-35)): a conversation the
+     server returns to finds its pages where they were moved, and nothing brings them back
+     to the card; which pages stay could follow what was attended to, if the choices came
+     to the host (keeping the first pages helped one text's generation by 6% and cost its
+     prompt 3%); the prediction block is left out, though with it a reply 249,410 tokens
+     deep came at 142 tok/s instead of 128 (the prompt took 239 s instead of 173); the
+     scores of a prompt batch (1,536 bytes per position) are allocated for the whole
+     context, though dense attention is used up to three budgets only; the 8-bit cache at
+     depth is unverified for this model.
+   - Very deep ([item 36](lab-notes.md#item-36)): 245,760 tokens in, the choice of blocks is
+     72 us a layer (24 at 28,672), most of it additions into shared memory, one per score
+     and pass; the indexer's scores are 55 us a layer. Beyond 524,288 positions the choice
+     is the old kernel's.
    - `gfxi test-context` on the real 4-bit file fails where its two ways of splitting a prompt
      choose differently at a near-tie ([verification](verification.md)); it would have to follow
      the experts as `compare --follow` does to tell that from a wrong cache.

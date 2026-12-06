@@ -103,6 +103,10 @@ class GpuModel {
     void skip_to(int n);
     int n_past() const { return seqs_[active_].len; }
     int n_ctx() const { return n_ctx_; }     // longest sequence; also the positions all sequences share
+    // A context asked for that does not fit on the card (Qwen 4, whose attention reads only the
+    // positions it chose): the positions whose caches are on the card, the newest of a sequence;
+    // the others are in system memory. n_ctx() when all of it is on the card.
+    int card_ctx() const { return (int)std::min<uint64_t>((uint64_t)card_pages_ * page_, (uint64_t)n_ctx_); }
     // Process tokens at the next positions. Returns the logits for the last one.
     const std::vector<float> &eval(const int32_t *tokens, int n);
     // The logits' way to the host in parts. With top_blocks(k), k > 0, a pass sends, instead of
@@ -283,14 +287,17 @@ class GpuModel {
     void verify_wmma();
     void alloc_activations();
     void init_batching(int batch, bool allow_wmma);
-    void init_context(uint64_t reserve_bytes, uint64_t fixed, int n_caches, uint64_t extra_per_pos = 0);
+    // movable: the bytes of extra_per_pos that may be in system memory with the caches, if may_tier.
+    void init_context(uint64_t reserve_bytes, uint64_t fixed, int n_caches, uint64_t extra_per_pos = 0, uint64_t movable = 0, bool may_tier = false);
+    Buffer alloc_rows(uint64_t row_bytes, bool movable);   // a cache of n_ctx rows, the card's pages first
+    uint32_t free_page(size_t first_new);
     uint64_t first_use_bytes() const;
     // The largest context for `freeb` bytes of free card memory (0: none).
     uint64_t context_fit(uint64_t freeb, uint64_t reserve_bytes, uint64_t fixed, int n_caches, uint64_t extra_per_pos) const;
     void finish_init();
     // all_logits: the logits of every token, not only the last. attn_subs: how many sub-batches the
     // matrix-instruction attention kernels are recorded with (0: as many as 16 queries each need).
-    Program &program(int n_tokens, bool all_logits = false, uint32_t attn_subs = 0, bool no_logits = false, bool dense = false, bool wide = false);
+    Program &program(int n_tokens, bool all_logits = false, uint32_t attn_subs = 0, bool no_logits = false, bool dense = false, bool wide = false, int far = 0);
     struct Ink;   // everything specific to Inkling 2 models (gpu_inkling.cpp)
     std::shared_ptr<Ink> ink_;
     struct Q4;   // everything specific to Qwen 4 models (gpu_qwen4.cpp)
@@ -323,6 +330,7 @@ class GpuModel {
         uint32_t q_done = 0;   // Qwen 4: row workgroups of the attention's query product already dispatched (beside the indexer's steps)
         bool lists = false;   // Qwen 4: the block selection wrote each query's list of positions itself (q4_idx_pick_l)
         bool wide = false;   // Qwen 4: the batch's attention on the matrix instructions scores every position and masks, no lists per tile
+        int far = 0;   // Qwen 4: a query sees more than 32,768 blocks (1), 65,536 (2), 131,072 (3): which kernel chooses among them (q4_far)
     };
     bool record_norm(Pass &pass, const Buffer &xin, const Buffer &add, const Buffer &w, const Buffer &gt, const Vec &y, uint32_t len, uint32_t groups,
                      bool half = false);
@@ -336,7 +344,7 @@ class GpuModel {
     void record_swiglu(Pass &pass, Layer &l, uint32_t stages = 7, bool split = false);
     void record_output(Pass &pass, bool no_logits);
     void record_inkling(Program &p, uint32_t N, bool all_logits, uint32_t attn_subs);
-    void record_qwen4(Program &p, uint32_t N, bool all_logits, uint32_t attn_subs, bool no_logits, bool dense, bool wide);
+    void record_qwen4(Program &p, uint32_t N, bool all_logits, uint32_t attn_subs, bool no_logits, bool dense, bool wide, int far);
     // One layer of a Qwen 4 pass on the streams `res` (il = n_layer: the prediction block's).
     void q4_layer(Pass &pass, int il, const Buffer &res, bool &normed, const Q4Mix *after);
     void run_draft(int32_t next, int which);
@@ -345,6 +353,7 @@ class GpuModel {
     void q4_guess_replay(Program &p, int kept);   // the n-gram history again for the kept tokens of a guess
     void q4_mix(Pass &pass, const Buffer &res, uint32_t T, const Q4Mix &m, const Vec &out, bool halves, bool normed);
     bool q4_dense(uint32_t pos0, int n) const;   // whether a Qwen 4 batch at that position chooses no blocks (its pass then leaves the choosing out)
+    int q4_far(uint32_t pos0, int n) const;   // how far it sees, for the choice of blocks (see Pass::far)
     bool q4_wide(uint32_t pos0, int n) const;   // whether its tiles of queries would attend to most of the context between them (see Pass::wide)
     void q4_fill(const int32_t *tokens, int n, uint32_t pos0);   // a Qwen 4 batch's host inputs (eval_batch)
     // The parts of an Inkling pass (gpu_inkling.cpp).
@@ -412,6 +421,8 @@ class GpuModel {
     std::vector<Seq> seqs_;
     int active_ = 0;
     uint32_t page_ = 1024, page_shift_ = 10;   // cache positions per page
+    uint32_t card_pages_ = UINT32_MAX;   // pages below this are on the card, the others in system memory
+    bool tiered_ = false;   // the cache buffers are split that way (not only counted so, GFX_CARD_PAGES)
     std::vector<uint32_t> page_ref_, free_pages_;   // sequences using each page; unused pages
     Buffer pt_;   // page table of the selected sequence, read by the attention kernels
     Buffer snap_, xfer_;   // host copies: linear-attention state; transfers
@@ -450,7 +461,8 @@ class GpuModel {
     std::vector<uint32_t> wmma_ok_;   // tensor types whose kernel passed the on-device check
     std::string wmma_report_;
     std::map<int, std::unique_ptr<Program>> programs_;   // by number of tokens (plus k_all_logits for the variant with every token's logits)
-    static constexpr int k_top = 1 << 16, k_wide = 1 << 17, k_dense = 1 << 18, k_no_logits = 1 << 19, k_all_logits = 1 << 20, k_attn_subs = 1 << 21,
+    static constexpr int k_top = 1 << 16, k_wide = 1 << 17, k_dense = 1 << 18, k_no_logits = 1 << 19, k_all_logits = 1 << 20, k_far = 1 << 21,
+                         k_attn_subs = 1 << 23,
                          k_guess_max = 16;   // k_attn_subs: times the number of attention sub-batches
     std::vector<float> logits_;
     uint64_t weight_bytes_ = 0, state_bytes_ = 0;

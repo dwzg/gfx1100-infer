@@ -1644,6 +1644,132 @@ positions of the real file 5.2e-4; the tiny model on the card and on Mesa's CPU 
 with a run by default (block loaded and used) and one with `--no-mtp`; Qwen 4's checksums
 for batches of 17 to 1,024 tokens and those of Qwen 3.8 and Inkling unchanged.
 
+<a id="item-35"></a>
+
+## 35. A context longer than the card holds: the older positions' caches in system memory
+
+Beside the 4-bit file 88,064 tokens of context fit, and the model was trained for a million.
+Of the 28,928 bytes a position costs on the card, 25,600 are caches of which a token reads
+little: the keys and values of the ten sparse layers (2,048 bytes each), read at the 2,048
+positions the indexer chose, and the indexer's raw keys (512 each), read once when their
+block of four is pooled. What a kernel reads of every position is the rest: the pooled block
+keys, and for a prompt batch the scores. So the caches can be somewhere slower, and
+system memory is: the card reads it over the bus at 27 to 29 GB/s ([item 33](#item-33),
+where that was the accident).
+
+**The worst case first.** All keys and values in system memory (`GFX_KV_HOST=1`), 28,672
+tokens deep in a text: generation 139 tok/s instead of 187, prompts 2,300 instead of 3,780.
+A token reads 42 MB of cache, which is 1.5 ms at the bus's rate, and 1.6 ms is what the
+attention's two kernels grew by (scores 1.00 ms and value sum 0.64 ms for the ten layers,
+both under 0.1 ms on the card). Usable, and a floor: whatever stays on the card is better.
+
+**One buffer, two memories.** The kernels address a cache by physical page through the page
+table, which is read at submission. With sparse binding (the driver has it, and so has
+Mesa's CPU driver) a buffer's ranges are bound to memory separately, 64 KiB at a time: each
+cache is still one buffer, its first pages on card memory and the others on system memory,
+and no kernel changes. `Device::alloc_split` makes one; the key cache, which is plane groups
+by position, gets a range per group. 64 KiB at 16 bytes of keys per position and group makes
+the unit 4,096 positions. A split buffer by itself costs nothing: 205 tok/s 28,672 deep
+either way.
+
+**Which positions.** New positions take a card page. When none is free, a page moves to
+system memory first: one that the conversation in use does not hold, else its oldest on the
+card (a copy of 26 MiB and a changed page table). So the card holds the newest positions,
+which are also the ones written. How much that is worth depends on the depth: 28,000 tokens
+deep a third of the chosen blocks are among the newest 4,096 positions; 245,000 deep, 5 to
+8% (uniform would be 1.7), the newest fifth has a fifth to a third, and the oldest 16,384
+positions 4 to 9% (uniform: 6.7). What decides the speed there is the share of the context
+on the card.
+
+Keeping the first pages of a conversation on the card as well (`GFX_TIER_KEEP=N`) was
+measured and is not the default: 245,760 deep with 0 / 4 / 8 / 16 / 32 pages kept,
+generation 129.6 / 134.9 / 135.5 / 137.4 / 137.1 tok/s and prompts 1,770 / 1,756 / 1,739 /
+1,716 / 1,598. The gain is this text's: the pages that make room lie in a stretch the model
+hardly attends to (2 to 7% of the choices for a fifth of the positions), and the prompt,
+which wants the recent positions at every depth on the way, pays. Choosing by what was
+attended to would need the choices on the host.
+
+**When.** Only for a context that was asked for and does not fit (`--ctx 262144`); the
+context that fills the card (`--ctx max`, the server's default) is on the card as before,
+and so is everything of Qwen 3.8 and Inkling, whose attention reads every position. The
+positions on the card are what is left after the weights, the working buffers and the 3,328
+bytes of every position; the engine says how many. The prediction block is left out of
+such a context unless `--mtp` asks for it: it takes card memory worth 30,000 positions.
+
+| `UD-Q4_K_S`, `--ctx 262144` | on the card | in system memory |
+|---|---|---|
+| half-precision cache | 57,344 positions | 204,800 (4.9 GiB) |
+| the same with `--mtp` | 24,576 | 237,568 (6.2 GiB) |
+| `--kv8` | 90,112 | 172,032 |
+
+| 245,760 tokens deep in a text (`bench --text … --deep`) | prompt, average over the text | generation |
+|---|---|---|
+| `UD-Q4_K_S`, 57,344 positions on the card | 1,770 tok/s | 129.6 tok/s |
+| the same, `--kv8` (90,112 on the card) | 2,141 | 142.9 |
+| `UD-IQ2_XXS`, all on the card | 2,738 | 173.3 |
+| `UD-IQ2_XXS`, split as the 4-bit file's (`GFX_TIER_CARD=57344`) | 1,797 | 137.6 |
+| 28,672 deep, `UD-IQ2_XXS`: plain buffers / split, all on the card / 8,192 on the card | 3,776 / 3,777 / 2,383 | 205.0 / 205.1 / 155.3 |
+
+So the split costs a fifth of generation and a third of the prompt speed at the far end,
+against the 2-bit file that holds it all, and a context within the card's part runs as
+before. A prompt of 249,410 tokens (this repository's notes and sources, with a code to
+remember in its first sentence) took 173 s on the 4-bit file, and the reply named the code,
+at 128 tok/s. With `--mtp` the prompt took 239 s and the reply came at 142; the 2-bit file,
+all on the card, 97 s and 166. These figures have [item 36](#item-36) in them, which this
+work found: without it the 4-bit file's 129.6 was 119.5.
+
+**Checked.** The 2-bit file with plain and with split buffers: the same reply after the
+249,410 tokens, of which 188 pages had moved. The tiny model, on the card and on Mesa's CPU
+driver: the conversation cache test with two of sixteen pages counted as on the card
+(`GFX_CARD_PAGES=2`), so that pages move at every turn; the logits after 9,733 tokens with
+split buffers, 8,192 positions on the card, the bits of the run with plain ones. The
+driver's counters during a split run: 5,000 MiB more in system memory than a context on the
+card has, which is the split's part and nothing else. CHECKSUMS35
+
+<a id="item-36"></a>
+
+## 36. The choice of blocks by what a pass sees, and beyond 131,072 positions
+
+A token 28,672 deep cost 5.02 ms in a context of 262,144 and 4.88 in one of 65,536, with
+plain buffers too. The timeline put it in the step where the choice of blocks runs beside
+the attention's products: `q4_idx_take` ([item 31](#item-31)) holds 32 blocks a lane, so
+1,024 lanes hold 131,072 positions, and the engine took it or the kernel it replaced,
+`q4_idx_pick`, by the context's *capacity*. Every context longer than 131,072 ran the slow
+choice from its first token: the 2-bit file's default, `UD-IQ3_S` with `--kv8`, and
+everything [item 35](#item-35) makes possible.
+
+Two changes:
+
+- The kernel goes by what a pass sees. A recorded pass exists per depth class, as it does
+  for the dense start of a context: `GpuModel::q4_far`.
+- A lane can hold two or four words of blocks (`q4_idx_take2`, `q4_idx_take4`; the same
+  source, 64 and 128 scores in registers), which covers 262,144 and 524,288 positions.
+  Beyond that `q4_idx_pick` is still what there is.
+
+| Generation, `UD-IQ2_XXS` on the card | before | now |
+|---|---|---|
+| 28,672 deep in a context of 262,144 | 5.02 ms (199.1 tok/s) | 4.88 (205.0), as in a context of 65,536 |
+| 245,760 deep | 6.45 ms (155.1) | 5.77 (173.3), two words a lane |
+| 360,448 deep, a context of 393,216 | 7.58 ms (132.0) | 6.47 (154.6), four words a lane |
+| `UD-Q4_K_S`, the split context of item 35, 28,672 / 245,760 deep | 181.5 / 119.5 tok/s | 186.2 / 129.6 |
+
+245,760 deep the step is 72 us a layer where it was 139, and 24 at 28,672: what is left is
+the kernel's passes over 61,440 scores, an addition into shared memory for each. The other
+cost of depth is the indexer's scores, 55 us a layer for 61,440 block keys.
+
+On the way: the depth class went through `q4_ && q4_far(...)`, which makes a bool of it, so
+the four-word class would have run the two-word kernel on more blocks than it holds. The
+switch that was to show the old kernel's speed showed the new one's, and the timeline named
+the same kernel twice.
+
+**Checked.** The blocks the last 512 queries of the 245,760-token text chose: the same
+checksum with two words a lane and with `q4_idx_pick`. The reply after a prompt of 249,410
+tokens and after one of 365,990 (four words a lane): the same bytes as with
+`GFX_Q4_TAKE_WORDS=1` and `2`, which leave the wider kernels out. The tiny model on both
+drivers: the logits after 9,733 tokens with the two-word kernel, the four-word one
+(`GFX_Q4_TAKE_WIDE`) and `q4_idx_pick`, in a batch and from the list a single token takes,
+the bits of the default.
+
 ## Two rules for measuring on this card
 
 **One submission may not run for two seconds.** amdgpu's `lockup_timeout` resets the GPU

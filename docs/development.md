@@ -69,7 +69,8 @@ the right thing on the card, or how fast. For that:
    bits, and prints a checksum of the logits), `gfxi test-guess` (with `-p <text> --at N`: the tokens from position N as a batch, as a guess and
    one at a time, from the same state, with the experts each way chose), `gfxi test-context`.
    `gfxi test-top`: the blocks of logits the card sends a sampler against the host's choice from all the logits (rows made for it, then the model's own); `test-context --top K` runs the conversation cache that way.
-   `test-repeat --skip N` runs at a depth over an all-zero cache; `gfxi bench --blocks` prints a checksum of the blocks Qwen 4's queries chose, to compare two ways of choosing.
+   A context partly in system memory ([item 35](lab-notes.md#item-35)) has two aids: `GFX_CARD_PAGES=N` counts only N pages as on the card, so that pages move with any model and driver, and `GFX_TIER_CARD=N` splits the buffers of a context that fits, with N positions on the card, to compare bits and speeds with the plain buffers. `GFX_Q4_TAKE_WIDE=2` (or 4) runs the choice of blocks with the kernels for queries that see more than 131,072 positions where one word a lane would do ([item 36](lab-notes.md#item-36)).
+   `test-repeat --skip N` runs at a depth over an all-zero cache; `gfxi bench --blocks` prints a checksum of the blocks Qwen 4's queries chose, to compare two ways of choosing, and where in the context they are.
    Qwen 4's prediction block: `gfxi test-mtp` (the card against the reference at every position of a text, `--guess`: with the tokens as guesses;
    and the guess generation takes, through the coarse projection, against the whole projection's logits). `gfxi bench --mtp` prints the guess's time both ways.
 4. **Speed**: `gfxi bench <model.gguf>`, with `--batch N --each-logits` for the small batches and
