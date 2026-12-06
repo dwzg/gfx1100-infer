@@ -176,20 +176,27 @@ uint64_t GpuModel::first_use_bytes() const {
     return first_use_bytes((uint64_t)d_.n_vocab, state, replay);
 }
 
+uint64_t GpuModel::context_fit(uint64_t freeb, uint64_t reserve_bytes, uint64_t fixed, int n_caches, uint64_t extra_per_pos) const {
+    const uint64_t per_pos_layer = 4ull * d_.n_head_kv * kv_words_;
+    const uint64_t limit_ctx = dev_.caps().max_storage_range / std::max<uint64_t>(per_pos_layer, 4ull * d_.n_head) / 64 * 64;
+    fixed += first_use_bytes();
+    if (freeb <= reserve_bytes + fixed) return 0;
+    // Per position: the caches, and with attention on the matrix instructions the scores and weights of 16 queries.
+    uint64_t fit = (freeb - reserve_bytes - fixed) /
+                   std::max<uint64_t>(1, 2 * per_pos_layer * n_caches + extra_per_pos + (attn_wmma_ ? 6ull * k_attn_tile * d_.n_head : 0));
+    if (d_.n_ctx_train > 0) fit = std::min<uint64_t>(fit, d_.n_ctx_train);
+    fit = std::min(fit, limit_ctx) / 64 * 64;
+    return fit >= k_page ? fit / k_page * k_page : fit;
+}
+
 void GpuModel::init_context(uint64_t reserve_bytes, uint64_t fixed, int n_caches, uint64_t extra_per_pos) {
     const uint64_t per_pos_layer = 4ull * d_.n_head_kv * kv_words_;
     const uint64_t limit_ctx = dev_.caps().max_storage_range / std::max<uint64_t>(per_pos_layer, 4ull * d_.n_head) / 64 * 64;
     if (n_ctx_ <= 0) {
-        uint64_t freeb = dev_.vram_free();
-        fixed += first_use_bytes();
-        if (freeb <= reserve_bytes + fixed) throw std::runtime_error("no GPU memory left for context after loading the weights");
-        // Per position: the caches, and with attention on the matrix instructions the scores and weights of 16 queries.
-        uint64_t fit = (freeb - reserve_bytes - fixed) /
-                       std::max<uint64_t>(1, 2 * per_pos_layer * n_caches + extra_per_pos + (attn_wmma_ ? 6ull * k_attn_tile * d_.n_head : 0));
-        if (d_.n_ctx_train > 0) fit = std::min<uint64_t>(fit, d_.n_ctx_train);
-        n_ctx_ = (int)(std::min(fit, limit_ctx) / 64 * 64);
+        const uint64_t freeb = dev_.vram_free();
+        if (freeb <= reserve_bytes + fixed + first_use_bytes()) throw std::runtime_error("no GPU memory left for context after loading the weights");
+        n_ctx_ = (int)context_fit(freeb, reserve_bytes, fixed, n_caches, extra_per_pos);
         if (n_ctx_ < 64) throw std::runtime_error("not enough GPU memory left for any context");
-        if (n_ctx_ >= (int)k_page) n_ctx_ = n_ctx_ / k_page * k_page;
     }
     // Pages: 1024 positions, or less for contexts smaller than that. A requested size is rounded
     // up to whole pages.

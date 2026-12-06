@@ -33,7 +33,7 @@ int cmd_switches(int argc, char **argv);
 
 // The engine for a model file, with its context sized as asked (n_ctx 0: the model's default; -1: all that fits).
 std::unique_ptr<gfx::GpuModel> make_engine(gfx::Device &dev, const gfx::GGUF &g, int n_ctx, bool kv8, double reserve_gib, int batch, bool wmma = true,
-                                           bool mtp = false);
+                                           int mtp = 0);   // GpuModel::k_mtp_off, _on, _auto
 double seconds_since(std::chrono::steady_clock::time_point t0);
 // The text of an argument: the argument itself, or the content of the file after an '@'.
 std::string read_arg_text(const char *arg);

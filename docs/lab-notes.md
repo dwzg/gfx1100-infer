@@ -41,6 +41,7 @@ the current ones are in [Performance](performance.md) and in the last notes.
 31. [Qwen 4 deep in a context: the choice of blocks, and a benchmark that measured ties](#item-31)
 32. [The logits' way to the host: the card picks what the sampler reads](#item-32)
 33. [Guesses that crossed the bus: a full card and buffers allocated on first use](#item-33)
+34. [Qwen 4's prediction block by default](#item-34)
 
 Two rules that apply to every measurement here are [at the end](#rules).
 
@@ -1152,7 +1153,8 @@ to 218 tok/s, and 413 to 435 where lookup carries most of the reply; the same re
 largest context beside the 4-bit file falls from 90,112 to 60,416 tokens (80,896 to 51,200
 since [item 33](#item-33)). Prompts are 3 to
 4% slower (4,440 to 4,302 tok/s on 2,048 benchmark tokens, 3,900 to 3,751 on the text), a
-token that is not guessed 2.6% (5.79 to 5.95 ms). So it is a switch, off by default.
+token that is not guessed 2.6% (5.79 to 5.95 ms). So it is a switch, off by default
+(on where the context allows since [item 34](#item-34)).
 
 **Checked.**
 - The CPU reference has the block (`Qwen4Ref::draft`), and the tiny test model has one too,
@@ -1601,6 +1603,46 @@ guesses. After two requests 0.46 GiB are free on the card (Qwen 4 with `--mtp`),
 for Qwen 3.8, and what the driver keeps in system memory does not grow with the first
 guess, nor with a prompt of 18,879 tokens in batches of 512 or 1,024. The checksums of
 Qwen 3.8 and Inkling are unchanged at a fixed context.
+
+<a id="item-34"></a>
+
+## 34. Qwen 4's prediction block by default
+
+Since [item 33](#item-33) the block of [item 29](#item-29) pays in the server as it does in
+`gfxi run`. What it costs is 0.55 GiB of weights and a 41st cache, and beside the 4-bit file
+that is context: 51,200 tokens with it, 80,896 without. `gfxi run` and `gfxi serve` now load
+it unless told (`--mtp`, `--no-mtp`):
+
+- a context that was asked for (`--ctx N`, or what `gfxi run` takes for its prompt): if it
+  still fits beside the block;
+- a context that fills the card (the server's default, `--ctx max`): if at least 40,960
+  tokens are left with the block.
+
+The engine decides when the trunk is on the card, from the memory that is then free and the
+block's size by the tensor list, and says what it did. 40,960 and not a rounder 50,000: the
+4-bit file leaves 51,200 with the desktop running, and a threshold one browser tab below
+that would make the default a matter of the day.
+
+| | by default | `--no-mtp` |
+|---|---|---|
+| `gfxi run`, 400 tokens of code / prose / a rewrite, `UD-Q4_K_S` | 244 / 227 / 251 tok/s | 190 / 191 / 186 |
+| the same, `UD-IQ2_XXS` | 249 / 241 / 254 | 212 / 208 / 206 |
+| `gfxi serve`, a 300-token reply (lookup on in both) | 265 | 212 |
+| the server's context, `UD-Q4_K_S` | 51,200 tokens | 80,896 |
+| the window it announces to Claude Code | 38,400 | 64,512 |
+| `gfxi run --ctx 70000` | left out, and said so | |
+
+What comes with it: a text can part from the plain one where two logits are nearly equal
+([item 30](#item-30); the rewrite on the 4-bit file does), prompts are 3 to 4% slower, and a
+saved context is loaded the way it was made (the error says so). `gfxi bench`, `gfxi chat`
+and the test commands take the block only when asked, as before. `gfxi plan` prints the
+context with the block.
+
+**Checked.** The texts by default are those of `--mtp` (three tasks, both files); the
+server's reply is the same bytes; the block on the card against the reference at 33
+positions of the real file 5.2e-4; the tiny model on the card and on Mesa's CPU driver,
+with a run by default (block loaded and used) and one with `--no-mtp`; Qwen 4's checksums
+for batches of 17 to 1,024 tokens and those of Qwen 3.8 and Inkling unchanged.
 
 ## Two rules for measuring on this card
 

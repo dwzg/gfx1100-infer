@@ -90,8 +90,8 @@ b13004, the first that loads the model.
 | Prompt of 30,000 tokens, average | 3,711 (batches of 512), 3,980 (1,024); a 30,663-token text 3,637 and 4,029 | 2,812 (its default, 2,048 with 512 at a time) |
 | Prompt, a batch 30,000 tokens deep | 4,017 | not measured |
 | Generation, rewriting a 70-line file with one name changed (1,200 tokens out, `gfxi run`) | 878 tok/s with lookup (639 before item 28, 816 before [item 32](lab-notes.md#item-32)), 184 without (the same text) | not measured |
-| Generation with the model's own guesses (`--mtp`, [item 29](lab-notes.md#item-29)), 400 tokens of code / prose / a rewrite | 243.3 / 227.6 / 245.7 (191 / 189 / 189 without; the same text for the first two) | 160.0 / 151.9 / 166.8 with `--spec-type draft-mtp` (126.5 without) |
-| Through `gfxi serve` at its default context, a 300-token reply: plain / lookup / `--mtp` / both | 193 / 212 / 269 / 265 (with guesses 176 / 180 / 166 until the context left room for their buffers, [item 33](lab-notes.md#item-33)) | not measured |
+| Generation with the model's own guesses (the default, [item 34](lab-notes.md#item-34); [item 29](lab-notes.md#item-29)), 400 tokens of code / prose / a rewrite | 244.0 / 227.4 / 250.7 (190 / 191 / 186 with `--no-mtp`; the same text for the first two) | 160.0 / 151.9 / 166.8 with `--spec-type draft-mtp` (126.5 without) |
+| Through `gfxi serve` at its default context, a 300-token reply: neither kind of guess / lookup / the block / both (the default) | 193 / 212 / 269 / 265 (with guesses 176 / 180 / 166 until the context left room for their buffers, [item 33](lab-notes.md#item-33)) | not measured |
 | `UD-IQ2_XXS` | | |
 | Generation, start of a context / 28,672 tokens into a text | 219.0 / 204.5 (205.3 over an all-zero cache at 30,000) | 152.4 / not measured |
 | Prompt, 512 benchmark tokens | 4,465 | 3,575 |

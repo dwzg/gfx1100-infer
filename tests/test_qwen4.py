@@ -619,6 +619,15 @@ def check_gpu(gfxi, work):
         print(f"{'ok  ' if ok else 'FAIL'} {what}: {(r.stdout.strip().splitlines() or [r.stderr.strip()])[-1]}")
         if not ok:
             print(r.stdout + r.stderr)
+    # The prediction block when nobody says: gfxi run loads it where the context fits beside it (always, at this size) and
+    # guesses with it; --no-mtp leaves it out.
+    for what, extra, want in (("the prediction block by default in gfxi run", [], True), ("gfxi run --no-mtp", ["--no-mtp"], False)):
+        r = subprocess.run([gfxi, "run", path_mtp, "-p", text, "-n", "12", "--temp", "0"] + extra, capture_output=True, text=True, errors="replace")   # random weights: any bytes
+        ok = r.returncode == 0 and ("prediction block loaded" in r.stderr) == want and ("[mtp:" in r.stderr) == want
+        failed += not ok
+        print(f"{'ok  ' if ok else 'FAIL'} {what}: {'loaded and used' if '[mtp:' in r.stderr else 'not loaded'}")
+        if not ok:
+            print(r.stdout + r.stderr)
     return failed
 
 

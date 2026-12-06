@@ -13,7 +13,7 @@ build/gfxi run   model.gguf --chat -p "Why is the sky blue?" -n 200
 build/gfxi chat  model.gguf --kv8 --ctx max                 # interactive, context kept between turns (Qwen-style and Inkling models)
 build/gfxi serve model.gguf --kv8 --ctx max                 # Messages API server, e.g. for Claude Code
 build/gfxi run   model.gguf --chat -p @edit_request.txt -n 2000 --lookup 8   # guess from the context (the server does by default)
-build/gfxi serve qwen4.gguf --mtp                           # Qwen 4: guesses from the model's own prediction block as well
+build/gfxi serve qwen4.gguf --no-mtp                        # Qwen 4: without its prediction block's guesses (more context, slower)
 build/gfxi run   model.gguf --kv8 --ctx max -p @long_prompt.txt --save-state doc.ctx   # process once
 build/gfxi run   model.gguf --kv8 --load-state doc.ctx --chat -p "Summarise it."         # reuse
 build/gfxi bench                            # kernel throughput on random data, dispatch cost
@@ -143,12 +143,18 @@ n-gram table in main memory, so the weights on the card decide. `gfxi plan` for 
 | `UD-IQ3_S` | 16.36 GiB | 249,690 | 388,407 |
 | `UD-Q3_K_XL` | 17.40 GiB | 208,240 | 323,929 |
 | `UD-IQ4_XS` | 18.22 GiB | 175,297 | 272,684 |
-| `UD-Q4_K_S` (loaded on the card: 20.32 GiB) | 20.27 GiB | 93,396 (measured with `--ctx max`, the desktop running and 0.25 GiB reserved: 88,064 with batches of 256, 80,896 with the default 512, 65,536 with 1,024; 51,200 with `--mtp`) | 145,283 (measured: 120,832) |
+| `UD-Q4_K_S` (loaded on the card: 20.32 GiB) | 20.27 GiB | 93,396 (measured with `--ctx max`, the desktop running and 0.25 GiB reserved: with `--no-mtp` 88,064 with batches of 256, 80,896 with the default 512, 65,536 with 1,024; with the prediction block, which is loaded by default, 51,200) | 145,283 (measured: 120,832) |
 | `UD-Q4_K_M` | 21.16 GiB | 57,754 | 89,840 |
 | `UD-Q4_K_XL` | 22.24 GiB | 14,753 | 22,949 |
 
 The working buffers grow with the prompt batch (`--batch`), which is why the measured column
-falls with it; the plan assumes batches of 256. The n-gram table is read row by row from the
+falls with it; the plan assumes batches of 256. The file has a multi-token-prediction block,
+whose guesses make generation a fifth to a third faster and which takes 0.55 GiB and a cache
+of its own: `gfxi run` and `gfxi serve` load it if the context asked for still fits beside it,
+or, of a context that fills the card (the server's default, `--ctx max`), at least 40,960
+tokens are left with it. `--no-mtp` leaves it out, `--mtp` loads it regardless; the engine
+says which it did, and `gfxi plan` gives the context both ways. A saved context is loaded
+the way it was made. The n-gram table is read row by row from the
 mapped file: the first prompt after a cold start gets its rows from the disk and runs at well
 under half the speed of the next. The engine reads the table into the page cache in the
 background after loading (`GFX_Q4_TABLE_LAZY=1`: not), which needs its 10.7 GiB of free memory

@@ -51,11 +51,11 @@ What is open, roughly in the order it would be taken up.
      2-bit file's Q5_K has one high bit, too few). Of the logits only the blocks a sampler reads go to
      the host ([item 32](lab-notes.md#item-32)); Qwen 3.8 and Inkling still send all of them,
      and a sampler without a top-k gets all.
-   - The multi-token-prediction block gives one guess per step (`--mtp`,
-     [item 29](lab-notes.md#item-29)): +18 to +32% generation. Open: a second guess from the
-     block's own output where the first is nearly always right; guesses in `gfxi chat`;
-     `gfxi plan` with the block; whether it should be on by default where the context that
-     is left is enough.
+   - The multi-token-prediction block gives one guess per step
+     ([item 29](lab-notes.md#item-29); on by default where the context allows,
+     [item 34](lab-notes.md#item-34)): +19 to +35% generation. Open: a second guess from the
+     block's own output where the first is nearly always right; guesses in `gfxi chat`; a
+     saved context that says which way it was made, so that loading it picks the same.
 2. The wave-64 probe of [item 12](lab-notes.md#item-12) on the multi-query attention kernels of [item 16](lab-notes.md#item-16), now
    that the card stays at stock: they are faster in waves of 64 or with scalar loads and are
    held back as protection for an undervolted card (the portable batched kernels of

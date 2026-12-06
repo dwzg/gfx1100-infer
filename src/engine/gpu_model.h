@@ -37,7 +37,7 @@ class GpuModel {
     // Qwen 4 models (gpu_qwen4.cpp).
     // mtp: load the file's multi-token-prediction block too, if it has one (see draft()).
     GpuModel(Device &dev, const GGUF &g, const Qwen4Desc &desc, int n_ctx, bool kv8 = false, uint64_t reserve_bytes = 256ull << 20, int batch = k_default_batch,
-             bool allow_wmma = true, bool mtp = false);
+             bool allow_wmma = true, int mtp = k_mtp_off);
     static uint64_t bytes_per_token(const Qwen4Desc &d, bool kv8);
     // The experts the last token used, per cache slot (Inkling; for tests).
     std::vector<std::vector<int>> last_experts();
@@ -140,6 +140,15 @@ class GpuModel {
     // choice}. The block has caches of its own and runs over every position along with the
     // trunk, so this is one layer and the output projection, 0.9 ms.
     bool has_draft() const { return mtp_; }
+    // The block's `mtp` argument. k_mtp_auto: loaded if the context asked for still fits beside
+    // it, or, of a context that fills the card, at least k_mtp_min_ctx tokens are left with it
+    // (the block is 0.55 GiB and one more cache; it makes generation a third faster).
+    enum { k_mtp_off = 0, k_mtp_on = 1, k_mtp_auto = 2 };
+    static constexpr int k_mtp_min_ctx = 40960;
+    // What k_mtp_auto decided, as a line for the user; empty when it was not asked or the file has no block.
+    std::string draft_note() const;
+    // Qwen 4: the bytes of the weights on the card, the trunk's or (block) what the prediction block adds.
+    static uint64_t planned_bytes(const Qwen4Desc &d, bool block, uint64_t *fallback = nullptr);
     // coarse: the output projection from the two high bits of its weights only (Q6_K): logits to
     // choose candidates by, at two fifths of the bytes.
     const float *draft(int32_t next, bool coarse = false);
@@ -276,6 +285,8 @@ class GpuModel {
     void init_batching(int batch, bool allow_wmma);
     void init_context(uint64_t reserve_bytes, uint64_t fixed, int n_caches, uint64_t extra_per_pos = 0);
     uint64_t first_use_bytes() const;
+    // The largest context for `freeb` bytes of free card memory (0: none).
+    uint64_t context_fit(uint64_t freeb, uint64_t reserve_bytes, uint64_t fixed, int n_caches, uint64_t extra_per_pos) const;
     void finish_init();
     // all_logits: the logits of every token, not only the last. attn_subs: how many sub-batches the
     // matrix-instruction attention kernels are recorded with (0: as many as 16 queries each need).
@@ -364,6 +375,8 @@ class GpuModel {
     Buffer shadow_;   // GPU copy of the linear-attention state, to take a guess back
     std::unique_ptr<Program> shadow_save_, shadow_load_;
     bool mtp_ = false;   // Qwen 4: the prediction block is loaded and runs with every pass
+    int mtp_auto_ = 0, n_ctx_req_ = 0;   // k_mtp_auto: 1 loaded, 2 left out; the context that was asked for (0: what fits)
+    uint64_t mtp_fit_ = 0;   // k_mtp_auto: the context that fits (or would fit) beside the block
     bool coarse_ = false;   // while recording: single-token products of Q5_K and Q6_K matrices read the high bits only
     std::unique_ptr<Program> drafts_[6];   // draft(): the block alone for one token, without and with the choice of blocks
     Buffer draft_logits_, draft_logits_host_, draft_cand_, draft_exact_, draft_top_host_;

@@ -335,7 +335,7 @@ std::vector<int32_t> GpuModel::load_state(const std::string &path) {
         throw std::runtime_error("the saved context was made with a different model");
     if (h.n_attn != (uint32_t)(d_.n_attn_layers() + (mtp_ ? 1 : 0)))
         throw std::runtime_error("the saved context was made with the model's prediction block " + std::string(mtp_ ? "off" : "on") +
-                                 " (--mtp); run the same way");
+                                 "; run the same way (--mtp, --no-mtp)");
     if (h.kv8 != (uint32_t)kv8_ || h.kv_words != kv_words_)
         throw std::runtime_error(std::string("the saved context uses the ") + (h.kv8 ? "8-bit" : "half-precision") + " cache; run with the same cache type");
     if ((int)h.n_past >= n_ctx_) throw std::runtime_error("the saved context (" + std::to_string(h.n_past) + " tokens) does not fit the current context size");

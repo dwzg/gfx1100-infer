@@ -138,69 +138,8 @@ static int plan_inkling(const GGUF &g, double vram, double reserve) {
 static int plan_qwen4(const GGUF &g, double vram, double reserve) {
     Qwen4Desc d = describe_qwen4(g);
     const double GiB = 1073741824.0;
-    uint64_t weights = 0, fallback = 0, state = 0;
-    auto add = [&](const TensorInfo *t) {
-        if (!t) return;
-        const uint64_t rows = t->nelems / t->dim(0);
-        const PackFormat *pf = pack_format(t->type);
-        if (t->dims.size() < 2 || rows == 1) weights += t->nelems * 4;
-        else if (pf && t->dim(0) % pf->sb_cols == 0)
-            weights += (t->dim(0) / pf->sb_cols) * pf->sb_words * 4 * ((t->dim(1) + 63) / 64 * 64) * (rows / t->dim(1));
-        else {
-            weights += t->nelems * 2;
-            fallback += t->nelems * 2;
-        }
-    };
-    auto mixer = [&](const Qwen4Mixer &m) {
-        for (const TensorInfo *t : {m.norm, m.down, m.inject, m.down_inject, m.up}) add(t);
-    };
-    for (const Qwen4Layer &l : d.layers) {
-        mixer(l.attn_mix);
-        mixer(l.ffn_mix);
-        for (const TensorInfo *t : {l.wq,
-                                    l.wk,
-                                    l.wv,
-                                    l.wqkv,
-                                    l.wo,
-                                    l.q_norm,
-                                    l.k_norm,
-                                    l.idx_q,
-                                    l.idx_k,
-                                    l.idx_q_norm,
-                                    l.idx_k_norm,
-                                    l.dn_qkv,
-                                    l.dn_z,
-                                    l.dn_qkvz,
-                                    l.conv,
-                                    l.dt_bias,
-                                    l.ssm_a,
-                                    l.dn_beta,
-                                    l.dn_alpha,
-                                    l.dn_beta_alpha,
-                                    l.ssm_norm,
-                                    l.ssm_out,
-                                    l.ple_key,
-                                    l.ple_value,
-                                    l.ple_norm_key,
-                                    l.ple_norm_query,
-                                    l.ple_norm_conv,
-                                    l.ple_conv,
-                                    l.router,
-                                    l.gate_exps,
-                                    l.up_exps,
-                                    l.gate_up_exps,
-                                    l.down_exps,
-                                    l.shexp_gate_inp,
-                                    l.shexp_gate,
-                                    l.shexp_up,
-                                    l.shexp_down,
-                                    l.ffn_gate,
-                                    l.ffn_up,
-                                    l.ffn_down})
-            add(t);
-    }
-    mixer(d.head_mix);
-    add(d.output);
+    uint64_t fallback = 0, state = 0;
+    const uint64_t weights = GpuModel::planned_bytes(d, false, &fallback), block = GpuModel::planned_bytes(d, true);
     for (const Qwen4Layer &l : d.layers)
         if (l.recurrent) state += 4ull * d.dn_v_heads * d.dn_head_dim * d.dn_head_dim + 4ull * d.dn_conv_dim() * (d.dn_conv - 1);
     if (d.ple_layer >= 0) state += 4ull * (d.ple_conv - 1) * d.ple_ngram * d.n_embd * d.n_stream;
@@ -226,6 +165,24 @@ static int plan_qwen4(const GGUF &g, double vram, double reserve) {
     };
     printf("context that fits  %ld tokens (half-precision cache), %ld tokens (8-bit cache); the model was trained for %d\n", capped(kv16), capped(kv8),
            d.n_ctx_train);
+    if (d.has_mtp) {
+        // the block: its weights, a cache more (and its indexer's rows if its attention is sparse), the logits of its guess
+        const int na = std::max(1, d.n_attn_layers());
+        const bool sparse = !d.mtp.recurrent && d.mtp.compress > 0;
+        uint64_t trunk_idx = 0;
+        for (const Qwen4Layer &l : d.layers)
+            if (!l.recurrent && l.compress > 0) trunk_idx += 4ull * d.idx_dim + 4ull * d.idx_dim / l.compress;
+        const uint64_t idx = sparse ? 4ull * d.idx_dim + 4ull * d.idx_dim / d.mtp.compress : 0;
+        auto with = [&](uint64_t per) {
+            const double b = base - (double)block - 4.0 * d.n_vocab - 256.0 * d.n_stream * d.n_embd * 17;   // its working buffers for batches of 256
+            const long v = b > 0 ? (long)(b / (double)(per + (per - trunk_idx) / na + idx)) : 0;
+            return d.n_ctx_train > 0 && v > d.n_ctx_train ? (long)d.n_ctx_train : v;
+        };
+        const long w16 = with(kv16), w8 = with(kv8);
+        printf("with the prediction block  %.2f GiB more weights and one more cache: %ld tokens (half precision), %ld (8-bit). gfxi run and serve load it\n"
+               "                 unless told (--mtp, --no-mtp) if the context asked for fits beside it, or, of a context that fills the card, %d tokens\n",
+               block / GiB, w16, w8, GpuModel::k_mtp_min_ctx);
+    }
     return 0;
 }
 

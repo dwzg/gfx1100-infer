@@ -75,6 +75,7 @@ the right thing on the card, or how fast. For that:
 4. **Speed**: `gfxi bench <model.gguf>`, with `--batch N --each-logits` for the small batches and
    `--profile` for the time per kernel (every step a submission of its own: for large batches) or `--timeline` (the device's clock inside the one submission: for single tokens and small batches, whose steps are short; [item 30](lab-notes.md#item-30)).
    `gfxi run --near X` reports the tokens whose two largest logits are closer than X, where a text can part from another run's.
+   `gfxi run` and `gfxi serve` load Qwen 4's prediction block where the context allows ([item 34](lab-notes.md#item-34)): `--no-mtp` for the plain pass when two texts or speeds are compared; `gfxi bench` takes it only with `--mtp`.
    `bench` sends the host one block of logits per position where the engine can, as `gfxi run` does; `--top K` another number, `--top 0` all the logits ([item 32](lab-notes.md#item-32)).
    `--skip N` measures at a depth over an all-zero cache, which for Qwen 4 is the worst case of its choice of blocks (every block scores the same);
    `--text <file> -n <its tokens> --deep` generates in the context the prompt left ([item 31](lab-notes.md#item-31)).

@@ -177,6 +177,92 @@ uint64_t GpuModel::bytes_per_token(const Qwen4Desc &d, bool kv8) {
     return (uint64_t)d.n_attn_layers() * 2 * 4 * d.n_head_kv * words + idx;
 }
 
+// The bytes a tensor takes on the card (what `gfxi plan` sums; the loaders differ from it by a
+// fraction of a percent).
+static uint64_t planned(const TensorInfo *t, uint64_t *fallback) {
+    if (!t) return 0;
+    const uint64_t rows = t->nelems / t->dim(0);
+    const PackFormat *pf = pack_format(t->type);
+    if (t->dims.size() < 2 || rows == 1) return t->nelems * 4;
+    if (pf && t->dim(0) % pf->sb_cols == 0) return (t->dim(0) / pf->sb_cols) * pf->sb_words * 4 * ((t->dim(1) + 63) / 64 * 64) * (rows / t->dim(1));
+    if (fallback) *fallback += t->nelems * 2;
+    return t->nelems * 2;   // half precision
+}
+
+// The weights on the card: the trunk's, or (block) what the multi-token-prediction block adds.
+uint64_t GpuModel::planned_bytes(const Qwen4Desc &d, bool block, uint64_t *fallback) {
+    uint64_t sum = 0;
+    auto mixer = [&](const Qwen4Mixer &m) {
+        for (const TensorInfo *t : {m.norm, m.down, m.inject, m.down_inject, m.up}) sum += planned(t, fallback);
+    };
+    auto layer = [&](const Qwen4Layer &l) {
+        mixer(l.attn_mix);
+        mixer(l.ffn_mix);
+        for (const TensorInfo *t : {l.wq,
+                                    l.wk,
+                                    l.wv,
+                                    l.wqkv,
+                                    l.wo,
+                                    l.q_norm,
+                                    l.k_norm,
+                                    l.idx_q,
+                                    l.idx_k,
+                                    l.idx_q_norm,
+                                    l.idx_k_norm,
+                                    l.dn_qkv,
+                                    l.dn_z,
+                                    l.dn_qkvz,
+                                    l.conv,
+                                    l.dt_bias,
+                                    l.ssm_a,
+                                    l.dn_beta,
+                                    l.dn_alpha,
+                                    l.dn_beta_alpha,
+                                    l.ssm_norm,
+                                    l.ssm_out,
+                                    l.ple_key,
+                                    l.ple_value,
+                                    l.ple_norm_key,
+                                    l.ple_norm_query,
+                                    l.ple_norm_conv,
+                                    l.ple_conv,
+                                    l.router,
+                                    l.gate_exps,
+                                    l.up_exps,
+                                    l.gate_up_exps,
+                                    l.down_exps,
+                                    l.shexp_gate_inp,
+                                    l.shexp_gate,
+                                    l.shexp_up,
+                                    l.shexp_down,
+                                    l.ffn_gate,
+                                    l.ffn_up,
+                                    l.ffn_down})
+            sum += planned(t, fallback);
+    };
+    if (block) {
+        if (!d.has_mtp) return 0;
+        layer(d.mtp);
+        mixer(d.mtp_head_mix);
+        for (const TensorInfo *t : {d.mtp_eh_proj, d.mtp_enorm, d.mtp_hnorm}) sum += planned(t, fallback);
+    } else {
+        for (const Qwen4Layer &l : d.layers) layer(l);
+        mixer(d.head_mix);
+        sum += planned(d.output, fallback);
+    }
+    return sum;
+}
+
+std::string GpuModel::draft_note() const {
+    char b[240];
+    if (mtp_auto_ == 1) snprintf(b, sizeof b, "prediction block loaded: guesses from the model itself (--no-mtp: without it, more context, slower generation)");
+    else if (mtp_auto_ == 2)
+        snprintf(b, sizeof b, "prediction block left out: beside it %llu tokens of context would fit, fewer than %s (--mtp loads it anyway)",
+                 (unsigned long long)mtp_fit_, n_ctx_req_ > 0 ? "asked for" : "the 40,960 it is worth");
+    else return "";
+    return b;
+}
+
 Buffer GpuModel::table_for(const PackFormat *f) {
     if (!f || !f->needs_table) return dummy_;
     for (auto &t : tables_)
@@ -189,12 +275,12 @@ Buffer GpuModel::table_for(const PackFormat *f) {
     return b;
 }
 
-GpuModel::GpuModel(Device &dev, const GGUF &g, const Qwen4Desc &desc, int n_ctx, bool kv8, uint64_t reserve_bytes, int batch, bool allow_wmma, bool mtp)
+GpuModel::GpuModel(Device &dev, const GGUF &g, const Qwen4Desc &desc, int n_ctx, bool kv8, uint64_t reserve_bytes, int batch, bool allow_wmma, int mtp)
     : dev_(dev), g_(g), n_ctx_(n_ctx), kv8_(kv8) {
     q4_ = std::make_shared<Q4>();
     Q4 &q = *q4_;
     q.d = desc;
-    mtp_ = mtp && desc.has_mtp;
+    mtp_ = mtp == k_mtp_on && desc.has_mtp;   // k_mtp_auto: decided below, when the trunk is on the card
     // This model's products are small and waited for one after the other; a Q8_0 matrix (cheap to
     // decode) is read as fast from half the workgroups, which are started sooner and leave fewer
     // partial results to sum (a token 5.41 ms instead of 5.56 on the 4-bit file, 1 to 2% on the 2-bit).
@@ -338,7 +424,7 @@ GpuModel::GpuModel(Device &dev, const GGUF &g, const Qwen4Desc &desc, int n_ctx,
     layers_.resize(D.n_layer);
     q.layers.resize(D.n_layer);
     const uint32_t S = D.dn_head_dim, HV = D.dn_v_heads, C = D.dn_conv_dim(), hd = D.head_dim, nh = D.n_head, nkv = D.n_head_kv;
-    for (int il = 0; il < D.n_layer + (mtp_ ? 1 : 0); il++) {
+    auto load_layer = [&](int il) {
         const bool block = il == D.n_layer;   // the prediction block's layer
         const Qwen4Layer &ld = block ? D.mtp : D.layers[il];
         Layer &l = block ? q.mtp_l : layers_[il];
@@ -427,24 +513,18 @@ GpuModel::GpuModel(Device &dev, const GGUF &g, const Qwen4Desc &desc, int n_ctx,
                 ql.shexp_gate = load_vector(ld.shexp_gate_inp);
             }
         } else load_swiglu(l, ld.ffn_gate, ld.ffn_up, ld.ffn_down);
-    }
+    };
+    for (int il = 0; il < D.n_layer; il++) load_layer(il);
     q.head = load_mixer(D.head_mix, false);
     output_ = load_matrix(D.output);
-    if (mtp_) {
-        q.mtp_head = load_mixer(D.mtp_head_mix, false);
-        q.mtp_eh = load_matrix(D.mtp_eh_proj);
-        q.mtp_enorm = load_vector(D.mtp_enorm);
-        q.mtp_hnorm = load_vector(D.mtp_hnorm);
-    }
 
     // The context: the paged key / value caches, and the indexer's paged caches of raw keys (a
     // row per position) and block keys (a row per block, that is a part of one per position).
     const uint64_t B = batch_cap_, hcn = (uint64_t)hc * n, U = std::max(1, D.n_expert_used), ffe = std::max(16, D.n_ff_exp), id = D.idx_dim;
-    int n_sparse = 0;
-    for (const Q4::Layer &ql : q.layers) n_sparse += ql.kp > 0;
-    if (mtp_) n_sparse += q.mtp.kp > 0;
-    const uint64_t idx_row = 4 * id, pool_row = q.kp ? 4 * id / q.kp : 0;
-    if (q.kp && (4 * id) % q.kp) throw std::runtime_error("unexpected indexer dimensions");
+    const bool block_sparse = D.has_mtp && !D.mtp.recurrent && D.mtp.compress > 0;
+    int n_sparse_trunk = 0;
+    for (const Q4::Layer &ql : q.layers) n_sparse_trunk += ql.kp > 0;
+    const uint64_t idx_row = 4 * id;
     // A batch's expert products go by tiles of pairs of one expert, and every expert may leave up
     // to 15 places of its last tile empty.
     if (const char *e = env(Env::Q4_GROUP_MIN)) q.group_min = (uint32_t)std::max(2, atoi(e));
@@ -454,12 +534,40 @@ GpuModel::GpuModel(Device &dev, const GGUF &g, const Qwen4Desc &desc, int n_ctx,
     // the experts' buffers: activations, results, (grouped) gate and up halves, (matrix instructions) half-precision inputs
     const uint64_t expert_bytes =
         4 * places * (ffe + ffe / 16 + n + (grouped ? 2 * ffe + 1 : 0)) + (xw_bufs ? 2 * places * (n + ffe + 2ull * k_hpad) : 0) + 4 * B * (16 * 256 + 3 * U);
-    const uint64_t fixed = 4ull * B * (8 * hcn + 6 * n + 4 * (uint64_t)d_.n_ff + 8 * (uint64_t)nh * hd + 4 * C + id * (D.idx_heads + 1)) + expert_bytes +
-                           4ull * D.n_vocab + 2 * k_scores_budget + (32ull << 20) + (mtp_ ? 4ull * D.n_vocab + B * hcn * (4 + 8 + 5) : 0);
+    // What a context costs, without the prediction block and with it: the working buffers, the
+    // number of caches, and the indexer's bytes per position.
+    auto fixed_for = [&](bool block) {
+        return 4ull * B * (8 * hcn + 6 * n + 4 * (uint64_t)d_.n_ff + 8 * (uint64_t)nh * hd + 4 * C + id * (D.idx_heads + 1)) + expert_bytes + 4ull * D.n_vocab +
+               2 * k_scores_budget + (32ull << 20) + (block ? 4ull * D.n_vocab + B * hcn * (4 + 8 + 5) : 0);
+    };
+    auto caches_for = [&](bool block) { return D.n_attn_layers() + (block ? 1 : 0); };
+    auto per_pos_for = [&](bool block) {
+        const uint64_t kp = q.kp ? q.kp : block && block_sparse ? (uint64_t)D.mtp.compress : 0;   // (the block's layer sets q.kp when it is loaded)
+        return (n_sparse_trunk + (block && block_sparse ? 1 : 0)) * (idx_row + (kp ? 4 * id / kp : 0)) + (kp ? 4ull * B / kp : 0);
+    };
+    // The prediction block when nobody said (k_mtp_auto): loaded if the context still fits beside
+    // it, the one asked for, or of a context that fills the card at least k_mtp_min_ctx tokens.
+    if (mtp == k_mtp_auto && D.has_mtp) {
+        n_ctx_req_ = n_ctx_;
+        const uint64_t freeb = dev_.vram_free(), blk = planned_bytes(D, true);
+        const uint64_t with = freeb > blk ? context_fit(freeb - blk, reserve_bytes, fixed_for(true), caches_for(true), per_pos_for(true)) : 0;
+        mtp_ = with >= (uint64_t)(n_ctx_ > 0 ? n_ctx_ : k_mtp_min_ctx);
+        mtp_auto_ = mtp_ ? 1 : 2;
+        mtp_fit_ = with;
+    }
+    if (mtp_) {
+        load_layer(D.n_layer);
+        q.mtp_head = load_mixer(D.mtp_head_mix, false);
+        q.mtp_eh = load_matrix(D.mtp_eh_proj);
+        q.mtp_enorm = load_vector(D.mtp_enorm);
+        q.mtp_hnorm = load_vector(D.mtp_hnorm);
+    }
+    const uint64_t pool_row = q.kp ? 4 * id / q.kp : 0;
+    if (q.kp && (4 * id) % q.kp) throw std::runtime_error("unexpected indexer dimensions");
     // The sparse attention reads the keys of chosen blocks of q.kp positions: with four planes of
     // the key cache interleaved a block of four is whole 64-byte lines, not a quarter of each.
     key_shift_ = q.kp != 0 && q.kp % 4 == 0 && !env(Env::Q4_KEYS_BY_PLANE) ? 2 : 0;
-    init_context(reserve_bytes, fixed, D.n_attn_layers() + (mtp_ ? 1 : 0), n_sparse * (idx_row + pool_row) + (q.kp ? 4ull * B / q.kp : 0));
+    init_context(reserve_bytes, fixed_for(mtp_), caches_for(mtp_), per_pos_for(mtp_));
     if (q.kp && page_ % q.kp) throw std::runtime_error("internal: pages must hold whole indexer blocks");
     size_t ci = 0;
     for (int il = 0; il < D.n_layer + (mtp_ ? 1 : 0); il++) {

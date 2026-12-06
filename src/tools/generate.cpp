@@ -49,7 +49,8 @@ int cmd_run(int argc, char **argv) {
                 "                [--save-state file] [--load-state file]   keep / reuse a processed prompt\n"
                 "                [--lookup N]   guess the next tokens where the last N repeat something in the context (GPU; same output, faster on copied "
                 "text)\n"
-                "                [--mtp]        Qwen 4: guess the token after the next with the model's own prediction block (GPU; faster)\n"
+                "                [--mtp | --no-mtp]  Qwen 4: guess the token after the next with the model's own prediction block (GPU; faster).\n"
+                "                               Default: on where the context still fits beside the block (0.55 GiB)\n"
                 "                [--near X]     report tokens whose two largest logits are closer than X\n");
         return 2;
     }
@@ -60,7 +61,7 @@ int cmd_run(int argc, char **argv) {
     bool chat = false, kv8 = false, ctx_max = false;
     double reserve_gib = 0.25;
     int batch = 0, lookup_n = 0;
-    bool mtp = false;   // guesses from the model's own multi-token-prediction block (Qwen 4)
+    int mtp = GpuModel::k_mtp_auto;   // guesses from the model's own multi-token-prediction block (Qwen 4): where the memory allows, unless told
     SamplerParams sp;
     sp.temperature = 0;
     for (int i = 1; i < argc; i++) {
@@ -96,7 +97,8 @@ int cmd_run(int argc, char **argv) {
         else if (a == "--load-state") load_path = next();
         else if (a == "--lookup") lookup_n = atoi(next());
         else if (a == "--near") near = (float)atof(next());   // report tokens whose two largest logits are closer than this
-        else if (a == "--mtp") mtp = true;
+        else if (a == "--mtp") mtp = GpuModel::k_mtp_on;
+        else if (a == "--no-mtp") mtp = GpuModel::k_mtp_off;
         else throw std::runtime_error("unknown option " + a);
     }
     if ((!save_path.empty() || !load_path.empty()) && device == "cpu") throw std::runtime_error("saved contexts need the GPU path");
@@ -154,7 +156,8 @@ int cmd_run(int argc, char **argv) {
         dev = std::make_unique<Device>(device == "gpu" ? "" : device);
         fprintf(stderr, "[%s] loading %s ...\n", dev->caps().name.c_str(), desc.name.c_str());
         gpu = make_engine(*dev, g, ctx_max ? 0 : n_ctx, kv8, reserve_gib, batch, true, mtp);
-        if (mtp && !gpu->has_draft()) fprintf(stderr, "[--mtp: this model has no multi-token-prediction block]\n");
+        if (mtp == GpuModel::k_mtp_on && !gpu->has_draft()) fprintf(stderr, "[--mtp: this model has no multi-token-prediction block]\n");
+        if (!gpu->draft_note().empty()) fprintf(stderr, "[%s]\n", gpu->draft_note().c_str());
         if (dev->caps().coop_matrix)
             fprintf(stderr, "[matrix instructions verified for: %s]\n", gpu->wmma_report().empty() ? "(disabled)" : gpu->wmma_report().c_str());
         if ((int)ids.size() >= gpu->n_ctx())
@@ -219,7 +222,7 @@ int cmd_run(int argc, char **argv) {
     }
     // The same with the model's own guess, where lookup has none: the prediction block's first
     // choice for the token after the one just sampled, checked together with it.
-    const bool drafting = mtp && gpu && gpu->has_draft() && gpu->guess_max() > 1;
+    const bool drafting = gpu && gpu->has_draft() && gpu->guess_max() > 1;
     int n_drafts = 0, n_drafts_right = 0;
     int run_len = 4;   // tokens per guess: 4, then twice as many after every guess that held, up to what the engine takes
     // --near: where a text can go another way. A pass of several tokens rounds differently from a
@@ -461,7 +464,8 @@ int cmd_serve(int argc, char **argv) {
                         "                  [--temp T] [--top-k K] [--top-p P] [--client-sampling]\n"
                         "                  [--conversations N] [--checkpoints N] [--prompt-cache DIR] [--log-prompts] [--dump-requests DIR]\n"
                         "                  [--lookup N]   guess the next tokens where the last N repeat something in the context (default 4, 0: off)\n"
-                        "                  [--mtp]        Qwen 4: where lookup has no guess, the model's own prediction block gives one (faster)\n");
+                        "                  [--mtp | --no-mtp]  Qwen 4: where lookup has no guess, the model's own prediction block gives one (faster).\n"
+                        "                                 Default: on where at least 40,960 tokens of context are left beside the block\n");
         return 2;
     }
     ServerOptions so;
@@ -469,7 +473,7 @@ int cmd_serve(int argc, char **argv) {
     so.sampling.top_k = 20;
     so.sampling.top_p = 0.95f;
     std::string device;
-    int n_ctx = 0, batch = 0;
+    int n_ctx = 0, batch = 0, mtp = GpuModel::k_mtp_auto;
     bool kv8 = false;
     double reserve_gib = 0.25;
     for (int i = 1; i < argc; i++) {
@@ -508,7 +512,8 @@ int cmd_serve(int argc, char **argv) {
         else if (a == "--prompt-cache") so.cache.store_dir = next();
         else if (a == "--prompt-cache-min") so.cache.store_min_tokens = std::max(1, atoi(next()));
         else if (a == "--lookup") so.lookup = std::max(0, atoi(next()));
-        else if (a == "--mtp") so.mtp = true;
+        else if (a == "--mtp") mtp = GpuModel::k_mtp_on;
+        else if (a == "--no-mtp") mtp = GpuModel::k_mtp_off;
         else throw std::runtime_error("unknown option " + a);
     }
     GGUF g;
@@ -525,13 +530,14 @@ int cmd_serve(int argc, char **argv) {
     }
     Device dev(device);
     fprintf(stderr, "[%s] loading %s ...\n", dev.caps().name.c_str(), model_name.c_str());
-    std::unique_ptr<GpuModel> engine = make_engine(dev, g, n_ctx, kv8, reserve_gib, batch, true, so.mtp);
+    std::unique_ptr<GpuModel> engine = make_engine(dev, g, n_ctx, kv8, reserve_gib, batch, true, mtp);
     so.mtp = engine->has_draft();
     GpuModel &gpu = *engine;
     if (dev.caps().coop_matrix)
         fprintf(stderr, "[matrix instructions verified for: %s]\n", gpu.wmma_report().empty() ? "(disabled)" : gpu.wmma_report().c_str());
     fprintf(stderr, "[%s] weights %.2f GiB, context %d tokens in %d pages (%s cache, %.2f GiB)\n", dev.caps().name.c_str(), gpu.weight_bytes() / 1073741824.0,
             gpu.n_ctx(), gpu.pages_total(), kv8 ? "8-bit" : "half-precision", gpu.state_bytes() / 1073741824.0);
+    if (!gpu.draft_note().empty()) fprintf(stderr, "[%s]\n", gpu.draft_note().c_str());
     fprintf(stderr, "[chat format: %s]\n", tmpl.describe().c_str());
     if (gpu.has_recurrent_state())
         fprintf(
