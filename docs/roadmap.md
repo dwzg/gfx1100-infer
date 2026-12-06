@@ -40,19 +40,19 @@ What is open, roughly in the order it would be taken up.
      tokens; [item 27](lab-notes.md#item-27)). Only fewer reads would help: the table on the
      card fits beside the 2-bit file only.
    - Not measured: the quantisations other than `UD-Q4_K_S`, `UD-IQ3_S` and `UD-IQ2_XXS` (`gfxi plan` only), the model behind `gfxi serve` with Claude Code.
-   - A context partly in system memory ([item 35](lab-notes.md#item-35)): a conversation the
-     server returns to finds its pages where they were moved, and nothing brings them back
-     to the card; which pages stay could follow what was attended to, if the choices came
-     to the host (keeping the first pages helped one text's generation by 6% and cost its
-     prompt 3%); the prediction block is left out, though with it a reply 249,410 tokens
-     deep came at 142 tok/s instead of 128 (the prompt took 239 s instead of 173); the
-     scores of a prompt batch (1,536 bytes per position) are allocated for the whole
-     context, though dense attention is used up to three budgets only; the 8-bit cache at
-     depth is unverified for this model.
-   - Very deep ([item 36](lab-notes.md#item-36)): 245,760 tokens in, the choice of blocks is
-     72 us a layer (24 at 28,672), most of it additions into shared memory, one per score
-     and pass; the indexer's scores are 55 us a layer. Beyond 524,288 positions the choice
-     is the old kernel's.
+   - A context partly in system memory ([item 35](lab-notes.md#item-35)): which pages stay
+     on the card could follow what was attended to, if the choices came to the host (keeping
+     the first pages helped one text's generation by 6% and cost its prompt 3%); the
+     prediction block is left out, though with it a reply 249,410 tokens deep came at 142
+     tok/s instead of 128 (the prompt took 239 s instead of 173); the scores of a prompt
+     batch (1,536 bytes per position) are allocated for the whole context, though dense
+     attention is used up to three budgets only, and their row stride is the key planes'.
+   - Very deep ([item 38](lab-notes.md#item-38)): what a token 245,760 deep costs more than
+     one 28,672 deep is now the indexer's scores, 49 us a layer for 61,440 block keys, 31 MB
+     read per layer and token; keys of fewer bytes would be a change of accuracy to measure.
+   - Weights of zero on the matrix instructions ([item 37](lab-notes.md#item-37)): Inkling's
+     ring layers give the places a query does not count a weight of zero, and what those
+     places hold was not examined; `gfxi test-context --history` does not run for Inkling.
    - `gfxi test-context` on the real 4-bit file fails where its two ways of splitting a prompt
      choose differently at a near-tie ([verification](verification.md)); it would have to follow
      the experts as `compare --follow` does to tell that from a wrong cache.

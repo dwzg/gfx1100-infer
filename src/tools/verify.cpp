@@ -489,13 +489,16 @@ static int test_context_inkling(const GGUF &g, const std::string &device, bool k
 // crowd out each other, each checked against processing the same prompt from scratch.
 int cmd_test_context(int argc, char **argv) {
     if (argc < 1) {
-        fprintf(stderr, "usage: gfxi test-context <model.gguf> [--device name] [--kv8] [--ctx N] [--tol T] [--top K]\n"
-                        "  --top K: the engine sends the K blocks of logits a sampler reads; all the logits are then fetched when asked for\n");
+        fprintf(stderr, "usage: gfxi test-context <model.gguf> [--device name] [--kv8] [--ctx N] [--tol T] [--top K] [--batch N] [--history]\n"
+                        "  --top K: the engine sends the K blocks of logits a sampler reads; all the logits are then fetched when asked for\n"
+                        "  --batch N: the engine's batch (default 8; from 17 on, prompts take the matrix instructions where the device has them)\n"
+                        "  --history: only the last check, that a conversation's logits do not depend on what the cache held before, with a batch of 19\n");
         return 2;
     }
     std::string device;
     bool kv8 = false;
-    int n_ctx = 1024, top_k = 0;
+    int n_ctx = 1024, top_k = 0, batch = 0;
+    bool history = false;
     double tol = 2e-3;
     for (int i = 1; i < argc; i++) {
         std::string a = argv[i];
@@ -508,8 +511,11 @@ int cmd_test_context(int argc, char **argv) {
         else if (a == "--ctx") n_ctx = atoi(next());
         else if (a == "--tol") tol = atof(next());
         else if (a == "--top") top_k = atoi(next());
+        else if (a == "--batch") batch = atoi(next());
+        else if (a == "--history") history = true;
         else throw std::runtime_error("unknown option " + a);
     }
+    if (batch <= 0) batch = history ? 19 : 8;
     GGUF g;
     g.open(argv[0]);
     if (is_inkling(g)) return test_context_inkling(g, device, kv8, tol);
@@ -524,8 +530,8 @@ int cmd_test_context(int argc, char **argv) {
     Device dev(device);
     setenv("GFX_PAGE", "64", 0);   // small pages, so that this short test crosses many of them
     auto make = [&] {
-        return qwen4 ? std::make_unique<GpuModel>(dev, g, qdesc, n_ctx, kv8, 256ull << 20, 8)
-                     : std::make_unique<GpuModel>(dev, g, desc, n_ctx, false, kv8, 256ull << 20, 8);
+        return qwen4 ? std::make_unique<GpuModel>(dev, g, qdesc, n_ctx, kv8, 256ull << 20, batch)
+                     : std::make_unique<GpuModel>(dev, g, desc, n_ctx, false, kv8, 256ull << 20, batch);
     };
     // One engine (two copies of a large model's weights would not fit some machines): first every
     // prompt from scratch, then the same prompts through the conversation cache.
@@ -588,6 +594,7 @@ int cmd_test_context(int argc, char **argv) {
         {"second conversation after being crowded out", b1, 0, 1, rec ? sys_end : shared, {}},
     };
     auto top = [](const std::vector<float> &l) { return (int32_t)(std::max_element(l.begin(), l.end()) - l.begin()); };
+    if (history) checks.clear();
     for (Check &c : checks) {
         gpu.reset();
         c.want.push_back(gpu.eval(c.prompt.data(), (int)c.prompt.size()));
@@ -632,6 +639,37 @@ int cmd_test_context(int argc, char **argv) {
         printf("  %-52s %4zu tokens, %4d reused, %4d processed, error %.1e  %s   [%s, %d checkpoints]\n", c.what, c.prompt.size(), r.reused, r.evaluated, worst,
                ok ? "ok" : "FAILED", cc.summary().c_str(), cc.checkpoints());
         fflush(stdout);
+        failed += !ok;
+    }
+    // What a conversation computes may not depend on what the cache held before it: a long
+    // conversation in a cache of zeros, and in one whose every page holds another's rows; its
+    // logits bit for bit. With --history the batch is 19, so that the prompt takes the matrix
+    // instructions and its batches end between two multiples of 16 positions: the batched value
+    // sums run to the next one, multiplying what is there by weights of zero, and on this card
+    // the sign of that shows in a sum's last bit. Half precision rounds it away all but once in
+    // some thousand sums, so it takes the fifty batch ends of this prompt to see it (lab notes,
+    // item 37).
+    {
+        const std::vector<int32_t> brief = cat(sys, enc("<|im_start|>user\nHello.<|im_end|>\n<|im_start|>assistant\n"));
+        std::vector<int32_t> other = sys, probe = a_long;
+        while ((int)other.size() < n_ctx - 90) other = cat(other, enc("Seven silver swans swam silently across the cold lake before the storm arrived. "));
+        while (probe.size() % 4 == 0) probe.pop_back();
+        std::vector<std::vector<float>> got;
+        int reused[2] = {0, 0};
+        for (int v = 0; v < 2; v++) {
+            cc.clear();
+            if (v) {
+                cc.prepare(other, {sys_end});
+                cc.clear();
+            } else gpu.skip_to(0);   // (zeroes the caches)
+            cc.prepare(brief, {sys_end});
+            reused[v] = cc.prepare(probe, {sys_end}).reused;
+            got.push_back(cc.logits());
+        }
+        const bool same = got[0].size() == got[1].size() && !memcmp(got[0].data(), got[1].data(), got[0].size() * sizeof(float));
+        const bool ok = same && reused[0] == reused[1] && reused[0] >= sys_end;
+        printf("  %-52s %4zu tokens, %4d reused, the logits %s  %s\n", "a conversation in an empty cache and in a used one", probe.size(), reused[0],
+               same ? "the same bits" : "differ", ok ? "ok" : "FAILED");
         failed += !ok;
     }
     printf("%s\n", failed ? "FAIL" : "PASS");
@@ -1385,4 +1423,185 @@ int cmd_test_matvec(int argc, char **argv) {
         } else printf("     %-7s matrix instructions          skipped: the device does not have them\n", ti->name);
     }
     return failed ? 1 : 0;
+}
+
+// Qwen 4's choice of attention blocks (q4_idx_take with its three workgroup sizes, q4_idx_far
+// with 2, 4 and 8 words of blocks a lane; the bitmap and the list of positions) on scores made
+// for it, against the host: the n_top largest, of equal ones the lowest blocks first. Scores
+// that all differ, scores of a few values (ties across the boundary), equal scores; from just
+// more blocks than are taken to 262,144, with the sizes either side of where the engine
+// changes kernels. No model needed. --time: microseconds per dispatch, each waited for.
+int cmd_test_take(int argc, char **argv) {
+    std::string device;
+    bool timing = false;
+    uint32_t only = 0;
+    for (int i = 0; i < argc; i++) {
+        std::string a = argv[i];
+        if (a == "--device" && i + 1 < argc) device = argv[++i];
+        else if (a == "--time") timing = true;
+        else if (a == "--blocks" && i + 1 < argc) only = (uint32_t)atoi(argv[++i]);
+        else {
+            fprintf(stderr, "usage: gfxi test-take [--device name] [--time] [--blocks N]\n");
+            return 2;
+        }
+    }
+    Device dev(device);
+    const uint32_t kp = 4, n_top = 512, cap = 262144, ucap = (n_top * kp + kp + 1 + 63) / 64 * 64, pad = 0xFFFFFFFFu;
+    struct {
+        uint32_t heads, d, kp, n_top, rope_dim, page_shift, scr_stride, sel_stride;
+        float eps, scale;
+        uint32_t ucap;
+    } ps{4, 128, kp, n_top, 64, 10, cap, 1 + cap / 32, 1e-6f, 1.0f, ucap};
+    Buffer ctl = dev.alloc_host(64), scr = dev.alloc(4ull * cap), sel = dev.alloc(4ull * ps.sel_stride), list = dev.alloc(4ull * ucap), cnt = dev.alloc(64);
+    std::mt19937 rng(7);
+    std::normal_distribution<float> gauss(0.0f, 1.0f);
+    std::vector<uint32_t> sizes = {513,   700,   7168,  8193,   20000,  32767,  32768,  32769,  40000, 61440,
+                                   65535, 65536, 65537, 100000, 131071, 131072, 131073, 200000, 262144};
+    if (only) sizes = {only};
+    int failed = 0;
+    for (uint32_t n_vis : sizes)
+        for (int kind = 0; kind < 3; kind++) {
+            // the scores: not negative, compared by their bits
+            std::vector<float> v(n_vis);
+            for (float &x : v) x = kind == 2 ? 3.25f : kind == 1 ? (float)(rng() % 7) * 0.5f : std::fabs(gauss(rng)) * 6.0f + (rng() % 5 == 0 ? 0.0f : 9.0f);
+            if (kind == 1 && n_vis > 2000)   // few of the largest value, so that the boundary falls among equal ones lower down
+                for (uint32_t i = 0; i < n_vis; i++)
+                    if (v[i] == 3.0f && rng() % 50 != 0) v[i] = 2.5f;
+            dev.upload(scr, v.data(), 4ull * n_vis);
+            const uint32_t pos = n_vis * kp + 2;
+            *(uint32_t *)ctl.mapped = pos;
+            std::vector<uint32_t> order(n_vis);
+            for (uint32_t i = 0; i < n_vis; i++) order[i] = i;
+            std::stable_sort(order.begin(), order.end(), [&](uint32_t a, uint32_t b) { return v[a] > v[b]; });
+            const uint32_t nw = (n_vis + 31) / 32;
+            std::vector<uint32_t> want_sel(1 + nw, 0), want_list;
+            want_sel[0] = n_vis;
+            for (uint32_t i = 0; i < n_top; i++) want_sel[1 + order[i] / 32] |= 1u << (order[i] % 32);
+            for (uint32_t b = 0; b < n_vis; b++)
+                if ((want_sel[1 + b / 32] >> (b % 32)) & 1)
+                    for (uint32_t m = 0; m < kp; m++) want_list.push_back(b * kp + m);
+            for (uint32_t p = n_vis * kp; p <= pos; p++) want_list.push_back(p);
+            const uint32_t want_n = (uint32_t)want_list.size();
+            while (want_list.size() % 32) want_list.push_back(pad);
+            // q4_idx_take: one word a lane; q4_idx_far (far: 1): 2, 4 and 8, from n_top full lanes on
+            for (int far = 0; far < 2; far++)
+                for (uint32_t words : {1u, 2u, 4u, 8u}) {
+                    if (n_vis > 32768 * words || (far ? words == 1 || n_vis < n_top * 32 * words : words > 1)) continue;
+                    for (uint32_t lanes : {256u, 512u, 1024u}) {
+                        if (((words > 1 || far) && lanes != 1024) || nw > lanes * words || (lanes < 1024 && nw * 2 <= lanes)) continue;
+                        for (int with_list = 0; with_list < 2; with_list++) {
+                            const std::string kernel =
+                                std::string(far ? "q4_idx_far" : "q4_idx_take") + (words == 1 ? "" : std::to_string(words)) + (with_list ? "_l" : "");
+                            const Pipeline *pl = dev.pipeline(kernel, far ? std::vector<uint32_t>{} : std::vector<uint32_t>{lanes});
+                            std::vector<Binding> bind = {R(ctl), R(scr), W(sel)};
+                            if (with_list) {
+                                bind.push_back(W(list));
+                                bind.push_back(W(cnt));
+                            }
+                            dev.fill_zero(sel);
+                            dev.fill_zero(list);
+                            Program p(dev);
+                            p.dispatch(pl, bind, &ps, sizeof ps, 1);
+                            p.finish();
+                            p.run();
+                            std::vector<uint32_t> got_sel(1 + nw), got_list(want_list.size());
+                            uint32_t got_n = 0;
+                            dev.download(sel, got_sel.data(), 4ull * got_sel.size());
+                            bool ok = got_sel == want_sel;
+                            if (with_list) {
+                                dev.download(list, got_list.data(), 4ull * got_list.size());
+                                dev.download(cnt, &got_n, 4);
+                                ok = ok && got_n == want_n && got_list == want_list;
+                            }
+                            double us = 0;
+                            if (timing) {
+                                const int reps = 200;
+                                Program t(dev);
+                                for (int i = 0; i < reps; i++) t.dispatch(pl, bind, &ps, sizeof ps, 1);
+                                t.finish();
+                                auto t0 = std::chrono::steady_clock::now();
+                                while (seconds_since(t0) < 0.2) t.run();
+                                t0 = std::chrono::steady_clock::now();
+                                int n = 0;
+                                do {
+                                    t.run();
+                                    n++;
+                                } while (seconds_since(t0) < 0.3);
+                                us = seconds_since(t0) / n / reps * 1e6;
+                            }
+                            failed += !ok;
+                            if (!ok || timing || only)
+                                printf("%s %6u blocks, %s, %-16s %4u lanes%s\n", ok ? "ok  " : "FAIL", n_vis,
+                                       kind == 0   ? "scores that differ"
+                                       : kind == 1 ? "few values        "
+                                                   : "equal scores      ",
+                                       kernel.c_str(), lanes, timing ? (": " + std::to_string(us).substr(0, 5) + " us").c_str() : "");
+                        }
+                    }
+                }
+        }
+    printf("%s: the choice of blocks against the host, %zu sizes from %u to %u blocks, three kinds of scores, every kernel that holds them\n",
+           failed ? "FAIL" : "PASS", sizes.size(), sizes.front(), sizes.back());
+    return failed ? 1 : 0;
+}
+
+// The card's matrix instruction and weights of zero. Batched attention multiplies a tile of 16
+// positions' values by a tile of weights, of which those of positions a query does not see are
+// zero. A sum should not depend on what a zero is multiplied by; on the RX 7900 XTX it does, in
+// its last bit, and by the sign alone (lab notes, item 37). One product of 16x16 tiles, three
+// columns of weights zero, and the values under them changed: zeros, the same values a thousand
+// times larger, the same values negated, negative zeros. Reports; nothing to pass.
+int cmd_test_wmma_zero(int argc, char **argv) {
+    std::string device;
+    int from = 13;   // the weights of positions from..15 are zero
+    for (int i = 0; i < argc; i++)
+        if (!strcmp(argv[i], "--device") && i + 1 < argc) device = argv[++i];
+        else if (!strcmp(argv[i], "--from") && i + 1 < argc) from = std::clamp(atoi(argv[++i]), 1, 15);
+    Device dev(device);
+    if (!dev.caps().coop_matrix) {
+        printf("skipped: the device has no matrix instructions\n");
+        return 0;
+    }
+    std::mt19937 r(1);
+    auto rnd = [&]() { return ((int)(r() % 65536) - 32768) / 32768.0f; };
+    // wmma_peak.comp: A (weights: query, position) row-major, then two tiles B (values: position, dimension) column-major
+    std::vector<uint16_t> h(768, 0);
+    float under[16][16];
+    for (int i = 0; i < 16; i++)
+        for (int k = 0; k < from; k++) h[i * 16 + k] = fp32_to_fp16(rnd());
+    for (int j = 0; j < 16; j++)
+        for (int k = 0; k < 16; k++) {
+            const float v = rnd();
+            h[256 + j * 16 + k] = fp32_to_fp16(v);
+            under[j][k] = v;
+        }
+    Buffer bh = dev.alloc(768 * 2), y = dev.alloc(256 * 4);
+    const char *what[5] = {"as they are", "zeros", "a thousand times larger", "negated", "negative zeros"};
+    float out[5][256];
+    for (int v = 0; v < 5; v++) {
+        for (int j = 0; j < 16; j++)
+            for (int k = from; k < 16; k++) {
+                const float u = under[j][k];
+                h[256 + j * 16 + k] = v == 4 ? (uint16_t)0x8000 : fp32_to_fp16(v == 0 ? u : v == 1 ? 0.0f : v == 2 ? 1000.0f * u : -u);
+            }
+        dev.upload(bh, h.data(), 768 * 2);
+        struct {
+            uint32_t iters, n_acc;
+        } pk{1, 2};
+        Program p(dev);
+        p.dispatch(dev.pipeline("wmma_peak", {}, 32), {R(bh), W(y)}, &pk, sizeof pk, 1);
+        p.finish();
+        p.run();
+        dev.download(y, out[v], 256 * 4);
+        if (!v) continue;
+        int nd = 0;
+        float worst = 0;
+        for (int i = 0; i < 256; i++) {
+            nd += memcmp(&out[0][i], &out[v][i], 4) != 0;
+            worst = std::max(worst, std::fabs(out[0][i] - out[v][i]) / std::max(1e-30f, std::fabs(out[0][i])));
+        }
+        printf("the values under the weights of zero %-24s %3d of 256 sums differ, by at most %.1e of their size\n", (std::string(what[v]) + ":").c_str(), nd,
+               worst);
+    }
+    return 0;
 }

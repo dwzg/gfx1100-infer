@@ -672,8 +672,18 @@ void GpuModel::ink_attention(InkPass &ctx) {
 
     // A batch's position-bias tables are a kernel of their own (ink_table.comp).
     const bool table_apart = N > 1 && nr == 16 && !env(Env::INK_TABLE_OLD);
-    PcPrep pp{hd,          nh,     nkv,     nr, (l.window ? 2u : 1u) | (table_apart ? 4u : 0u), D.qk_clip, D.rel_clip, D.norm_eps, l.window ? k.ring : stride_,
-              page_shift_, k.ring, l.extent};
+    PcPrep pp{hd,
+              nh,
+              nkv,
+              nr,
+              (l.window ? 2u : 1u) | (table_apart ? 4u : 0u) | (!l.window && full_w && !env(Env::NO_ZERO_AHEAD) ? 8u : 0u),
+              D.qk_clip,
+              D.rel_clip,
+              D.norm_eps,
+              l.window ? k.ring : stride_,
+              page_shift_,
+              k.ring,
+              l.extent};
     p.dispatch(p_prep,
                {R(k.qraw), R(k.kcv), R(k.vcv), R(k.rraw), R(l.q_clip), R(l.rel_clip), R(ctl_), W(k.q), W(table_apart ? dummy_ : k.table), W(sl.kc), W(sl.vc),
                 R(pt_), R(l.rel_bias), R(k.sink), W(table_apart ? k.relv : dummy_)},

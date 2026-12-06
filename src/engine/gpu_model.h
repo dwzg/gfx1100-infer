@@ -291,6 +291,8 @@ class GpuModel {
     void init_context(uint64_t reserve_bytes, uint64_t fixed, int n_caches, uint64_t extra_per_pos = 0, uint64_t movable = 0, bool may_tier = false);
     Buffer alloc_rows(uint64_t row_bytes, bool movable);   // a cache of n_ctx rows, the card's pages first
     uint32_t free_page(size_t first_new);
+    void move_page(uint32_t from, uint32_t to);   // a page's contents and every sequence's use of it, to a page nobody uses
+    void pages_to_card();   // the selected sequence's newest pages, where part of the context is in system memory
     uint64_t first_use_bytes() const;
     // The largest context for `freeb` bytes of free card memory (0: none).
     uint64_t context_fit(uint64_t freeb, uint64_t reserve_bytes, uint64_t fixed, int n_caches, uint64_t extra_per_pos) const;
@@ -460,10 +462,10 @@ class GpuModel {
     bool wmma_emu_ = false;   // testing: run that path with the matrix calls emulated
     std::vector<uint32_t> wmma_ok_;   // tensor types whose kernel passed the on-device check
     std::string wmma_report_;
-    std::map<int, std::unique_ptr<Program>> programs_;   // by number of tokens (plus k_all_logits for the variant with every token's logits)
+    std::map<int64_t, std::unique_ptr<Program>> programs_;   // by number of tokens (plus k_all_logits for the variant with every token's logits)
     static constexpr int k_top = 1 << 16, k_wide = 1 << 17, k_dense = 1 << 18, k_no_logits = 1 << 19, k_all_logits = 1 << 20, k_far = 1 << 21,
-                         k_attn_subs = 1 << 23,
-                         k_guess_max = 16;   // k_attn_subs: times the number of attention sub-batches
+                         k_attn_subs = 1 << 24,
+                         k_guess_max = 16;   // k_far: times q4_far's 0 to 4; k_attn_subs: times the number of attention sub-batches
     std::vector<float> logits_;
     uint64_t weight_bytes_ = 0, state_bytes_ = 0;
     uint64_t cache_bytes_ = 0;   // the paged caches, all layers

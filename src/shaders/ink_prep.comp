@@ -95,6 +95,13 @@ void main() {
     quantise8(vv);
     if (has_kv && (d & 3u) == 0u) vc[vrow + (d >> 2)] = packed4(d);
     if (has_kv && (d & 63u) == 0u) vc[vrow + pc.hd / 4u + (d >> 6)] = packHalf2x16(vec2(block_scale(d >> 5), block_scale((d >> 5) + 1u)));
+    // flags 8 (as in attn_prep.comp): the value rows from the batch's end to the next multiple
+    // of 16 positions, which the matrix instructions multiply by weights of zero, as zeros
+    if (has_kv && (pc.flags & 8u) != 0u && tk + 1u == gl_NumWorkGroups.y)
+        for (uint a = 1u; ((lpos + a) & 15u) != 0u; a++) {
+            if ((d & 3u) == 0u) vc[vrow + a * pc.nkv * pk + (d >> 2)] = 0u;
+            if ((d & 63u) == 0u) vc[vrow + a * pc.nkv * pk + pc.hd / 4u + (d >> 6)] = 0u;
+        }
 #else
     uint pk = pc.hd / 2u;
     sv[d] = kv; red[d] = vv;
@@ -102,6 +109,8 @@ void main() {
     if (has_kv && (d & 1u) == 0u) {
         kc[(g * pk + (d >> 1)) * pc.stride + pos] = packHalf2x16(vec2(sv[d], sv[d + 1u]));
         vc[pos * pc.nkv * pk + g * pk + (d >> 1)] = packHalf2x16(vec2(red[d], red[d + 1u]));
+        if ((pc.flags & 8u) != 0u && tk + 1u == gl_NumWorkGroups.y)   // (flags 8: as in attn_prep.comp)
+            for (uint a = 1u; ((lpos + a) & 15u) != 0u; a++) vc[(pos + a) * pc.nkv * pk + g * pk + (d >> 1)] = 0u;
     }
 #endif
 }

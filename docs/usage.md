@@ -166,9 +166,11 @@ positions can be in system memory, where the card reads them over the bus
 ([lab notes, item 35](lab-notes.md#item-35)). The engine keeps as many of the newest
 positions on the card as fit and says how many: beside `UD-Q4_K_S` 57,344 of 262,144
 (90,112 with `--kv8`), the other 204,800 in 4.9 GiB of system memory. A conversation within
-the card's part runs as before; 245,760 tokens deep generation is 130 tok/s (143 with
-`--kv8`) and prompts average 1,770 tok/s over the whole text (2,140), where the 2-bit file,
-which holds all of it on the card, gives 173 and 2,740. The prediction block is left out of
+the card's part runs as before; 245,760 tokens deep generation is 137 tok/s (152 with
+`--kv8`) and prompts average 1,770 tok/s over the whole text (2,150), where the 2-bit file,
+which holds all of it on the card, gives 187 and 2,750. With several conversations in
+such a context, the one the server returns to gets its newest pages back onto the card
+([item 38](lab-notes.md#item-38)). The prediction block is left out of
 such a context (`--mtp` loads it: 24,576 positions on the card). `--ctx max` and the
 server's default never do this: they size the context to the card. `GFX_NO_TIER=1` makes a
 context that does not fit an error again.

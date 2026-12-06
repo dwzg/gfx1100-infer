@@ -88,7 +88,62 @@ int GpuModel::seq_fork(int src, int n) {
 void GpuModel::seq_select(int id) {
     if (!seqs_.at(id).live) throw std::runtime_error("internal: selecting a sequence that does not exist");
     active_ = id;
+    if (card_pages_ < page_ref_.size() && !env(Env::TIER_NO_RETURN)) pages_to_card();
     write_page_table();
+}
+
+void GpuModel::move_page(uint32_t from, uint32_t to) {
+    copy_page(from, to);
+    for (Seq &q : seqs_)
+        for (uint32_t &pg : q.pages)
+            if (pg == from) pg = to;
+    page_ref_[to] = page_ref_[from];
+    page_ref_[from] = 0;
+}
+
+// A context partly in system memory, and a conversation that is returned to: while another
+// one grew, its pages left the card (free_page takes those first). Its newest pages come back,
+// as many as the card holds, each in exchange for a card page of another conversation or for
+// one of its own older ones. A page is 26 MiB over the bus, about a millisecond; an exchange
+// needs a page nobody uses to pass through, so a context without one stays as it is.
+void GpuModel::pages_to_card() {
+    Seq &s = seqs_[active_];
+    std::vector<char> mine(page_ref_.size(), 0);
+    for (uint32_t pg : s.pages) mine[pg] = 1;
+    size_t keep = 0;
+    if (const char *e = env(Env::TIER_KEEP)) keep = std::min<size_t>((size_t)std::max(0, atoi(e)), card_pages_);
+    const size_t n = s.pages.size(), newest = card_pages_ - std::min<size_t>(keep, n);   // the first `keep` stay where they are
+    const size_t first = n > newest ? n - newest : 0;
+    size_t older = keep;   // the next of its own older pages to look at
+    for (size_t pi = n; pi-- > first;) {
+        const uint32_t pg = s.pages[pi];
+        if (pg < card_pages_) continue;
+        int64_t c = -1;
+        for (size_t i = free_pages_.size(); i-- > 0 && c < 0;)
+            if (free_pages_[i] < card_pages_) {
+                c = free_pages_[i];
+                free_pages_.erase(free_pages_.begin() + (long)i);
+            }
+        if (c < 0) {
+            if (free_pages_.empty()) break;
+            int64_t v = -1;
+            for (uint32_t q = 0; q < card_pages_ && v < 0; q++)
+                if (page_ref_[q] > 0 && !mine[q]) v = q;
+            for (; older < first && v < 0; older++)
+                if (s.pages[older] < card_pages_) v = s.pages[older];
+            if (v < 0) break;
+            const uint32_t t = free_pages_.back();   // (in system memory: no card page is free)
+            free_pages_.pop_back();
+            move_page((uint32_t)v, t);
+            if (mine[v]) mine[t] = 1;
+            mine[v] = 0;
+            c = v;
+        }
+        move_page(pg, (uint32_t)c);
+        mine[c] = 1;
+        mine[pg] = 0;
+        free_pages_.push_back(pg);
+    }
 }
 
 void GpuModel::seq_truncate(int n) {
@@ -159,12 +214,7 @@ uint32_t GpuModel::free_page(size_t first_new) {
     for (size_t pi = keep; pi < std::min(first_new, s.pages.size()) && victim < 0; pi++)
         if (s.pages[pi] < card_pages_) victim = s.pages[pi];
     if (victim < 0) return h;
-    copy_page((uint32_t)victim, h);
-    for (Seq &q : seqs_)
-        for (uint32_t &pg : q.pages)
-            if (pg == (uint32_t)victim) pg = h;
-    page_ref_[h] = page_ref_[victim];
-    page_ref_[victim] = 0;
+    move_page((uint32_t)victim, h);
     write_page_table();
     return (uint32_t)victim;
 }

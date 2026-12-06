@@ -30,6 +30,12 @@ shared int sq[gl_WorkGroupSize.x];
 layout(push_constant) uniform PC { uint hd; uint nh; uint nkv; uint qw; uint rope_dim; uint flags; float eps; uint stride; uint page_shift; } pc;
 #include "key_cache.glsl"
 // flags: 1 = normalise q and k, 2 = q carries a gate, 4 = rotation pairs are (i, i + rope_dim/2)
+// flags 8 (a batch whose value sums run on the matrix instructions, attn_vsum_w.comp): those
+// multiply the value rows from the batch's end to the next multiple of 16 positions by weights
+// of zero, and on this card's matrix instruction the sign of what a zero is multiplied by shows
+// in the last bit of some sums (lab notes, item 37). The rows are whatever was there: after a
+// conversation that branched off another, or took over its pages, the other's. The last token's
+// workgroups write them as zeros.
 // Shared: the query's and the key's elements for the rotation's other half (sv, sk); the waves'
 // sums of squares (red, red2), and after those are read the key and the value for packing.
 shared float sv[gl_WorkGroupSize.x];
@@ -91,6 +97,11 @@ void main() {
     quantise8(vv);
     if (has_kv && (d & 3u) == 0u) vc[vrow + (d >> 2)] = packed4(d);
     if (has_kv && (d & 63u) == 0u) vc[vrow + pc.hd / 4u + (d >> 6)] = packHalf2x16(vec2(block_scale(d >> 5), block_scale((d >> 5) + 1u)));
+    if (has_kv && (pc.flags & 8u) != 0u && tk + 1u == gl_NumWorkGroups.y)
+        for (uint a = 1u; ((lpos + a) & 15u) != 0u; a++) {   // (the same page: a page is a multiple of 16 positions)
+            if ((d & 3u) == 0u) vc[vrow + a * pc.nkv * pk8 + (d >> 2)] = 0u;
+            if ((d & 63u) == 0u) vc[vrow + a * pc.nkv * pk8 + pc.hd / 4u + (d >> 6)] = 0u;
+        }
 #else
     uint pw = pc.hd / 2u;
     red[d] = kv; red2[d] = vv;
@@ -98,6 +109,8 @@ void main() {
     if (has_kv && (d & 1u) == 0u) {
         kc[KIX(g * pw + (d >> 1), pos)] = packHalf2x16(vec2(red[d], red[d + 1u]));
         vc[pos * pc.nkv * pw + g * pw + (d >> 1)] = packHalf2x16(vec2(red2[d], red2[d + 1u]));
+        if ((pc.flags & 8u) != 0u && tk + 1u == gl_NumWorkGroups.y)
+            for (uint a = 1u; ((lpos + a) & 15u) != 0u; a++) vc[(pos + a) * pc.nkv * pw + g * pw + (d >> 1)] = 0u;   // (the same page: a page is a multiple of 16 positions)
     }
 #endif
 }

@@ -46,12 +46,14 @@ namespace gfx {
     X(VSUM_REPEAT,       "testing",  "run the attention value sum this many times (measurement)") \
     X(PAGE,              "testing",  "tokens per page of the attention cache") \
     X(PAGE_REVERSE,      "testing",  "hand cache pages out from the top") \
-    X(Q4_TAKE_WORDS,     "fallback", "Qwen 4: the choice of blocks in registers with at most N words of blocks a lane (1, 2; default 4), q4_idx_pick beyond") \
-    X(Q4_TAKE_WIDE,      "testing",  "Qwen 4: the choice of blocks with N words of blocks a lane (2, 4) also where one would do") \
+    X(Q4_NO_FAR,         "fallback", "Qwen 4: the choice of blocks without q4_idx_far: in registers for queries that see up to 131,072 positions, q4_idx_pick beyond") \
+    X(Q4_FAR_WIDE,       "testing",  "Qwen 4: the choice of blocks by q4_idx_far with at least N words of blocks a lane (2, 4, 8), also where the registers would do") \
     X(KV_HOST,           "testing",  "the paged key and value caches in system memory, not on the card") \
     X(CARD_PAGES,        "testing",  "count only the first N cache pages as on the card: the others are treated as the part of a context in system memory") \
     X(TIER_CARD,         "testing",  "split the cache buffers of a context that was asked for even if it fits, with at most N positions on the card") \
     X(TIER_KEEP,         "tuning",   "a context partly in system memory: the first N pages of a sequence never leave the card (default 0)") \
+    X(NO_ZERO_AHEAD,     "fallback", "batches on the matrix instructions: the value rows from a batch's end to the next multiple of 16 positions are left as they are, not written as zeros") \
+    X(TIER_NO_RETURN,    "fallback", "a context partly in system memory: a conversation that is returned to keeps its pages where they are") \
     X(NO_TIER,           "fallback", "a context that does not fit on the card is an error, not put partly in system memory") \
     X(NO_VERIFY,         "testing",  "skip the check of uploaded weights and of the matrix-instruction kernels at start-up") \
     X(INK_NO_XW,         "fallback", "Inkling: expert products on the portable tile kernels") \

@@ -25,6 +25,8 @@ int cmd_compare(int argc, char **argv);
 int cmd_test_context(int argc, char **argv);
 int cmd_test_guess(int argc, char **argv);
 int cmd_test_top(int argc, char **argv);
+int cmd_test_take(int argc, char **argv);
+int cmd_test_wmma_zero(int argc, char **argv);
 int cmd_test_mtp(int argc, char **argv);
 int cmd_test_repeat(int argc, char **argv);
 int cmd_test_matvec(int argc, char **argv);

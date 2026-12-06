@@ -90,7 +90,7 @@ b13004, the first that loads the model.
 | Prompt of 30,000 tokens, average | 3,711 (batches of 512), 3,980 (1,024); a 30,663-token text 3,637 and 4,029 | 2,812 (its default, 2,048 with 512 at a time) |
 | Prompt, a batch 30,000 tokens deep | 4,017 | not measured |
 | Generation, rewriting a 70-line file with one name changed (1,200 tokens out, `gfxi run`) | 878 tok/s with lookup (639 before item 28, 816 before [item 32](lab-notes.md#item-32)), 184 without (the same text) | not measured |
-| A context of 262,144 (`--ctx 262144`: the caches of 57,344 positions on the card, the others in system memory, [item 35](lab-notes.md#item-35)), 245,760 tokens into a text: prompt average / generation | 1,770 / 129.6 (2,141 / 142.9 with `--kv8`); within the card's part as above | not measured |
+| A context of 262,144 (`--ctx 262144`: the caches of 57,344 positions on the card, the others in system memory, [item 35](lab-notes.md#item-35)), 245,760 tokens into a text: prompt average / generation | 1,770 / 136.5 (129.6 before [item 38](lab-notes.md#item-38); 2,150 / 151.9 with `--kv8`); within the card's part as above | not measured |
 | Generation with the model's own guesses (the default, [item 34](lab-notes.md#item-34); [item 29](lab-notes.md#item-29)), 400 tokens of code / prose / a rewrite | 244.0 / 227.4 / 250.7 (190 / 191 / 186 with `--no-mtp`; the same text for the first two) | 160.0 / 151.9 / 166.8 with `--spec-type draft-mtp` (126.5 without) |
 | Through `gfxi serve` at its default context, a 300-token reply: neither kind of guess / lookup / the block / both (the default) | 193 / 212 / 269 / 265 (with guesses 176 / 180 / 166 until the context left room for their buffers, [item 33](lab-notes.md#item-33)) | not measured |
 | `UD-IQ3_S` (16.4 GiB on the card; with `--kv8` its context is 282,624 tokens beside the prediction block) | | |
@@ -101,8 +101,8 @@ b13004, the first that loads the model.
 | Prompt, 512 benchmark tokens | 4,465 | 3,575 |
 | Prompt, the 5,476-token text, batches of 256 / 512 / 1,024 / 2,048 | 3,279 / 3,911 / 4,312 / 4,416 | not measured / 3,173 / 3,711 / 3,901 |
 | Prompt of 30,000 tokens, batches of 512 | 3,733 | not measured |
-| 245,760 tokens into a text (context of 262,144, all on the card): prompt average / generation | 2,738 / 173.3 (155.1 before [item 36](lab-notes.md#item-36)) | not measured |
-| 360,448 tokens into a text (context of 393,216): prompt average / generation | 2,333 / 154.6 (132.0 before item 36) | not measured |
+| 245,760 tokens into a text (context of 262,144, all on the card): prompt average / generation | 2,760 / 186.7 (155.1 before [item 36](lab-notes.md#item-36), 173.3 before [item 38](lab-notes.md#item-38)) | not measured |
+| 360,448 tokens into a text (context of 393,216): prompt average / generation | 2,354 / 173.5 (132.0 before item 36, 154.6 before item 38) | not measured |
 | The rewrite | 850 with lookup (584 before item 28), 203 without (the same text) | not measured |
 
 The rows without the word text feed both engines arbitrary tokens (`gfxi bench`,
@@ -138,9 +138,10 @@ What to know about these numbers:
   of a 30,000-token context ([item 26](lab-notes.md#item-26)). Deep in a text a token costs
   0.27 ms more than at the start ([item 31](lab-notes.md#item-31)), and a prompt batch 13%
   more (it was 2.0 ms and 72%). `GFX_Q4_NO_GATHER=1` scores every position and masks.
-  245,760 tokens deep a token costs 0.9 ms more than at 28,672 on the 2-bit file (5.77
-  against 4.88 ms): the indexer's scores over 61,440 block keys and the choice among them
-  ([item 36](lab-notes.md#item-36)).
+  245,760 tokens deep a token costs 0.5 ms more than at 28,672 on the 2-bit file (5.35
+  against 4.88 ms): the indexer's scores over 61,440 block keys. The choice among them,
+  which was as much again, keeps a bit per candidate and no longer shows
+  ([item 38](lab-notes.md#item-38)).
 
 ## Where the limits are
 

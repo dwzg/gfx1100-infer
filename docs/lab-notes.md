@@ -1744,7 +1744,8 @@ Two changes:
   for the dense start of a context: `GpuModel::q4_far`.
 - A lane can hold two or four words of blocks (`q4_idx_take2`, `q4_idx_take4`; the same
   source, 64 and 128 scores in registers), which covers 262,144 and 524,288 positions.
-  Beyond that `q4_idx_pick` is still what there is.
+  Beyond that `q4_idx_pick` is still what there is. ([Item 38](#item-38) replaced these two
+  kernels, and their switches, with one that keeps bits.)
 
 | Generation, `UD-IQ2_XXS` on the card | before | now |
 |---|---|---|
@@ -1769,6 +1770,161 @@ tokens and after one of 365,990 (four words a lane): the same bytes as with
 drivers: the logits after 9,733 tokens with the two-word kernel, the four-word one
 (`GFX_Q4_TAKE_WIDE`) and `q4_idx_pick`, in a batch and from the list a single token takes,
 the bits of the default.
+
+<a id="item-37"></a>
+
+## 37. A weight of zero is not neutral: an earlier conversation in a reply's last bit
+
+Testing [item 38](#item-38)'s page return with two conversations asked in turn, the second
+one's reply differed between a context on the card, a split one and a split one without the
+return, while the first one's was the same in all three. Where a page is must not change a
+bit. It was not the pages: with plain buffers the second reply already depended on what the
+*first conversation* had been (a short one before it, or a long one), on Qwen 4 and, as it
+turned out, on Qwen 3.8.
+
+The way down, each step a pair of server runs:
+
+- `GFX_NO_ATTN_WMMA=1` (batch attention on the portable kernels): the dependence is gone.
+- The second conversation branches off the first after the 13 tokens they share, in a copy
+  of the first one's page. Zeroing what the copy holds beyond the branch, one buffer at a
+  time: the keys and the indexer's rows change nothing, the **values** remove the
+  dependence. Of the values, three rows: positions 525 to 527, where the first batch of
+  the prompt ends at 525.
+- Those rows are read. `attn_vsum_w` multiplies tiles of 16 positions, so a batch's value
+  sums run to the next multiple of 16, and `attn_soft` writes the weights there as zeros.
+  Zero times anything adds nothing, in arithmetic.
+
+On this card's matrix instruction it adds something. `gfxi test-wmma-zero`: one product of
+16x16 tiles, the weights of the last three positions zero, and the values under them changed:
+
+| The values under the weights of zero | sums that differ, of 256 |
+|---|---|
+| zeros instead | 32 |
+| the same values, a thousand times larger | 0 |
+| the same values, negated | 58 |
+| negative zeros | 26 |
+
+by one unit in the last place of the single-precision sum (on Mesa's CPU driver, which
+computes the product with ordinary arithmetic: none in any row). It is the sign, not the size;
+and it is by groups of four positions: with the zeros starting at position 4, 8 or 12 of
+the tile nothing differs, at any other start a fifth to a quarter of the sums do when the
+values are negated, even with a single weight that is not zero (so the sum is not the
+exact product either). A group of four whose
+weights are all zero is neutral; one that mixes a weight with zeros takes the signs of what
+the zeros multiply into its rounding.
+
+In the engine that is: the last query of a batch, in the group of four positions its own
+position is in, when the batch does not end on a multiple of four; and the rows after it
+are whatever the page held. A fresh conversation in a fresh context finds zeros there. A
+conversation that branched off another, or took over another's pages
+([item 35](#item-35) recycles them all the time), finds the other's rows. The attention's
+output is rounded to half precision for the next product, which has 13 bits fewer and so
+absorbs a change in the last single-precision bit all but once in about 8,192 values: so most batch ends leave no
+trace at all, a short test passes bit for bit, and a prompt of some thousand tokens flips
+a value somewhere, after which a model that chooses experts at near-ties
+([item 20](#item-20)) writes another reply.
+
+**The fix** is where the rows are written: for a batch on the matrix instructions,
+`attn_prep` (and `ink_prep` for Inkling's layers that attend to everything) writes zeros
+into the value rows from the batch's end to the next multiple of 16. They belong to the
+conversation's own page and are overwritten when their positions come.
+`GFX_NO_ZERO_AHEAD=1` leaves them. Within a batch the same thing remains by design: a
+query's sums carry the signs of the values of the tokens after it in its group of four,
+which is one more way a result depends on how a prompt was cut into batches, and no way
+for it to depend on anything else.
+
+**Checked.** `gfxi test-context <model> --history`: a prompt of 955 tokens in batches of
+19 (fifty batch ends), in a cache of zeros and in one whose every page another
+conversation filled; the logits bit for bit. Qwen 3.8 and Qwen 4 (`UD-IQ2_XXS`,
+`UD-Q4_K_S`), half-precision and 8-bit cache: the same bits, and with
+`GFX_NO_ZERO_AHEAD=1` they differ in every one of those. The server: the second
+conversation's reply after a long first one and after a short one, on plain buffers, on
+split ones and without the page return: four different replies before, one after. A
+fresh context computes what it did: the checksums of all three models are unchanged.
+Not shown to matter: Inkling (its conversations are evaluated from position 0; the two
+replies agreed with and without the fix); not examined: the places of its ring that a
+query does not count, which have weights of zero too.
+
+<a id="item-38"></a>
+
+## 38. Deep contexts: the choice of blocks from bits, pages that come back, the 8-bit cache
+
+Three of the points [items 35](#item-35) and [36](#item-36) left open.
+
+**The choice of blocks.** 245,760 tokens deep the kernel was 104 us a layer by itself
+(72 in the pass, beside the products), and cut short at each of its stages: loading
+61,440 scores 2 us, the first counting pass 53, the list of positions 45. A workgroup
+with shared memory runs on one compute unit, about one instruction of one wave per
+cycle, so the kernel costs its instructions per lane times 32 waves; `q4_idx_take` with
+two words of blocks a lane had code for 64 scores in every stage, and the first pass is
+an addition into shared memory for each of 61,440 scores.
+
+`q4_idx_far` keeps bits, not scores:
+
+- A bound first. Each lane's largest score among 32 of its blocks, and of those 1,024
+  maxima the 512th largest, to 16 bits: two passes with one addition per lane. At least
+  512 scores are at or above it, so nothing below it is taken.
+- The scores are read once more, four to a load, and compared with the bound: about a
+  fiftieth remain as candidates, a bit each.
+- The 512th largest of the candidates by its bits, from the first bit in which the bound
+  and the largest score differ; a candidate's score is loaded when it is needed. The list
+  of positions is written from the bits that are set.
+
+It needs 512 full lanes, which a query that sees more than 131,072 positions has with
+two words a lane, and so on with four and eight: `q4_idx_far2`, `4` and `8` take the
+place of the two wider register kernels and reach 1,048,576 positions (`q4_idx_pick`
+beyond). A one-word variant from 65,536 positions was faster by itself (9 us against 21
+to 30) and gained nothing in the pass: 5.11 ms a token 106,496 deep either way, the
+step waits for the products there. It is not built.
+
+| The kernel alone, with the list (`gfxi test-take --time`) | registers, 2 / 4 words | `q4_idx_far` |
+|---|---|---|
+| 61,440 blocks, scores that differ | 69 us | 12.8 |
+| 131,072 blocks | 190 | 24.7 |
+| 262,144 blocks | | 61 |
+| 61,440 / 131,072 blocks, all scores equal | 230 / 451 | 37 / 74 |
+
+| Generation, `UD-IQ2_XXS` on the card | item 36 | now |
+|---|---|---|
+| 245,760 deep | 5.77 ms (173.3 tok/s) | 5.35 (186.7); `q4_idx_pick` there: 6.44 |
+| 360,448 deep, a context of 393,216 | 6.47 ms (154.6) | 5.76 (173.5) |
+| 28,672 deep | 4.88 ms | the same kernel as before |
+| `UD-Q4_K_S`, the split context, 245,760 deep (`--kv8`) | 129.6 tok/s (142.9) | 136.5 (151.9) |
+
+What depth costs now is the indexer's scores: 49 us a layer for 61,440 block keys,
+which is the 0.47 ms between 28,672 and 245,760 deep. They are 31 MB read per layer
+and token.
+
+`gfxi test-take` is the kernels' own test, since the tiny model reaches none of these
+depths: scores made for it (all different, few values with the boundary among equal
+ones, all equal), 19 sizes from 513 to 262,144 blocks either side of where the engine
+changes kernels, the bitmap and the list against the host's choice.
+
+**Pages that come back.** In a split context `free_page` takes another conversation's
+card pages first, so a conversation the server returns to found its newest pages in
+system memory and nothing brought them back. `seq_select` now does
+(`GpuModel::pages_to_card`): its newest pages, as many as the card holds, each in
+exchange for a card page of another conversation or one of its own older ones, through a
+free page. `UD-IQ2_XXS` with 8,192 of 65,536 positions on the card, two conversations of
+18,900 tokens asked in turn: a reply to the one returned to came at 151.6 tok/s and
+comes at 164.5 (166.3 the first time, 204 with everything on the card). An exchange is
+two copies of a page; `GFX_TIER_NO_RETURN=1` leaves the pages where they are.
+
+**The 8-bit cache at depth.** Against the CPU reference, with `--follow`, after 7,277
+tokens in batches of 512: the worst step 4.77e-2, the same batch token that is 4.70e-2
+with the half-precision cache, the others 2.5e-3 to 8.0e-3 (half precision: 1.0e-3 to
+2.9e-3), and no top token differs in 17 steps. At 246,134 tokens there is no reference
+to run, so against the half-precision cache on the same file (`UD-IQ2_XXS`): the logits
+differ by 2.6e-2 of the largest, where two half-precision runs with batches of 256 and
+512 differ by 2.3e-2; the same top token, the same three largest. The 4-bit file with
+`--ctx 262144 --kv8`: the code in the first sentence of the 249,410-token prompt is
+recalled.
+
+**Checked.** The blocks the last 512 queries of the 245,760-token text chose: the
+checksum of item 36. The replies after 249,410 and 365,990 tokens: the same bytes as
+before. The tiny model on both drivers: the logits after 9,733 tokens with the register
+kernel throughout, with two and eight words a lane of the new one, and with
+`q4_idx_pick`.
 
 ## Two rules for measuring on this card
 

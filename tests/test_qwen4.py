@@ -613,6 +613,12 @@ def check_gpu(gfxi, work):
         # a context of which only some pages are on the card: with two of the sixteen counted so, the pages of old positions
         # and of the conversations not in use are moved to the others all the time
         "conversation cache, pages moving off the card": (["test-context", path], {"GFX_CARD_PAGES": "2"}),
+        # the choice of attention blocks at depths the tiny model does not reach: every kernel of it on scores made for
+        # it, against the host (no model needed)
+        "the choice of attention blocks, 513 to 262,144 blocks, against the host": ["test-take"],
+        # a conversation's logits in a cache of zeros and in one that another conversation filled: the same bits (what
+        # shows on the real models, where the prompt's batches run on the matrix instructions; here the check itself runs)
+        "a conversation in an empty cache and in a used one": ["test-context", path, "--history"],
     }
     for what, cmd in runs.items():
         cmd, env = cmd if isinstance(cmd, tuple) else (cmd, {})
@@ -638,10 +644,10 @@ def check_gpu(gfxi, work):
     long_text = os.path.join(work, "long.txt")
     with open(long_text, "w") as f:
         f.write(("The quick brown fox jumps over the lazy dog; it then naps in the warm sun and wakes up. " * 120)[:9733])
-    # The same run with the choice of blocks by the kernels for queries that see more than 131,072 positions
-    # (two and four words of blocks a lane) and by the one that takes over beyond them: the same bits again.
+    # The same run with the choice of blocks without the kernel for queries that see many blocks (q4_idx_far), with
+    # two and eight words of blocks a lane of it, and by the kernel that takes over beyond them: the same bits again.
     outs, split = [], False
-    for env in ({}, {"GFX_TIER_CARD": "8192"}, {"GFX_Q4_TAKE_WIDE": "2"}, {"GFX_Q4_TAKE_WIDE": "4"}, {"GFX_Q4_PICK_SCAN": "1"}):
+    for env in ({}, {"GFX_TIER_CARD": "8192"}, {"GFX_Q4_NO_FAR": "1"}, {"GFX_Q4_FAR_WIDE": "2"}, {"GFX_Q4_FAR_WIDE": "8"}, {"GFX_Q4_PICK_SCAN": "1"}):
         out = os.path.join(work, f"long{len(outs)}.bin")
         r = subprocess.run([gfxi, "run", path, "-p", "@" + long_text, "-n", "1", "--temp", "0", "--ctx", "16384", "--batch", "512", "--logits", out],
                            capture_output=True, text=True, errors="replace", env={**os.environ, **env})
@@ -653,7 +659,7 @@ def check_gpu(gfxi, work):
           f"{'2 of 10 pages moved off the card' if split else 'no sparse binding on this driver, nothing moved'}")
     ok = outs[0] is not None and all(o == outs[0] for o in outs[2:])
     failed += not ok
-    print(f"{'ok  ' if ok else 'FAIL'} the choice of blocks with two and four words a lane and by the scan, the same logits after 9,733 tokens")
+    print(f"{'ok  ' if ok else 'FAIL'} the choice of blocks in registers, with two and eight words a lane and by the scan, the same logits after 9,733 tokens")
     return failed
 
 

@@ -1,0 +1,247 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+// Qwen 4's sparse attention, the choice of blocks from their scores (what q4_idx_take and
+// q4_idx_pick do, see q4_idx_select.comp for the result's layout), for a query that sees so many
+// blocks that few of them can be taken: 32 * WORDS blocks a lane in a workgroup of 1,024 lanes.
+//
+// A workgroup with shared memory runs on one compute unit, about one instruction of one wave
+// per cycle, so what the kernel costs is its instructions per lane times its 32 waves.
+// q4_idx_take keeps a lane's scores in registers and has code for every one of them in every
+// stage. With two and four words of blocks a lane (the variants this kernel replaced) that was
+// 17 us with nothing to choose and 59 to 115, the registers no longer holding them; and counting
+// 61,440 scores is an addition into shared memory for each (53 us 245,760 tokens deep, of the
+// 104 the kernel took by itself). Here a lane keeps bits:
+//   * a bound: a lane's largest score among its first 32, and of those maxima the n_top-th
+//     largest, to 16 bits, in two passes with one addition per lane. At least n_top scores are
+//     at or above it, so nothing below it is taken. (Lanes that are full only: this needs
+//     n_top of them. Without, every score is a candidate and the passes below are slow; the
+//     engine takes this kernel where the bound holds.)
+//   * the candidates: the scores are read once more, four at a time, and compared with the
+//     bound: about a fiftieth of them remain, as a bit each.
+//   * the n_top-th largest of the candidates by its bits, 8 at a time, from the first bit in
+//     which the bound and the largest score differ; a candidate's score is read when it is
+//     needed. The equal scores are ranked only if not all of them are taken (the lowest
+//     blocks first).
+//   * LIST: the list of positions as q4_idx_pick_l writes it, from the bits that are set.
+// On scores made for it (gfxi test-take --time), with the list: 61,440 blocks 12.8 us where
+// two words a lane in registers took 69, 131,072 blocks 24.7 where four took 190; equal scores
+// 37 and 74 (230 and 451). In the pass, 245,760 tokens deep: 5.35 ms a token where it was 5.77.
+#include "common.glsl"
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+layout(local_size_x = 1024) in;
+#ifndef WORDS
+#define WORDS 2
+#endif
+const uint NB = 32u * uint(WORDS);   // blocks per lane
+layout(binding = 0) readonly buffer BCTL { uint pos; } ctl;
+layout(binding = 1) readonly buffer BS { uvec4 scr4[]; };      // scores, [token][scr_stride], four to a load
+layout(binding = 2) writeonly buffer BSEL { uint sel[]; };     // [token][sel_stride]
+#ifdef LIST
+#define PAD 0xFFFFFFFFu
+layout(binding = 3) writeonly buffer BL { uint ulist[]; };     // [token][ucap]
+layout(binding = 4) writeonly buffer BC { uint ucnt[]; };      // [token]: entries without the padding
+#endif
+layout(push_constant) uniform PC { uint heads; uint d; uint kp; uint n_top; uint rope_dim; uint page_shift; uint scr_stride; uint sel_stride; float eps; float scale; uint ucap; } pc;
+shared uint hist[2][256];
+shared uint s_prefix, s_need, s_bin, s_max, s_cnt;
+shared uint tot[3][gl_WorkGroupSize.x / 4u];   // a sum per subgroup, for each of the three uses
+
+// (as in q4_idx_take.comp) The sum of c over the lanes before this one. A barrier inside.
+uint below(uint c, uint use) {
+    uint lid = gl_LocalInvocationID.x, w = lid / gl_SubgroupSize;
+    uint e = subgroupExclusiveAdd(c), all = subgroupAdd(c);
+    if (gl_SubgroupInvocationID == 0u) tot[use][w] = all;
+    barrier();
+    uint nw = gl_WorkGroupSize.x / gl_SubgroupSize;
+    for (uint k0 = 0u; k0 < w; k0 += 8u) {
+        uint tt[8];
+        for (uint j = 0u; j < 8u; j++) tt[j] = tot[use][min(k0 + j, nw - 1u)];
+        for (uint j = 0u; j < 8u; j++) e += k0 + j < w ? tt[j] : 0u;
+    }
+    return e;
+}
+// The sum of c over the lanes after this one, of the first 256 lanes (c is 0 in the others):
+uint above256(uint c, uint use) {
+    uint lid = gl_LocalInvocationID.x, w = lid / gl_SubgroupSize, nw = 256u / gl_SubgroupSize;
+    uint e = subgroupExclusiveAdd(c), all = subgroupAdd(c);
+    if (gl_SubgroupInvocationID == 0u) tot[use][w] = all;
+    barrier();
+    uint a = all - e - c;
+    for (uint k0 = 0u; k0 < nw; k0 += 8u) {
+        uint tt[8];
+        for (uint j = 0u; j < 8u; j++) tt[j] = tot[use][min(k0 + j, nw - 1u)];
+        for (uint j = 0u; j < 8u; j++) a += k0 + j > w && k0 + j < nw ? tt[j] : 0u;
+    }
+    return a;
+}
+// Of the bins of a pass's counts (a bin per lane of the first 256), the one that holds the
+// need-th largest: s_prefix, s_need and s_bin. Two barriers inside.
+void pick_bin(uint h, uint prefix, uint shift, uint need) {
+    uint lid = gl_LocalInvocationID.x;
+    barrier();
+    uint mine = lid < 256u ? hist[h][lid] : 0u, above = above256(mine, 0u);
+    if (lid < 256u) {
+        uint upto = above + mine;
+        if ((above < need && upto >= need) || (lid == 0u && upto < need)) {
+            s_prefix = prefix | (lid << shift);
+            s_need = need - above;
+            s_bin = mine;
+        }
+        hist[h][lid] = 0u;
+    }
+    barrier();
+}
+
+void main() {
+    uint t = gl_WorkGroupID.x, lid = gl_LocalInvocationID.x, L = gl_WorkGroupSize.x, pos = ctl.pos + t, n_vis = (pos + 1u) / pc.kp;
+    uint s0 = t * pc.scr_stride, o0 = t * pc.sel_stride;
+    if (n_vis <= pc.n_top) {
+        if (lid == 0u) sel[o0] = 0u;
+#ifdef LIST
+        // it attends to every position up to its own
+        for (uint p = lid; p < ((pos + 32u) & ~31u); p += L) ulist[t * pc.ucap + p] = p <= pos ? p : PAD;
+        if (lid == 0u) ucnt[t] = pos + 1u;
+#endif
+        return;
+    }
+    // This lane's blocks. A lane without any reads the first lane's and counts nothing; the
+    // last lane with blocks reads past the query's last one, which `valid` leaves out.
+    uint b0 = NB * lid;
+    bool own = b0 < n_vis, full = b0 + NB <= n_vis;
+    uint i0 = s0 + (own ? b0 : 0u), q0 = i0 >> 2u;
+    uint valid[WORDS];
+    for (uint w = 0u; w < uint(WORDS); w++) {
+        uint w0 = b0 + 32u * w;
+        valid[w] = w0 >= n_vis ? 0u : w0 + 32u <= n_vis ? 0xFFFFFFFFu : (1u << (n_vis - w0)) - 1u;
+    }
+    if (lid < 256u) { hist[0][lid] = 0u; hist[1][lid] = 0u; }
+    if (lid == 0u) { s_max = 0u; s_cnt = 0u; }
+    // the bound
+    uint bound = 0u;
+    bool bounded = n_vis / NB >= pc.n_top;
+    if (bounded) {
+        uint mx = 0u;
+        for (uint q = 0u; q < 8u; q++) {
+            uvec4 x = scr4[q0 + q];
+            mx = max(mx, max(max(x.x, x.y), max(x.z, x.w)));
+        }
+        barrier();
+        uint bneed = pc.n_top;
+        bool bc = full;
+        for (uint p = 0u; p < 2u; p++) {
+            uint shift = 24u - 8u * p;
+            if (bc) atomicAdd(hist[p][(mx >> shift) & 255u], 1u);
+            pick_bin(p, bound, shift, bneed);
+            bound = s_prefix; bneed = s_need;
+            bc = bc && (mx >> shift) == (bound >> shift);
+        }
+    } else barrier();
+    // the candidates, and the largest score
+    uint cand[WORDS], n = 0u, mx = 0u;
+    for (uint w = 0u; w < uint(WORDS); w++) {
+        uint m = 0u;
+        for (uint q = 0u; q < 8u; q++) {
+            uvec4 x = scr4[q0 + 8u * w + q];
+            mx = max(mx, max(max(x.x, x.y), max(x.z, x.w)));
+            m |= ((x.x >= bound ? 1u : 0u) | (x.y >= bound ? 2u : 0u) | (x.z >= bound ? 4u : 0u) | (x.w >= bound ? 8u : 0u)) << (4u * q);
+        }
+        cand[w] = m & valid[w];
+        n += uint(bitCount(cand[w]));
+    }
+    {
+        // (the largest may be a score past the query's last block: the bits it shares with the
+        // bound are still shared by every candidate, which is all it is used for)
+        uint a = subgroupAdd(n), b = subgroupMax(mx);
+        if (gl_SubgroupInvocationID == 0u) { atomicAdd(s_cnt, a); atomicMax(s_max, b); }
+    }
+    barrier();
+    uint base[WORDS] = cand;
+    // the n_top-th largest of the candidates, 8 bits at a time from the first bit that differs
+    uint diff = s_max ^ bound, rem = diff == 0u ? 0u : uint(findMSB(diff)) + 1u;
+    uint mask = rem >= 32u ? 0u : ~((1u << rem) - 1u), prefix = s_max & mask, need = pc.n_top, in_bin = s_cnt;
+    for (uint p = 0u; p < 4u && rem != 0u; p++) {
+        uint wd = min(8u, rem), shift = rem - wd, dm = (1u << wd) - 1u, h = p & 1u;
+        for (uint w = 0u; w < uint(WORDS); w++) {
+            uint c = cand[w];
+            while (c != 0u) {
+                uint i = i0 + 32u * w + uint(findLSB(c));
+                c &= c - 1u;
+                atomicAdd(hist[h][(scr4[i >> 2u][i & 3u] >> shift) & dm], 1u);
+            }
+        }
+        pick_bin(h, prefix, shift, need);
+        prefix = s_prefix; need = s_need; in_bin = s_bin;
+        mask |= dm << shift;
+        rem = shift;
+        // every score of the bin is taken: the bits below do not matter
+        if (need >= in_bin) break;
+        for (uint w = 0u; w < uint(WORDS); w++) {
+            uint c = cand[w], m = 0u;
+            while (c != 0u) {
+                uint j = uint(findLSB(c)), i = i0 + 32u * w + j;
+                c &= c - 1u;
+                if ((scr4[i >> 2u][i & 3u] & mask) == prefix) m |= 1u << j;
+            }
+            cand[w] = m;
+        }
+    }
+    // taken: the candidates above `prefix`, and of those equal to it `need`, the lowest blocks
+    // first (all of them unless ties is set)
+    bool ties = need < in_bin;
+    uint gt[WORDS], eq[WORDS], bits[WORDS], n_eq = 0u;
+    for (uint w = 0u; w < uint(WORDS); w++) {
+        uint c = base[w], g = 0u, e = 0u;
+        while (c != 0u) {
+            uint j = uint(findLSB(c)), i = i0 + 32u * w + j, x = scr4[i >> 2u][i & 3u];
+            c &= c - 1u;
+            if (x > prefix) g |= 1u << j;
+            else if (x == prefix) e |= 1u << j;
+        }
+        gt[w] = g; eq[w] = e;
+        bits[w] = g | e;
+        n_eq += uint(bitCount(e));
+    }
+    if (ties) {
+        uint rank = below(n_eq, 1u);
+        for (uint w = 0u; w < uint(WORDS); w++) {
+            uint c = eq[w];
+            bits[w] = gt[w];
+            while (c != 0u) {
+                if (rank < need) bits[w] |= c & (0u - c);
+                c &= c - 1u;
+                rank++;
+            }
+        }
+    }
+    uint n_bits = 0u;
+    for (uint w = 0u; w < uint(WORDS); w++) {
+        if (b0 + 32u * w < n_vis) sel[o0 + 1u + uint(WORDS) * lid + w] = bits[w];
+        n_bits += uint(bitCount(bits[w]));
+    }
+    if (lid == 0u) sel[o0] = n_vis;
+#ifdef LIST
+    // the list: each lane's blocks after those of the lanes before it
+    uint r = below(n_bits, 2u), lb = t * pc.ucap;
+    for (uint w = 0u; w < uint(WORDS); w++) {
+        uint c = bits[w];
+        while (c != 0u) {
+            uint b = b0 + 32u * w + uint(findLSB(c));
+            c &= c - 1u;
+            if (pc.kp == 4u) {
+                uint at = lb + 4u * r, e = 4u * b;
+                ulist[at] = e; ulist[at + 1u] = e + 1u; ulist[at + 2u] = e + 2u; ulist[at + 3u] = e + 3u;
+            } else {
+                for (uint m = 0u; m < pc.kp; m++) ulist[lb + r * pc.kp + m] = b * pc.kp + m;
+            }
+            r++;
+        }
+    }
+    if (lid != L - 1u) return;
+    // r: all the blocks. The positions after the last whole block, the count and the padding.
+    uint n_e = r * pc.kp;
+    for (uint p = n_vis * pc.kp; p <= pos; p++) ulist[lb + n_e++] = p;
+    ucnt[t] = n_e;
+    for (; (n_e & 31u) != 0u; n_e++) ulist[lb + n_e] = PAD;
+#endif
+}

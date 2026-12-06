@@ -850,18 +850,24 @@ bool GpuModel::q4_wide(uint32_t pos0, int n) const {
     return gather_cap_ != 0 && n >= (int)wmma_min_ && !q4_dense(pos0, n) && (uint64_t)pos0 + n <= 3ull * (q.d.idx_top_k / q.kp) * q.kp;
 }
 
-// The choice of blocks in registers (q4_idx_take) holds 32 blocks a lane, 32,768 in a workgroup:
-// 131,072 positions. What a pass sees decides, not the context's capacity (a token 28,672 deep
-// in a context of 262,144 cost 5.02 ms where one of 65,536 gives 4.88): beyond that the
-// kernels with two and four words of blocks a lane, and beyond 524,288 positions the one that
-// reads the scores in every pass (q4_idx_pick).
+// The kernel that chooses a pass's blocks, by what the pass sees and not by the context's
+// capacity (a token 28,672 deep in a context of 262,144 cost 5.02 ms where one of 65,536 gives
+// 4.88). 0: q4_idx_take, the scores in registers, 32 blocks a lane, 131,072 positions in its
+// 1,024 lanes. 1 to 3: q4_idx_far with 2, 4 and 8 words of blocks a lane, up to 1,048,576
+// positions (from 131,072 on, n_top = 512 of its lanes are full, which its bound needs; a
+// one-word variant below that gained nothing in the pass: 5.11 ms a token 106,496 deep either
+// way, the step waits for the products there). 4: beyond, q4_idx_pick, which reads the scores
+// in every pass.
 int GpuModel::q4_far(uint32_t pos0, int n) const {
     const Q4 &q = *q4_;
     if (!q.kp) return 0;
     const uint32_t seen = (pos0 + (uint32_t)n) / q.kp, cap = 32u * 1024;
-    int far = seen <= cap ? 0 : seen <= 2 * cap ? 1 : seen <= 4 * cap ? 2 : 3;
-    if (const char *e = env(Env::Q4_TAKE_WORDS)) far = far && atoi(e) < (1 << far) ? 3 : far;   // (1: no wider kernels; 2: not the four-word one)
-    if (const char *e = env(Env::Q4_TAKE_WIDE)) far = std::max(far, atoi(e) >= 4 ? 2 : atoi(e) >= 2 ? 1 : 0);   // testing aid: a wider kernel than needed
+    if (env(Env::Q4_NO_FAR)) return seen <= cap ? 0 : 4;
+    int far = 0;
+    while (far < 4 && seen > (cap << far)) far++;
+    // testing aid: N words a lane also where fewer or the registers would do (without its bound the kernel is right, and slow)
+    if (const char *e = env(Env::Q4_FAR_WIDE))
+        while (far < 3 && (1 << far) < atoi(e)) far++;
     return far;
 }
 
@@ -1219,9 +1225,9 @@ void GpuModel::q4_layer(Pass &pass, int il, const Buffer &res, bool &normed, con
                                         q.idx_ind.sub(0, 12));
                 // a lane per 32 blocks of the context where 1,024 lanes are enough for that (q4_idx_take.comp)
                 const uint32_t words = ((uint32_t)n_ctx_ / ql.kp + 31) / 32, lanes = words <= 256 ? 256 : words <= 512 ? 512 : 1024;
-                const bool take = pass.far < 3 && !env(Env::Q4_PICK_SCAN);   // (pass.far: see q4_far)
-                const std::string kernel = std::string(take ? "q4_idx_take" : "q4_idx_pick") + (take && pass.far ? pass.far == 1 ? "2" : "4" : "");
-                const std::vector<uint32_t> spec = take ? std::vector<uint32_t>{pass.far ? 1024u : lanes} : std::vector<uint32_t>{};
+                const int far = env(Env::Q4_PICK_SCAN) ? 4 : pass.far;   // (see q4_far)
+                const std::string kernel = far == 0 ? "q4_idx_take" : far == 4 ? "q4_idx_pick" : "q4_idx_far" + std::to_string(1 << far);
+                const std::vector<uint32_t> spec = far == 0 ? std::vector<uint32_t>{lanes} : std::vector<uint32_t>{};
                 if (pass.lists)
                     p.dispatch(dev_.pipeline(kernel + "_l", spec), {R(ctl_), R(q.scr), W(q.sel), W(gather_list_), W(gather_cnt_)}, &ps, sizeof ps, N);
                 else p.dispatch(dev_.pipeline(kernel, spec), {R(ctl_), R(q.scr), W(q.sel)}, &ps, sizeof ps, N);
