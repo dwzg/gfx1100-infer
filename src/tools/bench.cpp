@@ -46,6 +46,7 @@ int cmd_bench(int argc, char **argv) {
     uint64_t mib = 2048;
     uint32_t wave = 0;
     int n_tokens = 512, batch = GpuModel::k_default_batch, n_ctx_opt = 0, skip = 0;
+    bool deep = false;
     bool blocks = false;
     bool kv8 = false, no_wmma = false, profile = false, wmma_sweep = false, shapes = false, each_logits = false;
     int guess = 0;
@@ -74,6 +75,7 @@ int cmd_bench(int argc, char **argv) {
         else if (a == "--blocks") blocks = true;   // Qwen 4: how far the queries of the last batch agree on the blocks they attend to
         else if (a == "--ctx") n_ctx_opt = atoi(next());
         else if (a == "--skip") skip = atoi(next());
+        else if (a == "--deep") deep = true;   // generation in the context the prompt left (with --text: a real one), not in an empty one
         else if (a == "--text") text = read_arg_text((std::string("@") + next()).c_str());   // tokens of this file instead of the arbitrary ones
         else model = a;
     }
@@ -118,7 +120,13 @@ int cmd_bench(int argc, char **argv) {
                 const int nb = gpu.batch();
                 std::vector<std::vector<std::vector<int>>> of(nb);
                 for (int i = 0; i < nb; i++) of[i] = gpu.blocks_of(i);
-                printf("blocks chosen in the last batch (%d queries ending at position %d):\n", nb, np);
+                uint64_t sum = 1469598103934665603ull;   // of every query's choice in every layer: the same for another way of choosing
+                for (int i = 0; i < nb; i++)
+                    for (const auto &layer : of[i]) {
+                        sum = (sum ^ layer.size()) * 1099511628211ull;
+                        for (int b : layer) sum = (sum ^ (uint64_t)b) * 1099511628211ull;
+                    }
+                printf("blocks chosen in the last batch (%d queries ending at position %d; checksum %016llx):\n", nb, np, (unsigned long long)sum);
                 for (size_t il = 0; il < of[0].size(); il++) {
                     if (of[nb - 1][il].empty()) continue;
                     double per_q = 0, per_tile = 0, groups = 0;
@@ -150,7 +158,7 @@ int cmd_bench(int argc, char **argv) {
                            per_q / nb, per_tile / tiles, groups / tiles, n_all, all.size());
                 }
             }
-            gpu.reset();
+            if (!deep) gpu.reset();
         }
         // Generation speed: one token per submission.
         int ng = std::min(n_tokens, 34);

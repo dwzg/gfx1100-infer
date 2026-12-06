@@ -59,6 +59,9 @@ namespace gfx {
     X(Q4_NO_GATHER,      "fallback", "Qwen 4: the sparse attention scored over every position, the unchosen ones masked") \
     X(Q4_NO_DENSE,       "fallback", "Qwen 4: the block selection's steps also while no query sees more blocks than its budget") \
     X(Q4_DRAFT_EXACT,    "fallback", "Qwen 4: the prediction block's guess from the whole output projection, not through a coarse one (Q6_K)") \
+    X(Q4_SCORE_INDIRECT, "fallback", "Qwen 4: a single query's block scores dispatched with the count read from the host's buffer, not for the whole context") \
+    X(Q4_PICK_SCAN,      "fallback", "Qwen 4: the choice of attention blocks reads the scores in every pass, not once into registers") \
+    X(Q4_PICK_ALL,       "fallback", "Qwen 4: the choice of experts by counting among all of them, not within 32 lanes first") \
     X(Q4_PAIR_WHOLE,     "fallback", "Qwen 4: the experts' gate and up projection of a single token with one lane per row, not four") \
     X(Q4_RESNORM16,      "fallback", "Qwen 4: a small batch's residual and norm with 16 elements per lane, as large batches have it, not 4") \
     X(Q4_SHEXP_AFTER,    "fallback", "Qwen 4: the shared expert of a single token or a small batch after the routed ones, not step by step beside them") \

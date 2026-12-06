@@ -1,0 +1,168 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+// Qwen 4's sparse attention, the choice of blocks from their scores (what q4_idx_pick does, see
+// q4_idx_select.comp for the result's layout), for contexts of up to 32 blocks per lane: a lane
+// loads the scores of one word of 32 blocks once and keeps them in registers.
+//
+// q4_idx_pick reads the scores from memory in every pass: four passes of counting, one for the
+// equal scores and two that take. It is recorded beside the attention's products, whose loads
+// its own then queue behind: for one query 28,672 tokens into a text that step took 43 us where
+// the products alone take 24 (51 over an all-zero cache, where every score is the same). Here
+// the passes are register and shared-memory work, and the step is the products' 26:
+//   * the n_top-th largest score by its bits, 8 at a time (the scores are not negative), the
+//     counts in shared memory; a pass fewer when all scores of the bin found are taken;
+//   * the equal scores are ranked only if not all of them are taken (the lowest blocks first);
+//   * LIST (q4_idx_take_l): the list of positions as q4_idx_pick_l writes it.
+// The workgroup's size is the context's: 256, 512 or 1,024 lanes (specialisation constant 0).
+#include "common.glsl"
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+layout(local_size_x_id = 0) in;
+layout(binding = 0) readonly buffer BCTL { uint pos; } ctl;
+layout(binding = 1) readonly buffer BS { uint scr[]; };        // scores, [token][scr_stride]
+layout(binding = 2) writeonly buffer BSEL { uint sel[]; };     // [token][sel_stride]
+#ifdef LIST
+#define PAD 0xFFFFFFFFu
+layout(binding = 3) writeonly buffer BL { uint ulist[]; };     // [token][ucap]
+layout(binding = 4) writeonly buffer BC { uint ucnt[]; };      // [token]: entries without the padding
+#endif
+layout(push_constant) uniform PC { uint heads; uint d; uint kp; uint n_top; uint rope_dim; uint page_shift; uint scr_stride; uint sel_stride; float eps; float scale; uint ucap; } pc;
+shared uint hist[2][256];
+shared uint s_prefix, s_need, s_bin;
+shared uint tot[3][gl_WorkGroupSize.x / 4u];   // a sum per subgroup, for each of the three uses
+
+// Sums over the lanes in their order, from the subgroup's own (its lanes are taken to be
+// consecutive and in order, as the clustered sums of other kernels take them) and the totals of
+// the other subgroups, eight loads at a time. A barrier inside.
+// The sum of c over the lanes before this one:
+uint below(uint c, uint use) {
+    uint lid = gl_LocalInvocationID.x, w = lid / gl_SubgroupSize, nw = gl_WorkGroupSize.x / gl_SubgroupSize;
+    uint e = subgroupExclusiveAdd(c), all = subgroupAdd(c);
+    if (gl_SubgroupInvocationID == 0u) tot[use][w] = all;
+    barrier();
+    for (uint k0 = 0u; k0 < w; k0 += 8u) {
+        uint tt[8];
+        for (uint j = 0u; j < 8u; j++) tt[j] = tot[use][min(k0 + j, nw - 1u)];
+        for (uint j = 0u; j < 8u; j++) e += k0 + j < w ? tt[j] : 0u;
+    }
+    return e;
+}
+// The sum of c over the lanes after this one, of the first 256 lanes (c is 0 in the others):
+uint above256(uint c, uint use) {
+    uint lid = gl_LocalInvocationID.x, w = lid / gl_SubgroupSize, nw = 256u / gl_SubgroupSize;
+    uint e = subgroupExclusiveAdd(c), all = subgroupAdd(c);
+    if (gl_SubgroupInvocationID == 0u) tot[use][w] = all;
+    barrier();
+    uint a = all - e - c;
+    for (uint k0 = 0u; k0 < nw; k0 += 8u) {
+        uint tt[8];
+        for (uint j = 0u; j < 8u; j++) tt[j] = tot[use][min(k0 + j, nw - 1u)];
+        for (uint j = 0u; j < 8u; j++) a += k0 + j > w && k0 + j < nw ? tt[j] : 0u;
+    }
+    return a;
+}
+
+void main() {
+    uint t = gl_WorkGroupID.x, lid = gl_LocalInvocationID.x, L = gl_WorkGroupSize.x, pos = ctl.pos + t, n_vis = (pos + 1u) / pc.kp;
+    uint s0 = t * pc.scr_stride, o0 = t * pc.sel_stride;
+    if (n_vis <= pc.n_top) {
+        if (lid == 0u) sel[o0] = 0u;
+#ifdef LIST
+        // it attends to every position up to its own
+        for (uint p = lid; p < ((pos + 32u) & ~31u); p += L) ulist[t * pc.ucap + p] = p <= pos ? p : PAD;
+        if (lid == 0u) ucnt[t] = pos + 1u;
+#endif
+        return;
+    }
+    // this lane's word of scores
+    uint n_words = (n_vis + 31u) / 32u, b0 = 32u * lid;
+    bool own = lid < n_words;
+    uint v[32];
+    for (uint j = 0u; j < 32u; j++) v[j] = scr[s0 + min((own ? b0 : 0u) + j, n_vis - 1u)];
+    uint valid = !own ? 0u : b0 + 32u <= n_vis ? 0xFFFFFFFFu : (1u << (n_vis - b0)) - 1u;
+    if (lid < 256u) { hist[0][lid] = 0u; hist[1][lid] = 0u; }
+    barrier();
+    // the n_top-th largest score, 8 bits at a time
+    // cand: this lane's scores that share the bits found so far. While they are many, every score
+    // is tried in turn; once they are few, a lane walks its own and most waves have nothing to do.
+    // What a pass costs is its additions: 3 us when all 7,500 scores of a query 30,000 tokens
+    // deep count (the first pass, and every pass where the scores are equal).
+    uint prefix = 0u, mask = 0u, need = pc.n_top, in_bin = n_vis, cand = valid;
+    for (uint p = 0u; p < 4u; p++) {
+        uint shift = 24u - 8u * p, h = p & 1u;
+        if (in_bin * 8u >= n_vis) {
+            for (uint j = 0u; j < 32u; j++)
+                if (((cand >> j) & 1u) != 0u) atomicAdd(hist[h][(v[j] >> shift) & 255u], 1u);
+        } else {
+            uint c = cand;
+            while (c != 0u) {
+                uint j = uint(findLSB(c));
+                c &= c - 1u;
+                atomicAdd(hist[h][(v[j] >> shift) & 255u], 1u);
+            }
+        }
+        barrier();
+        uint mine = lid < 256u ? hist[h][lid] : 0u, above = above256(mine, 0u);
+        if (lid < 256u) {
+            // the bin of the need-th largest: the one lane with fewer than `need` above its bin and at least that many with it
+            uint upto = above + mine;
+            if ((above < need && upto >= need) || (lid == 0u && upto < need)) {
+                s_prefix = prefix | (lid << shift);
+                s_need = need - above;
+                s_bin = mine;
+            }
+            hist[h ^ 1u][lid] = 0u;   // for the pass after this one
+        }
+        barrier();
+        prefix = s_prefix; need = s_need; in_bin = s_bin;
+        mask |= 255u << shift;
+        // every score of the bin is taken: the bits below do not matter
+        if (need >= in_bin) break;
+        uint m = 0u;
+        for (uint j = 0u; j < 32u; j++) m |= uint((v[j] & mask) == prefix) << j;
+        cand &= m;
+    }
+    // taken: the scores above `prefix`, and of those equal to it `need`, the lowest blocks first
+    // (all of them unless ties is set)
+    bool ties = need < in_bin;
+    uint gt = 0u, eq = 0u;
+    for (uint j = 0u; j < 32u; j++) {
+        gt |= uint(v[j] > prefix) << j;
+        eq |= uint(v[j] == prefix) << j;
+    }
+    gt &= valid; eq &= valid;
+    uint bits = gt | eq;
+    if (ties) {
+        uint rank = below(uint(bitCount(eq)), 1u);
+        bits = gt;
+        for (uint j = 0u; j < 32u; j++)
+            if (((eq >> j) & 1u) != 0u) { if (rank < need) bits |= 1u << j; rank++; }
+    }
+    if (own) sel[o0 + 1u + lid] = bits;
+    if (lid == 0u) sel[o0] = n_vis;
+#ifdef LIST
+    // the list: each lane's blocks after those of the lanes before it
+    uint r = below(uint(bitCount(bits)), 2u), lb = t * pc.ucap;
+    // (a loop over the set bits only is a branch taken per block; this way a wave takes few)
+    if (pc.kp == 4u) {
+        for (uint j = 0u; j < 32u; j++)
+            if (((bits >> j) & 1u) != 0u) {
+                uint at = lb + 4u * r, e = 4u * (b0 + j);
+                ulist[at] = e; ulist[at + 1u] = e + 1u; ulist[at + 2u] = e + 2u; ulist[at + 3u] = e + 3u;
+                r++;
+            }
+    } else {
+        for (uint j = 0u; j < 32u; j++)
+            if (((bits >> j) & 1u) != 0u) {
+                for (uint m = 0u; m < pc.kp; m++) ulist[lb + r * pc.kp + m] = (b0 + j) * pc.kp + m;
+                r++;
+            }
+    }
+    if (lid != L - 1u) return;
+    // r: all the blocks. The positions after the last whole block, the count and the padding.
+    uint n_e = r * pc.kp;
+    for (uint p = n_vis * pc.kp; p <= pos; p++) ulist[lb + n_e++] = p;
+    ucnt[t] = n_e;
+    for (; (n_e & 31u) != 0u; n_e++) ulist[lb + n_e] = PAD;
+#endif
+}

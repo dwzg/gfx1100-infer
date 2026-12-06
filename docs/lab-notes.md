@@ -1267,6 +1267,88 @@ lower bound on the columns per workgroup instead of a number of workgroups (1,02
 5.75 ms); 96 workgroups (level with 160 on the 4-bit file, 12% slower on the 2-bit one when
 it applied to every format).
 
+<a id="item-31"></a>
+
+## 31. Qwen 4 deep in a context: the choice of blocks, and a benchmark that measured ties
+
+A token 30,000 tokens into a context cost 0.7 ms more than at the start, and
+[item 26](#item-26) had put most of that on the choice of attention blocks. The timeline of
+[item 30](#item-30) says where it goes, and that the number was not a real context's.
+
+**`--skip` is the worst case.** `gfxi bench --skip N` moves the position over caches filled
+with zeros. For Qwen 4 every block key is then zero and every block scores the same, so the
+choice counts every score in each of its four passes and then ranks the ties: the case a text
+never produces. `gfxi bench --text <file> -n <tokens> --deep` generates in the context the
+prompt left. What follows is 28,672 tokens into a text (these notes), `UD-Q4_K_S`.
+
+**The choice of blocks** (`q4_idx_pick_l`, one workgroup per query) is recorded beside the
+attention's three products, which take 24 us alone; with it the step took 43. It read the
+7,200 scores from memory seven times (four counting passes, one for the equal scores, two
+that take), and beside 20 MB of products each of those loads queues behind theirs.
+`q4_idx_take` gives a lane one word of 32 blocks, loads its scores once and keeps them in
+registers; the passes are then register and shared-memory work. Its sums over the lanes come
+from the subgroup's own (`subgroupExclusiveAdd`) and one total per subgroup, a pass is left
+out once all scores of the bin found are taken, and the equal scores are ranked only if not
+all of them are. The workgroup is 256, 512 or 1,024 lanes by the context's size. The step is
+26 us again: the choice is hidden behind the products. Over a zero cache it still shows (35
+us; every pass is 7,500 atomic additions to one counter).
+
+**The scores** (`q4_idx_score`, a lane per block) took 11.4 us for 3.7 MB of keys. The loop
+was over the key with the four heads inside: every four dimensions took four loads of the
+query through the scalar path, 128 in all, each waited for. With the key in registers and a
+head at a time the query comes 16 values a load: 9.3 us. A single query's scores are now
+dispatched for the whole context (the kernel leaves the blocks it does not see) instead of
+with a count read from the host's buffer: 0.8 us less.
+
+**The indexer's two products**, of the keys and of the queries, were recorded one after the
+other with their sums and the pooling between: five steps in a row. Side by side they are
+three (4.6 us less per layer).
+
+**The choice of experts**, at any depth: `q4_route_pick` let each of 256 lanes count the
+logits ahead of its own, 64 loads of four from shared memory, and that counting was the step
+(5.3 us; 2.8 with three eighths of it). A chosen expert is among the eight largest of its 32
+lanes, so `q4_route_pick8` counts within the 32 first and the eight of each 32 among those 64:
+24 loads instead of 64, 2.6 us.
+
+| | before | now |
+|---|---|---|
+| One token at the start, the pass alone (`UD-Q4_K_S` / `UD-IQ2_XXS`) | 186.4 / 203 tok/s | 190.5 / 210 |
+| 28,672 tokens into a text, the pass alone | 170.5 / 188.5 (with the old choice and dispatch) | 175.4 / 193.8 |
+| The same by the timeline | 5.99 ms | 5.74 |
+| `gfxi run` 28,772 tokens into the text | 166.4 | 174.6 (the same text) |
+| Over a zero cache at 30,000 (`--skip`) | 165.3 / 183.8 | 170.5 / 195.0 |
+| `gfxi run`, 400 tokens of code / prose / a rewrite | 178 to 180 | 183.7 / 185.3 / 182.7 |
+| the same with `--mtp` | 231.6 / 222.7 / 238.7 | 234.0 / 218.7 / 241.6 |
+
+(The prose task's acceptance moved from 168 of 231 to 165 of 235 with the experts' weights
+summed in another order: its text has the near-ties of [item 30](#item-30).)
+
+**Checked.** The new and the old choice give the same checksum of every query's blocks
+(`gfxi bench --blocks`), over the zero cache, where every score ties, and at the end of the
+text; the same 300 tokens after the text; the tiny models on the card and on Mesa's CPU
+driver; the reference at the start of a context (6.5e-4, batches of two 3.0e-4, the 2-bit
+file 7.7e-4).
+
+**What misled.** Three experiments that timed the choice with part of it disabled gave
+numbers that fitted no explanation: a kernel that computes something else also takes other
+branches afterwards, and the kernels after it get other work. Leaving the kernel early at
+successive points, with its loads kept alive, was what worked. And the tuning itself aimed
+at the tie case for an hour before the benchmark was suspected.
+
+Tried and not kept: the mixer's activation inside the up projection (`q4_hcact` as part of
+`mixup`: every workgroup sums the 32 partial results for the 256 values and reads its input
+from shared memory instead of through the scalar path: 6.2 us where the two steps take 5.7);
+counting without a branch per score, adding 0 for those that do not count (slower: the
+additions are what costs).
+
+**Deep, what is left** (per attention layer, us): the indexer's products 4.8 and their sums
+1.9, the query's rotation 6.7 (one lane per head walks its 128 values), the scores 9.4, then
+the three products 26 with the choice beside them, and after them the attention over the
+2,048 chosen positions: 5.3 to prepare, 12.7 for the scores, 7.3 for the softmax, 12.1 for
+the value sum, 4.1 to combine, 11.3 for the output product. The 23 us before the products
+are steps that hardly use the memory; the query's product (18 MB) could run beside them in
+pieces, which needs dispatches that start at a given workgroup.
+
 <a id="rules"></a>
 
 ## Two rules for measuring on this card

@@ -85,11 +85,12 @@ quantiser), and, for `matvec_q.comp`, `matvec_acc.glsl` and `matvec_formats.glsl
 | `matvec_q.comp` | `mixup_<fmt>` | Stream mixer, a single token: the up projection with the mixing applied (its rows are stored by element and stream) |
 | `q4_resnorm.comp` | `q4_resnorm`, `q4_resnorm4` (small batches: four elements per lane, every load sent first) | A block's output (or the experts' weighted sum and the shared expert) added back to each stream, and the streams normalised for the mixer that follows |
 | `q4_combine.comp` | `q4_combine` | The same residual without the norm, where no mixer follows at once (before the n-gram embedding and the logits) |
-| `q4_route.comp`, `q4_route_pick.comp` | `q4_route`, `q4_route_pick` | Expert routing: the router's logits in 16 column segments, then the choice of experts and their softmax weights |
+| `q4_route.comp`, `q4_route_pick.comp` | `q4_route`, `q4_route_pick`, `q4_route_pick8` | Expert routing: the router's logits in 16 column segments, then the choice of experts and their softmax weights; `8`: for at most eight experts, counting within 32 lanes first |
 | `q4_ple_gate.comp` | `q4_ple_gate` | n-gram embedding: the gate of each stream and the normalised gated value |
 | `q4_ple_conv.comp` | `q4_ple_conv` | n-gram embedding: the dilated causal convolution into the streams, and its history |
 | `q4_idx_pool.comp` | `q4_idx_pool` | Sparse attention: the indexer's keys into their cache, and the key of each completed block |
 | `q4_idx_query.comp`, `q4_idx_score.comp` | `q4_idx_query`, `q4_idx_score` | Sparse attention: the indexer's query normalised and rotated; the score of every block the query sees, one lane per block, as many workgroups as the context has blocks |
+| `q4_idx_take.comp` | `q4_idx_take`, `q4_idx_take_l` | Sparse attention: the choice of blocks from their scores, a lane per 32 blocks with the scores in registers (contexts of up to 1,024 words of blocks; `GFX_Q4_PICK_SCAN=1` for the kernels below) |
 | `q4_idx_select.comp` | `q4_idx_pick`, `q4_idx_pick_l`; `q4_idx_select` | Sparse attention: chooses the best blocks for a query (a top-k by the scores' bits); `_l`: and writes the positions it attends to as a list; `q4_idx_select`: scores them too, in the one workgroup (`GFX_Q4_IDX_OLD=1`) |
 | `q4_topwg.comp` | `q4_topwg` | The largest of every 256 logits of a coarse output projection (`coarse_q6_k`, a variant of `matvec_q.comp` that reads Q6_K's high bits only): the candidates whose rows `rows_q6_k` computes exactly, for the prediction block's guess |
 | `q4_mtp_in.comp` | `q4_mtp_in` | Multi-token-prediction block: its input rows, a token's embedding and the trunk's streams one position back, both normalised |

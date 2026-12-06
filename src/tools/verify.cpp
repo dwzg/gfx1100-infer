@@ -957,12 +957,12 @@ int cmd_test_guess(int argc, char **argv) {
 // like (one value, one bit, a run of lanes) says something about the cause.
 int cmd_test_repeat(int argc, char **argv) {
     if (argc < 1) {
-        fprintf(stderr, "usage: gfxi test-repeat <model.gguf> [--batch N] [--tokens N | -p <text | @file>] [--runs K] [--kv8] [--device name]\n");
+        fprintf(stderr, "usage: gfxi test-repeat <model.gguf> [--batch N] [--tokens N | -p <text | @file>] [--runs K] [--skip N] [--kv8] [--device name]\n");
         return 2;
     }
     std::string device, prompt;
     bool kv8 = false;
-    int batch = GpuModel::k_default_batch, runs = 8, n_tokens = 0;
+    int batch = GpuModel::k_default_batch, runs = 8, n_tokens = 0, skip = 0;
     for (int i = 1; i < argc; i++) {
         std::string a = argv[i];
         auto next = [&]() -> const char * {
@@ -974,6 +974,7 @@ int cmd_test_repeat(int argc, char **argv) {
         else if (a == "--batch") batch = atoi(next());
         else if (a == "--runs") runs = atoi(next());
         else if (a == "--tokens") n_tokens = atoi(next());
+        else if (a == "--skip") skip = atoi(next());   // at this position, over an all-zero cache (Qwen 4: every block scores the same)
         else if (a == "-p") prompt = read_arg_text(next());
         else throw std::runtime_error("unknown option " + a);
     }
@@ -987,7 +988,7 @@ int cmd_test_repeat(int argc, char **argv) {
     }
     if (n_tokens <= 0) n_tokens = batch;
     Device dev(device);
-    std::unique_ptr<GpuModel> engine = make_engine(dev, g, n_tokens + 64, kv8, 0.25, batch);
+    std::unique_ptr<GpuModel> engine = make_engine(dev, g, skip + n_tokens + 64, kv8, 0.25, batch);
     GpuModel &gpu = *engine;
     const int nv = (int)gpu.logits().size();
     std::vector<int32_t> toks(n_tokens);
@@ -997,6 +998,7 @@ int cmd_test_repeat(int argc, char **argv) {
     int bad_runs = 0;
     for (int r = 0; r < runs; r++) {
         gpu.reset();
+        if (skip > 0) gpu.skip_to(skip);
         gpu.eval(toks.data(), n_tokens);
         gpu.state_save(st);
         {

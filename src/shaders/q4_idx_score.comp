@@ -8,8 +8,7 @@
 // groups as the batch's last query sees blocks: a single query 30,000 positions into a context
 // then has 118 workgroups on the card instead of the four waves of the one it had, which took
 // 1.25 ms per layer. The query is the same in every lane and goes through the scalar path (see
-// attn_score.comp), four dimensions of each head at a time; HEADS and D are constants so that
-// the loops unroll.
+// attn_score.comp); HEADS and D are constants so that the loops unroll.
 #include "common.glsl"
 layout(local_size_x = 64) in;
 layout(constant_id = 0) const uint HEADS = 4u;
@@ -29,13 +28,16 @@ void main() {
     uint k0 = place(b * pc.kp) / pc.kp * (D / 4u), qb = t * HEADS * D;
     float s[HEADS];
     for (uint h = 0u; h < HEADS; h++) s[h] = 0.0;
-    for (uint i = 0u; i < D; i += 4u) {
-        vec4 f = pooled[k0 + (i >> 2)];
-        for (uint h = 0u; h < HEADS; h++) {
-            uint a = qb + h * D + i;
-            s[h] += f.x * q[a] + f.y * q[a + 1u] + f.z * q[a + 2u] + f.w * q[a + 3u];
+    // The whole key first, then head by head. (With the heads inside the loop over the key, every
+    // four dimensions took four loads of the query, 128 in all and each waited for: 11 us for a
+    // query 30,000 tokens deep, as much as its choice. A head at a time they are 16 values a load.)
+    vec4 f[D / 4u];
+    for (uint j = 0u; j < D / 4u; j++) f[j] = pooled[k0 + j];
+    for (uint h = 0u; h < HEADS; h++)
+        for (uint j = 0u; j < D / 4u; j++) {
+            uint a = qb + h * D + 4u * j;
+            s[h] += f[j].x * q[a] + f[j].y * q[a + 1u] + f[j].z * q[a + 2u] + f[j].w * q[a + 3u];
         }
-    }
     float sc = 0.0;
     for (uint h = 0u; h < HEADS; h++) sc += max(0.0, s[h]) * pc.scale;
     scr[t * pc.scr_stride + b] = floatBitsToUint(sc) & 0x7FFFFFFFu;

@@ -1009,6 +1009,9 @@ void GpuModel::q4_layer(Pass &pass, int il, const Buffer &res, bool &normed, con
             // each query that sees more blocks than its budget, the choice of blocks.
             p.label("indexer");
             matmul(p, ql.idx_k, a.h, q.ik, N);
+            // the queries' product beside the keys', so that their sums are one step and the keys'
+            // pooling and the queries' rotation another (in turn they were five)
+            if (!dense) matmul(p, ql.idx_q, a.h, q.iq, N);
             struct {
                 uint32_t d, kp, rope_dim, page_shift;
                 float eps;
@@ -1025,7 +1028,6 @@ void GpuModel::q4_layer(Pass &pass, int il, const Buffer &res, bool &normed, con
             if (dense) {
                 // nothing to choose: every query of the batch attends to all it sees
             } else if (q.idx_split) {
-                matmul(p, ql.idx_q, a.h, q.iq, N);
                 struct {
                     uint32_t heads, d, kp, n_top, rope_dim;
                     float eps;
@@ -1035,12 +1037,20 @@ void GpuModel::q4_layer(Pass &pass, int il, const Buffer &res, bool &normed, con
                     uint32_t kp, n_top, page_shift, scr_stride;
                     float scale;
                 } pc{ps.kp, ps.n_top, ps.page_shift, ps.scr_stride, ps.scale};
-                p.dispatch_indirect(dev_.pipeline("q4_idx_score", {ps.heads, ps.d}), {R(ctl_), R(q.iq), R(ql.pooled), R(pt_), W(q.scr)}, &pc, sizeof pc,
-                                    q.idx_ind.sub(0, 12));
-                if (pass.lists) p.dispatch(dev_.pipeline("q4_idx_pick_l"), {R(ctl_), R(q.scr), W(q.sel), W(gather_list_), W(gather_cnt_)}, &ps, sizeof ps, N);
-                else p.dispatch(dev_.pipeline("q4_idx_pick"), {R(ctl_), R(q.scr), W(q.sel)}, &ps, sizeof ps, N);
+                if (N == 1 && !env(Env::Q4_SCORE_INDIRECT))
+                    p.dispatch(dev_.pipeline("q4_idx_score", {ps.heads, ps.d}), {R(ctl_), R(q.iq), R(ql.pooled), R(pt_), W(q.scr)}, &pc, sizeof pc,
+                               ((uint32_t)n_ctx_ / ql.kp + 63) / 64);
+                else
+                    p.dispatch_indirect(dev_.pipeline("q4_idx_score", {ps.heads, ps.d}), {R(ctl_), R(q.iq), R(ql.pooled), R(pt_), W(q.scr)}, &pc, sizeof pc,
+                                        q.idx_ind.sub(0, 12));
+                // a lane per 32 blocks of the context where 1,024 lanes are enough for that (q4_idx_take.comp)
+                const uint32_t words = ((uint32_t)n_ctx_ / ql.kp + 31) / 32, lanes = words <= 256 ? 256 : words <= 512 ? 512 : 1024;
+                const bool take = words <= 1024 && !env(Env::Q4_PICK_SCAN);
+                if (pass.lists)
+                    p.dispatch(take ? dev_.pipeline("q4_idx_take_l", {lanes}) : dev_.pipeline("q4_idx_pick_l"),
+                               {R(ctl_), R(q.scr), W(q.sel), W(gather_list_), W(gather_cnt_)}, &ps, sizeof ps, N);
+                else p.dispatch(take ? dev_.pipeline("q4_idx_take", {lanes}) : dev_.pipeline("q4_idx_pick"), {R(ctl_), R(q.scr), W(q.sel)}, &ps, sizeof ps, N);
             } else {
-                matmul(p, ql.idx_q, a.h, q.iq, N);
                 p.dispatch(dev_.pipeline("q4_idx_select"), {R(ctl_), R(q.iq), R(ql.idx_q_norm), R(q.rot), R(ql.pooled), R(pt_), W(q.scr), W(q.sel)}, &ps,
                            sizeof ps, N);
             }
@@ -1081,7 +1091,7 @@ void GpuModel::q4_layer(Pass &pass, int il, const Buffer &res, bool &normed, con
             float scale;
         } pk{ne, U, scale};
         p.label("experts");
-        p.dispatch(dev_.pipeline("q4_route_pick"), {R(q.rpart), W(q.ids), W(q.wts)}, &pk, sizeof pk, N);
+        p.dispatch(dev_.pipeline(U <= 8 && !env(Env::Q4_PICK_ALL) ? "q4_route_pick8" : "q4_route_pick"), {R(q.rpart), W(q.ids), W(q.wts)}, &pk, sizeof pk, N);
         if (along) record_swiglu(pass, l, 2, true);
     }
     p.label("experts");
