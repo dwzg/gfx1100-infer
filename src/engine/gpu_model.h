@@ -59,10 +59,10 @@ class GpuModel {
     // GPU bytes one token of context costs, for a given cache type.
     static uint64_t bytes_per_token(const ModelDesc &d, bool kv8);
     // What an engine allocates on the card on first use, and sets aside when it sizes a context
-    // to the memory that is left: the pool for the partial results of products of batches of up
-    // to `batch` tokens, and what a guess needs: n_logits per guessed token, a copy of the
-    // recurrent `state`, and the recurrent layers' inputs for the replay.
-    static uint64_t first_use_bytes(int batch, uint64_t n_logits, uint64_t state, uint64_t replay = 0);
+    // to the memory that is left: the pool for the partial results of batched products, and what
+    // a guess needs: n_logits per guessed token, a copy of the recurrent `state`, and the
+    // recurrent layers' inputs for the replay.
+    static uint64_t first_use_bytes(uint64_t n_logits, uint64_t state, uint64_t replay = 0);
     ~GpuModel();
 
     // ---- Token streams ----
@@ -244,8 +244,7 @@ class GpuModel {
     uint32_t seg_target_q8_ = 320;   // workgroups a single-token product of a Q8_0 matrix is split for
     void flush_sums(Program &p);
     void watch_sums(Program &p);   // from here on, a step that touches a pending sum's result gets it summed first
-    uint64_t batch_part_bytes() const;
-    static uint64_t batch_part_bytes(int batch);
+    static uint64_t batch_part_bytes();
     Buffer batch_part(uint64_t bytes);
     struct Parts {
         Buffer buf;

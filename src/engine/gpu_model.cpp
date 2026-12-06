@@ -173,7 +173,7 @@ uint64_t GpuModel::first_use_bytes() const {
     for (const Buffer &b : state_bufs_) state += b.size;
     for (const Layer &l : layers_)
         if (l.recurrent) replay += 4ull * k_guess_max * (2ull * d_.dn_conv_dim() + 2ull * d_.dn_v_heads);
-    return first_use_bytes(batch_cap_, (uint64_t)d_.n_vocab, state, replay);
+    return first_use_bytes((uint64_t)d_.n_vocab, state, replay);
 }
 
 void GpuModel::init_context(uint64_t reserve_bytes, uint64_t fixed, int n_caches, uint64_t extra_per_pos) {

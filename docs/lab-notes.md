@@ -1149,7 +1149,7 @@ to 218 tok/s, and 413 to 435 where lookup carries most of the reply; the same re
 (Those guesses were paying for a full card: 265 to 269 since [item 33](#item-33).)
 
 **What it costs.** 0.55 GiB more weights on the card and a cache for a 41st layer: the
-largest context beside the 4-bit file falls from 90,112 to 60,416 tokens (68,608 to 40,960
+largest context beside the 4-bit file falls from 90,112 to 60,416 tokens (80,896 to 51,200
 since [item 33](#item-33)). Prompts are 3 to
 4% slower (4,440 to 4,302 tok/s on 2,048 benchmark tokens, 3,900 to 3,751 on the text), a
 token that is not guessed 2.6% (5.79 to 5.95 ms). So it is a switch, off by default.
@@ -1569,7 +1569,7 @@ Now the size of a context that fills the card leaves room for what is allocated 
 use (`first_use_bytes`): the pool of partial results, the logits of 16 guessed tokens, a
 copy of the recurrent state, and the recurrent layers' inputs for the replay. Inkling is
 left as it was: its products are not split and 0.55 GiB stay free after a long prompt and
-guesses. `gfxi plan` counts the same, for batches of 256.
+guesses. `gfxi plan` counts the same.
 
 | The server at its default context, a 300-token reply, greedy | before | now |
 |---|---|---|
@@ -1580,24 +1580,27 @@ guesses. `gfxi plan` counts the same, for batches of 256.
 | Qwen 3.8, lookup (129 of 167 right, 259 tokens) | 77 to 80 | 84.5 |
 
 It is paid in context, which the earlier figures promised and the first pass then took from
-the reserve:
+the reserve. Most of that was the pool: five buffers of 4 * 47,104 bytes per token of the
+batch capacity, 480 MiB for batches of 512 and 960 for 1,024, from a bound on the parts of
+one token's product times the batch. The bound was the wrong way round. A product is split
+only while it has fewer waves than its target (960 on the matrix instructions, at most
+2,560 workgroups on the portable kernels), so the more tokens a batch has, the fewer parts:
+parts * rows * tokens stays under 64 * 960 * 128 floats, 30 MiB, whatever the batch. Five
+buffers of that are 150 MiB, and no product is split differently (the logits' checksums
+for batches of 17 to 1,024 tokens are the same).
 
-| Largest context (`--ctx max`, desktop running, 0.25 GiB reserved) | before | now |
-|---|---|---|
-| Qwen 4 `UD-Q4_K_S`, batches of 256 / 512 / 1,024 | 98,304 / 90,112 / 75,776 | 83,968 / 68,608 / 37,888 |
-| with `--mtp` (batches of 512) | 60,416 | 40,960 |
-| with the 8-bit cache | not measured | 102,400 |
-| Qwen 3.8 `UD-Q4_K_XL`, half precision / 8-bit | 118,784 / 218,112 | 111,616 / 203,776 |
-
-Most of it is the pool: five buffers of 4 * batch * 49,152 bytes, 480 MiB for batches of
-512 and 960 for 1,024, sized for the widest split of the widest matrix, and the split of a
-product is bounded by it. A pool that follows the model's matrices would give most of the
-context back; a different bound changes how products are split, and with that the rounding.
+| Largest context (`--ctx max`, desktop running, 0.25 GiB reserved) | before | first use counted | and the pool at 30 MiB a buffer |
+|---|---|---|---|
+| Qwen 4 `UD-Q4_K_S`, batches of 256 / 512 / 1,024 | 98,304 / 90,112 / 75,776 | 83,968 / 68,608 / 37,888 | 88,064 / 80,896 / 65,536 |
+| with `--mtp` (batches of 512) | 60,416 | 40,960 | 51,200 |
+| with the 8-bit cache | not measured | 102,400 | 120,832 |
+| Qwen 3.8 `UD-Q4_K_XL`, half precision / 8-bit | 118,784 / 218,112 | 111,616 / 203,776 | 112,640 / 206,848 |
 
 **Checked.** The replies are the same bytes before and after, and with and without the
-guesses. After two requests 0.42 GiB are free on the card (Qwen 4 with `--mtp`), 0.35 GiB
-for Qwen 3.8, and the memory the driver keeps in system memory does not grow with the first
-guess. The checksums of Qwen 3.8 and Inkling are unchanged at a fixed context.
+guesses. After two requests 0.46 GiB are free on the card (Qwen 4 with `--mtp`), 0.38
+for Qwen 3.8, and what the driver keeps in system memory does not grow with the first
+guess, nor with a prompt of 18,879 tokens in batches of 512 or 1,024. The checksums of
+Qwen 3.8 and Inkling are unchanged at a fixed context.
 
 ## Two rules for measuring on this card
 
