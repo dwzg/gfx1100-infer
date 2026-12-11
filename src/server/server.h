@@ -29,6 +29,12 @@ struct ServerOptions {
     ContextCache::Options cache;
     bool mtp = false;   // speculative decoding: where lookup has no guess, the first choice of the model's multi-token-prediction block (Qwen 4)
     int lookup = 4;   // speculative decoding: guess the next tokens where the last `lookup` repeat something in the context (0: off)
+    // Reasoning tokens after which the server writes the end of the reasoning itself, so that the reply's answer still
+    // fits: three quarters of the request's max_tokens, at most this many if positive; 0: never. A request's own thinking budget lowers it.
+    int think_budget = -1;
+    // Steps repeated at the end of a conversation (core/chat.h, trailing_repeat): from repeat_note times on the model is
+    // told so in a note after the last tool result; at repeat_stop times the server answers in its place. 0: not.
+    int repeat_note = 3, repeat_stop = 10;
     int idle_exit = 0;   // seconds without a connection after which the server exits, giving the card back (0: never)
 };
 

@@ -46,6 +46,8 @@ ReplyParser::ReplyParser(const ChatTemplate &t, const Json &tools, bool in_reaso
     if (inkling_) xml_ = false;
 }
 
+bool ReplyParser::reasoning() const { return state_ == State::Reasoning; }
+
 void ReplyParser::feed(std::string_view text, std::vector<ReplyEvent> &out) {
     if (stopped_) return;
     buf_ += text;

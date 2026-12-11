@@ -22,6 +22,7 @@
 #include <thread>
 #include <unordered_map>
 
+#include "core/chat.h"
 #include "core/lookup.h"
 #include "core/tokenizer.h"
 #include "engine/gpu_model.h"
@@ -256,6 +257,7 @@ class Service {
     Service(GpuModel &model, const Tokenizer &tok, const ChatTemplate &tmpl, const ServerOptions &opt)
         : tok_(tok), tmpl_(tmpl), opt_(opt), cache_(model, opt.cache) {
         if (!tmpl.body_end.empty()) body_end_ids_ = tok.encode(tmpl.body_end, false, true);
+        if (tmpl.reasoning && tmpl.family != ChatTemplate::Family::Inkling) think_close_ids_ = tok.encode("</think>", false, true);
     }
 
     void handle(Conn &c, const HttpRequest &req) {
@@ -391,7 +393,26 @@ class Service {
                 fclose(f);
             }
         }
-        const Json body = parse_body(req);
+        const Json asked = parse_body(req);
+        // A model can take its next step from its last ones in the context, and with every copy
+        // the next is surer: one session made the same call 262 times, another two calls in turn,
+        // until the context was full. The model is told (a note after the last result), and if
+        // it goes on regardless the server answers in its place, which ends the client's turn.
+        const Repeat repeat = opt_.repeat_note > 0 || opt_.repeat_stop > 0 ? trailing_repeat(asked["messages"]) : Repeat{};
+        const bool stop_repeat = opt_.repeat_stop > 0 && repeat.times >= opt_.repeat_stop;
+        Json noted;
+        if (opt_.repeat_note > 0 && repeat.times >= opt_.repeat_note && !stop_repeat) {
+            noted = asked;
+            noted.set("messages", with_repeat_note(asked["messages"], repeat));
+        }
+        const Json &body = noted.is_null() ? asked : noted;
+        std::string canned;
+        if (stop_repeat)
+            canned =
+                "Stopped by the server that runs the model: the model was repeating itself. " +
+                (repeat.period == 1 ? "The same tool call was made " + std::to_string(repeat.times) + " times in a row"
+                                    : "The same " + std::to_string(repeat.period) + " tool calls were made " + std::to_string(repeat.times) + " times over") +
+                ", with the same result each time. Say how to go on, or what it should do differently.";
         const bool stream = body["stream"].boolean(false);
         const std::string model = body["model"].is_string() ? body["model"].str() : opt_.model_id;
         Built b = build(body);
@@ -515,13 +536,33 @@ class Service {
             bool complete = false;
             // Sample the next token from its logits and do everything with it except give it to
             // the engine. Negative: the reply ends here, the token (if any) is not to be evaluated.
+            // A model that reasons until max_tokens cuts it off has answered nothing, and a client
+            // that asks again gets the same (Qwen 4 at high effort does this on a hard question:
+            // sixteen thousand tokens of "let me reconsider"). Past the budget the end of the
+            // reasoning is written for it, and it goes on from there to the answer.
+            int think_budget = opt_.think_budget == 0 ? 0 : max_tokens - max_tokens / 4;
+            if (opt_.think_budget > 0) think_budget = std::min(think_budget, opt_.think_budget);
+            if (const int64_t asked = body["thinking"]["budget_tokens"].integer(0); asked > 0 && think_budget > 0)
+                think_budget = (int)std::min<int64_t>(think_budget, asked);
+            if (think_close_ids_.empty()) think_budget = 0;
+            int n_reasoning = 0;
+            bool think_closed = false;
+            std::deque<int32_t> forced;
             auto step = [&](const LogitView &logits) -> int32_t {
                 if (cancelled) return -1;
                 if (n_out >= max_tokens) {
                     stop_reason = "max_tokens";
                     return -1;
                 }
-                const int32_t token = sampler.sample(logits);
+                int32_t token;
+                if (!forced.empty()) {
+                    token = forced.front();
+                    forced.pop_front();
+                } else if (think_budget > 0 && !think_closed && n_reasoning >= think_budget && parser.reasoning()) {
+                    think_closed = true;
+                    token = think_close_ids_[0];
+                    forced.assign(think_close_ids_.begin() + 1, think_close_ids_.end());
+                } else token = sampler.sample(logits);
                 if (tok_.is_eog(token)) {
                     complete = true;
                     return -1;
@@ -529,6 +570,7 @@ class Service {
                 n_out++;
                 raw.push_back(token);
                 parser.feed(tok_.piece(token), events);
+                n_reasoning += parser.reasoning();
                 deliver();
                 if (parser.stopped()) {
                     stop_reason = "stop_sequence";
@@ -551,7 +593,13 @@ class Service {
                 for (int32_t t : b.ids) lookup.push(t);
             int run_len = 4, n_guesses = 0, n_guessed = 0, n_right = 0, n_drafts = 0, n_drafts_right = 0;
             std::vector<int32_t> followed;
-            for (int32_t token = step(cache_.view()); token >= 0;) {
+            if (!canned.empty()) {
+                parser.feed((parser.reasoning() ? "</think>" : "") + canned, events);
+                deliver();
+                complete = true;
+                n_out = (int)tok_.encode(canned, false, false).size();
+            }
+            for (int32_t token = canned.empty() ? step(cache_.view()) : -1; token >= 0;) {
                 int32_t group[16] = {token};
                 int n = 1;
                 if (guessing) {
@@ -598,13 +646,17 @@ class Service {
             }
             if (n_guesses) logf("lookup: %d guesses of %d tokens in all, %d right", n_guesses, n_guessed, n_right);
             if (n_drafts) logf("mtp: %d guesses, %d right", n_drafts, n_drafts_right);
+            if (repeat.times >= 2 && (!noted.is_null() || stop_repeat))
+                logf("the last %d step(s) of the conversation, %d times over: %s", repeat.period, repeat.times,
+                     stop_repeat ? "answered in the model's place (--repeat-stop)" : "the model is told (--repeat-note)");
+            if (think_closed) logf("reasoning ended by the server after %d tokens (--think-budget)", n_reasoning);
             t_gen = seconds_since(t1);
             parser.finish(complete, events);
             deliver();
             if (complete && parser.has_tool_call()) stop_reason = "tool_use";
             blocks = parser.blocks();
             if (complete) raw.insert(raw.end(), body_end_ids_.begin(), body_end_ids_.end());   // part of the message as it is sent back
-            if (!cancelled) remember(blocks, std::move(raw));
+            if (!cancelled && canned.empty()) remember(blocks, std::move(raw));
         } catch (const ContextFull &e) {
             if (!stream) throw;
             es.event("error", Json::object().set("type", "error").set("error", Json::object().set("type", "invalid_request_error").set("message", e.what())));
@@ -664,6 +716,7 @@ class Service {
     std::unordered_map<std::string, std::vector<int32_t>> generated_;   // reply body text -> the tokens it was generated as
     std::deque<std::string> generated_order_;
     std::vector<int32_t> body_end_ids_;
+    std::vector<int32_t> think_close_ids_;   // "</think>" where the format ends reasoning with it
 };
 
 void serve_connection(Service &svc, int fd) {

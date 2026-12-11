@@ -79,6 +79,18 @@ What the server does with a request:
   same way, after a restart or in a new session, starts from the file instead of processing
   Claude Code's whole prompt again. The eight most recently used files are kept; for Qwen 3.8 27B
   with the 8-bit cache a file is roughly 35 KiB per token plus 150 MiB.
+- **Ends reasoning that would use up the reply.** A model that reasons until `max_tokens` cuts
+  it off has answered nothing, and the client's next attempt ends the same way. After three
+  quarters of the request's `max_tokens` (`--think-budget N`: after N tokens if that is fewer; the
+  request's own thinking budget if that is fewer still; `0`: never) the server writes the `</think>` itself, and
+  the model goes on to its answer with the reasoning it has.
+- **Notices a model that repeats itself.** A model can copy its next step from its last ones in
+  the context, and every copy makes the next surer: the same tool call again and again, or two
+  in turn, each with the same result, until the context is full. When the last calls and their
+  results have come three times over (`--repeat-note N`), the server adds a note after the last
+  result that says so; at ten times (`--repeat-stop N`) it answers in the model's place, which
+  ends the client's turn. Calls whose results differ (waiting for something that changes) are
+  not counted; `0` turns either off.
 - **Keeps reasoning in the conversation.** Earlier reasoning stays in the prompt (as Qwen 3.8's
   template does by default), so the conversation only ever grows at its end. `--drop-thinking`
   follows templates that drop it instead, at the cost of reprocessing each turn.
