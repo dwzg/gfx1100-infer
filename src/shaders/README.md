@@ -143,6 +143,17 @@ Its large model (`src/video/keyframes.cpp`) shares that layout and `relay_unfold
 | `wan_soft.comp` | `wan_soft` | Softmax over the tokens of the text |
 | `relay_act.comp` | `relay_gelu` | GELU in place |
 
+RIFE, frames between frames (`src/video/interpolate.cpp`), is convolutions through `relay_unfold` (with its own
+activations: `rife_unfold`, `rife_unfold_leaky`, `rife_unfold_frame`) and `vid_linear_tiled`, and:
+
+| File | Kernels | Purpose |
+|---|---|---|
+| `rife_pad.comp` | `rife_pad` | A frame mirrored up to a multiple of 64 pixels |
+| `rife_in.comp` | `rife_in`, `rife_in_first` | What a block sees: frames and features moved along the flow so far, at the block's scale. Only the pixels that count there are worked out |
+| `rife_res.comp` | `rife_res`, `rife_res_first` | Residual and leaky ReLU |
+| `rife_flow.comp` | `rife_flow` | Adds a block's result to the flow at full size |
+| `rife_out.comp` | `rife_out` | The frame in between, 16-bit RGB |
+
 ## Measurement
 
 | File | Kernels | |

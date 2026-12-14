@@ -4,7 +4,8 @@
 // For a 3x3 convolution with a border of zeros: writes the 9 pixels under the filter for every output pixel
 // as one row, so that the convolution is a product with one matrix (pack_conv33).
 //   S  PICTURE: 16-bit RGB, continued past its edge by its last pixels up to rows x cols, taken to -1 .. 1;
-//      otherwise the features of the layer before, row by row in tiles (vid_tiled.glsl), through SiLU
+//      otherwise the features of the layer before, row by row in tiles (vid_tiled.glsl), through SiLU,
+//      with LEAKY through a leaky ReLU, with PLAIN as they are; RASTER: a frame of four values per pixel
 //   T  output pixels x (9 x channels) in tiles, row by row or, for `blocks`, in blocks of 4 x 4
 #include "common.glsl"
 #include "vid_tiled.glsl"
@@ -33,8 +34,18 @@ void main() {
             const uint p = (min(y, pc.pic_rows - 1u) * pc.pic_cols + min(x, pc.pic_cols - 1u)) * 3u;
             v = f16vec4(vec4(vec3(uint(src[p]), uint(src[p + 1u]), uint(src[p + 2u])) * (2.0 / 65535.0) - 1.0, 0.0));
 #else
+#ifdef RASTER
+            v = src[y * pc.cols + x];
+#else
             const vec4 s = vec4(src[tiled(y * pc.cols + x, ch, pc.ss)]);
+#if defined(LEAKY)
+            v = f16vec4(max(s, 0.2 * s));
+#elif defined(PLAIN)
+            v = f16vec4(s);
+#else
             v = f16vec4(s / (1.0 + exp(-s)));
+#endif
+#endif
 #endif
         }
         t[tiled(pixel, k * pc.c4 + ch, pc.ts)] = v;

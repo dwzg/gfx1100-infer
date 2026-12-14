@@ -1,0 +1,19 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+// X = leaky ReLU (0.2) of X + Y times a factor per channel; FIRST: of X alone. A workgroup per tile of 16 tokens x 16 columns.
+#include "common.glsl"
+layout(local_size_x = 64) in;
+layout(binding = 0) buffer BX { f16vec4 x[]; };
+#ifndef FIRST
+layout(binding = 1) readonly buffer BY { f16vec4 y[]; };
+layout(binding = 2) readonly buffer BB { vec4 beta[]; };
+#endif
+layout(push_constant) uniform PC { uint stride; } pc;   // elements per token, the same in both
+void main() {
+    const uint at = gl_WorkGroupID.y * 4u * pc.stride + gl_WorkGroupID.x * 64u + gl_LocalInvocationIndex;
+    vec4 v = vec4(x[at]);
+#ifndef FIRST
+    v += vec4(y[at]) * beta[gl_WorkGroupID.x * 4u + gl_LocalInvocationIndex % 4u];
+#endif
+    x[at] = f16vec4(max(v, 0.2 * v));
+}

@@ -1,0 +1,16 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+// A frame in 16-bit RGB as RIFE takes it: 0 to 1, mirrored at the right and bottom up to rows x cols.
+#include "common.glsl"
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(binding = 0) readonly buffer BS { uint16_t src[]; };
+layout(binding = 1) writeonly buffer BD { f16vec4 dst[]; };
+layout(push_constant) uniform PC { uint pic_rows, pic_cols, rows, cols; } pc;
+void main() {
+    uvec2 p = gl_GlobalInvocationID.xy;
+    const uint to = p.y * pc.cols + p.x;
+    if (p.x >= pc.pic_cols) p.x = 2u * (pc.pic_cols - 1u) - p.x;
+    if (p.y >= pc.pic_rows) p.y = 2u * (pc.pic_rows - 1u) - p.y;
+    const uint i = (p.y * pc.pic_cols + p.x) * 3u;
+    dst[to] = f16vec4(vec4(uint(src[i]), uint(src[i + 1u]), uint(src[i + 2u]), 0) / 65535.0);
+}

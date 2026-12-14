@@ -1,0 +1,18 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+// Adds what a block of RIFE found, at 1/scale of the frame's size, to the flow at full size.
+#include "rife.glsl"
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(binding = 0) readonly buffer B0 { f16vec4 block[]; };
+layout(binding = 1) buffer B1 { vec4 flow[]; };
+layout(push_constant) uniform PC { int rows, cols, scale; uint first; } pc;
+int wide;
+#define FOUND(x, y) vec4(block[in_block(x, y, wide, 0u)])
+void main() {
+    const ivec2 p = ivec2(gl_GlobalInvocationID.xy), size = ivec2(pc.cols, pc.rows) / pc.scale;
+    wide = size.x;
+    const Near n = near((vec2(p) + 0.5) / float(pc.scale) - 0.5, size);
+    const vec4 f = MIX4(FOUND, n) * float(pc.scale);
+    const uint to = uint(p.y * pc.cols + p.x);
+    flow[to] = pc.first != 0u ? f : flow[to] + f;
+}

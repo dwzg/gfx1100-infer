@@ -243,6 +243,14 @@ gfx_shader(relay_out relay_out.comp)
 gfx_shader(relay_out_matched relay_out.comp MATCH)
 gfx_shader(relay_mean relay_mean.comp)
 gfx_shader(relay_blur relay_mean.comp BLUR)
+gfx_shader(rife_unfold relay_unfold.comp PLAIN)
+gfx_shader(rife_unfold_leaky relay_unfold.comp LEAKY)
+gfx_shader(rife_unfold_frame relay_unfold.comp RASTER)
+foreach(k pad in flow res out)
+  gfx_shader(rife_${k} rife_${k}.comp)
+endforeach()
+gfx_shader(rife_in_first rife_in.comp FIRST)
+gfx_shader(rife_res_first rife_res.comp FIRST)
 foreach(k norm rms heads soft patch)
   gfx_shader(wan_${k} wan_${k}.comp)
 endforeach()
@@ -288,7 +296,7 @@ add_executable(gfxi
 target_link_libraries(gfxi PRIVATE gfxserver)
 
 # The video upscaler: its own program on the same Vulkan layer.
-add_executable(gfxv src/video/bench.cpp src/video/main.cpp src/video/keyframes.cpp src/video/pack.cpp src/video/relay.cpp src/video/vae.cpp)
+add_executable(gfxv src/video/bench.cpp src/video/main.cpp src/video/interpolate.cpp src/video/keyframes.cpp src/video/pack.cpp src/video/relay.cpp src/video/vae.cpp)
 target_link_libraries(gfxv PRIVATE gfxgpu)
 
 # Tests that need neither a model nor a GPU. The others are run by tests/run_tests.sh.
