@@ -14,6 +14,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <fstream>
 #include <future>
 #include <sstream>
 #include <map>
@@ -490,62 +491,93 @@ int test_interpolate(const char *path, const char *reference) {
     return ok ? 0 : 1;
 }
 
-// A frame rate as ffmpeg writes it: 24 or 24000/1001
-std::pair<uint64_t, uint64_t> rate(const std::string &s) {
-    const size_t slash = s.find('/');
-    const uint64_t a = std::stoull(s), b = slash == std::string::npos ? 1 : std::stoull(s.substr(slash + 1));
-    if (!a || !b || a > 10000000 || b > 10000000) throw std::runtime_error(s + " is no frame rate");
-    return {a, b};
+// What `gfxv interpolate` writes, a line per frame: "a b t", the frame at t, 0 to below 1, from frame a of the input to
+// frame b. With t = 0 it is a itself.
+struct Between {
+    uint64_t a, b;
+    float t;
+};
+
+std::vector<Between> schedule(const char *path) {
+    std::ifstream file(path);
+    if (!file) throw std::runtime_error(std::string("cannot read ") + path);
+    std::vector<Between> all;
+    uint64_t in_use[2] = {0, 0};   // frames are read once and only two are kept: nothing before them, or between them
+    for (std::string line; std::getline(file, line);) {
+        std::istringstream words(line);
+        Between f{};
+        const bool read = (bool)(words >> f.a >> f.b >> f.t) && f.t >= 0 && f.t < 1 && (f.t == 0 || f.b > f.a);
+        if (read && f.t == 0) f.b = f.a;
+        const auto kept = [&](uint64_t n) { return n == in_use[0] || n >= in_use[1]; };
+        if (!read || !kept(f.a) || !kept(f.b)) throw std::runtime_error(std::string(path) + ", line " + std::to_string(all.size() + 1) + ": " + line);
+        if (f.a >= in_use[1] && f.a == f.b) in_use[0] = in_use[1] = f.a;
+        else if (f.a != f.b) in_use[0] = f.a, in_use[1] = f.b;
+        all.push_back(f);
+    }
+    if (all.empty()) throw std::runtime_error(std::string(path) + " is empty");
+    return all;
 }
 
-// Frames of rows x columns in 16-bit RGB from stdin at one rate to stdout at another. `cuts`: the frames that start a
-// new scene; there is nothing in between them and the frame before, so the nearer one is repeated.
-int interpolate(const char *path, uint32_t rows, uint32_t cols, const std::string &from, const std::string &to, const std::vector<uint64_t> &cuts,
-                bool profile) {
+// Frames of rows x columns in 16-bit RGB from stdin, those of the schedule to stdout
+int interpolate(const char *path, uint32_t rows, uint32_t cols, const char *list, bool profile) {
     const auto t0 = std::chrono::steady_clock::now();
-    const auto [a, b] = rate(from);
-    const auto [c, d] = rate(to);
-    const uint64_t step = a * d, whole = b * c;   // a frame that comes out is step / whole frames that go in after the last
+    const std::vector<Between> frames = schedule(list);
     SafeTensors model(path);
     Device dev;
     dev.set_timeline(profile);
     Interpolator net(dev, model, rows, cols);
     const size_t values = (size_t)rows * cols * 3;
-    std::vector<uint16_t> ring[3];   // the two frames in use and one that may still be written
-    for (auto &r : ring) r.resize(values);
+    constexpr uint64_t none = ~0ull;
+    struct Held {
+        uint64_t number = none;
+        std::vector<uint16_t> rgb;
+    } held[3];   // the two frames in use and one that may still be written
+    for (Held &h : held) h.rgb.resize(values);
     std::future<bool> written;
+    const uint16_t *writing = nullptr;
     const auto settle = [&] {
         if (written.valid() && !written.get()) throw std::runtime_error("write failed");
+        writing = nullptr;
     };
     const auto write = [&](const uint16_t *frame) {
         settle();
+        writing = frame;
         written = std::async(std::launch::async, [=] { return fwrite(frame, 2, values, stdout) == values; });
     };
-    uint64_t read = 0, on_card = 0, out = 0;   // frames read, the same given to the card, frames written
-    const auto next = [&] {
-        if (fread(ring[read % 3].data(), 2, values, stdin) != values) return false;
-        read++;
-        return true;
-    };
-    bool more = next() && next();
-    if (!read) throw std::runtime_error("no frames");
-    for (;; out++) {
-        const uint64_t at = out * step, frame = at / whole, rest = at % whole;
-        while (more && read < frame + 2) more = next();
-        if (frame >= read) break;
-        const float time = (float)rest / (float)whole;
-        if (!rest || frame + 1 >= read) write(ring[frame % 3].data());
-        else if (std::binary_search(cuts.begin(), cuts.end(), frame + 1)) write(ring[(frame + (time >= .5f)) % 3].data());
-        else {
-            // the card keeps the last two it was given
-            for (uint64_t f = std::max(on_card, frame); f < frame + 2; f++) net.put(ring[f % 3].data());
-            on_card = frame + 2;
-            write(net.between(time));
+    uint64_t read = 0;
+    // Frame n of the input, without giving up frame `keep`
+    const auto get = [&](uint64_t n, uint64_t keep) -> const uint16_t * {
+        Held *to = nullptr;
+        for (Held &h : held) {
+            if (h.number == n) return h.rgb.data();
+            const bool empty = h.number == none;
+            if ((empty || h.number != keep) && h.rgb.data() != writing && (!to || empty || (to->number != none && h.number < to->number))) to = &h;
         }
+        to->number = none;
+        for (; read <= n; read++)
+            if (fread(to->rgb.data(), 2, values, stdin) != values)
+                throw std::runtime_error("the input ends after " + std::to_string(read) + " frames, frame " + std::to_string(n) + " is needed");
+        to->number = n;
+        return to->rgb.data();
+    };
+    uint64_t older = none, newer = none;   // on the card
+    for (const Between &f : frames) {
+        if (f.a == f.b) {
+            write(get(f.a, none));
+            continue;
+        }
+        if (older != f.a || newer != f.b) {
+            const uint16_t *a = get(f.a, f.b), *b = get(f.b, f.a);
+            if (newer != f.a) net.put(a);
+            net.put(b);
+            older = f.a, newer = f.b;
+        }
+        write(net.between(f.t));
     }
     settle();
     if (fflush(stdout)) throw std::runtime_error("write failed");
-    fprintf(stderr, "%llu frames from %llu in %.1f s, %.1f GiB on the card\n", (unsigned long long)out, (unsigned long long)read,
+    while (fread(held[0].rgb.data(), 2, values, stdin) == values) read++;   // whoever writes them should not fail
+    fprintf(stderr, "%zu frames from %llu in %.1f s, %.1f GiB on the card\n", frames.size(), (unsigned long long)read,
             std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count(), (double)dev.allocated_bytes() / (1 << 30));
     if (profile) print_profile(dev);
     return 0;
@@ -675,19 +707,8 @@ int main(int argc, char **argv) {
     try {
         if (argc >= 3 && !strcmp(argv[1], "test-linear")) return test_linear(argv[2], argc > 3 ? (uint32_t)std::stoul(argv[3]) : 4080);
         if (argc == 3 && !strcmp(argv[1], "test-window")) return test_window(argv[2]);
-        if (argc >= 7 && !strcmp(argv[1], "interpolate")) {
-            bool profile = false;
-            std::vector<uint64_t> cuts;
-            for (int i = 7; i < argc; i++) {
-                if (!strcmp(argv[i], "--profile")) profile = true;
-                else if (!strcmp(argv[i], "--cuts") && i + 1 < argc) {
-                    std::stringstream list(argv[++i]);
-                    for (std::string cut; std::getline(list, cut, ',');) cuts.push_back(std::stoull(cut));
-                    std::sort(cuts.begin(), cuts.end());
-                } else throw std::runtime_error(std::string("unknown option ") + argv[i]);
-            }
-            return interpolate(argv[2], (uint32_t)std::stoul(argv[3]), (uint32_t)std::stoul(argv[4]), argv[5], argv[6], cuts, profile);
-        }
+        if ((argc == 6 || (argc == 7 && !strcmp(argv[6], "--profile"))) && !strcmp(argv[1], "interpolate"))
+            return interpolate(argv[2], (uint32_t)std::stoul(argv[3]), (uint32_t)std::stoul(argv[4]), argv[5], argc == 7);
         if (argc >= 7 && !strcmp(argv[1], "relay")) {
             bool match = false, profile = false;
             uint64_t seed = 42;
@@ -712,8 +733,9 @@ int main(int argc, char **argv) {
                         "       gfxv decode <vae.safetensors> <latent.safetensors> <frames.rgb16f | -> [--profile]\n"
                         "       gfxv relay  <large.safetensors> <small.safetensors> <rows> <columns> <2 | 4> [--match] [--seed N] [--profile]\n"
                         "               stdin: scenes, each its number of frames (32 bits) and the frames in rgb48; stdout: the frames enlarged\n"
-                        "       gfxv interpolate <rife.safetensors> <rows> <columns> <rate in> <rate out> [--cuts FRAME,...] [--profile]\n"
-                        "               stdin: frames in rgb48; stdout: the same at the other rate; cuts: frames that start a scene\n"
+                        "       gfxv interpolate <rife.safetensors> <rows> <columns> <schedule> [--profile]\n"
+                        "               stdin: frames in rgb48; stdout: a frame for each line \"a b t\" of the schedule, at t (0 to below 1)\n"
+                        "               from frame a to frame b, counted from 0 and never going back; t = 0: frame a as it is\n"
                         "       gfxv test-interpolate <rife.safetensors> <reference.safetensors>\n"
                         "       gfxv test-keyframes <large.safetensors> <reference.safetensors>\n"
                         "       gfxv test-relay <decoder.safetensors> <reference.safetensors>\n"
