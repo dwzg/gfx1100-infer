@@ -115,5 +115,12 @@ shown = client.messages.count_tokens(model=model, tools=TOOLS, messages=[{'role'
     {'type': 'image', 'source': {'type': 'base64', 'media_type': 'image/png', 'data': PIXEL}}, {'type': 'text', 'text': ask[0]['content']}]}]).input_tokens
 check('a picture becomes a note that it cannot be seen', plain + 15 < shown < plain + 60, f'{shown - plain} tokens more')
 
+# 10. A request that forbids tool calls gets none, with its tools still in it: Claude Code asks for
+# its summary that way when it compacts a conversation.
+for name, extra, last in (('tool_choice none', {'tool_choice': {'type': 'none'}}, 'Read notes.txt now.'),
+                          ('a text-only instruction', {}, 'Read notes.txt now.\n\nCRITICAL: Respond with TEXT ONLY. Do NOT call any tools.')):
+    m = client.messages.create(model=model, max_tokens=200, system=SYSTEM, tools=TOOLS, messages=[{'role': 'user', 'content': last}], **extra)
+    check(f'no tool call under {name}', m.stop_reason != 'tool_use' and all(b.type != 'tool_use' for b in m.content), f'{m.stop_reason}: {[b.type for b in m.content]}')
+
 print('FAILED: ' + ', '.join(failed) if failed else 'ALL SERVER CHECKS PASSED')
 sys.exit(1 if failed else 0)

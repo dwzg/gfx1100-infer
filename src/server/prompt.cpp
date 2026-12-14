@@ -85,6 +85,21 @@ bool server_run_tool(const Json &tool) {
     return false;
 }
 
+}   // namespace
+
+bool tools_forbidden(const Json &req) {
+    if (req["tool_choice"]["type"].str() == "none") return true;
+    const auto &messages = req["messages"].items();
+    if (messages.empty() || messages.back()["role"].str() != "user") return false;
+    const Json &content = messages.back()["content"];
+    if (content.is_string()) return content.str().find("Do NOT call any tools") != std::string::npos;
+    for (const Json &b : content.items())
+        if (b["type"].str() == "text" && b["text"].str().find("Do NOT call any tools") != std::string::npos) return true;
+    return false;
+}
+
+namespace {
+
 // Text of a content value: a string, or the text blocks of an array (other block types are named).
 std::string plain_text(const Json &content, const char *sep) {
     if (content.is_string()) return content.str();

@@ -91,6 +91,12 @@ What the server does with a request:
   result that says so; at ten times (`--repeat-stop N`) it answers in the model's place, which
   ends the client's turn. Calls whose results differ (waiting for something that changes) are
   not counted; `0` turns either off.
+- **Holds back tool calls a request forbids.** With `tool_choice` none, or when the last message
+  says "Do NOT call any tools" (Claude Code's request for a summary when it compacts a
+  conversation, which still lists every tool), the reply cannot open a tool call: the sampler
+  never draws the token that starts one. The prompt is the same as with tools allowed, so the
+  conversation's cache is used in full. Qwen 4 had called a tool there after its reasoning; the
+  summary came back empty and Claude Code ended the session.
 - **Keeps reasoning in the conversation.** Earlier reasoning stays in the prompt (as Qwen 3.8's
   template does by default), so the conversation only ever grows at its end. `--drop-thinking`
   follows templates that drop it instead, at the cost of reprocessing each turn.
