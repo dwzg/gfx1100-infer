@@ -132,6 +132,17 @@ RelayVSR's decoder (`src/video/relay.cpp`) keeps its tokens in blocks of 4x4 and
 | `relay_mean.comp` | `relay_mean`, `relay_blur` | What the decoder adds to the colour of an area, to take it out again |
 | `relay_out.comp` | `relay_out`, `relay_out_matched` | The finished picture: bicubic enlargement plus the decoder's output, 16-bit RGB |
 
+Its large model (`src/video/keyframes.cpp`) shares that layout and `relay_unfold`, uses `vid_window_128x1`, and adds:
+
+| File | Kernels | Purpose |
+|---|---|---|
+| `wan_patch.comp` | `wan_patch` | The small picture, enlarged if the model wants that, as tokens |
+| `wan_norm.comp` | `wan_norm` | Adds a layer's output times a gate per channel and normalises the sum for the next layer |
+| `wan_heads.comp` | `wan_heads` | Queries, keys and values from one product: normalisation, rotary positions in time, rows and columns, layout for `vid_window` |
+| `wan_rms.comp` | `wan_rms` | Root mean square normalisation in place |
+| `wan_soft.comp` | `wan_soft` | Softmax over the tokens of the text |
+| `relay_act.comp` | `relay_gelu` | GELU in place |
+
 ## Measurement
 
 | File | Kernels | |

@@ -238,10 +238,14 @@ gfx_shader(relay_heads relay_heads.comp)
 gfx_shader(relay_turn relay_turn.comp)
 gfx_shader(relay_silu relay_act.comp)
 gfx_shader(relay_gate relay_act.comp GATE)
+gfx_shader(relay_gelu relay_act.comp GELU)
 gfx_shader(relay_out relay_out.comp)
 gfx_shader(relay_out_matched relay_out.comp MATCH)
 gfx_shader(relay_mean relay_mean.comp)
 gfx_shader(relay_blur relay_mean.comp BLUR)
+foreach(k norm rms heads soft patch)
+  gfx_shader(wan_${k} wan_${k}.comp)
+endforeach()
 gfx_shader(vid_peak_f16 vid_peak.comp ELEM=float16_t SUM=float)
 gfx_shader(vid_peak_f16h vid_peak.comp ELEM=float16_t SUM=float16_t)
 # A measurement only (gfxv bench). The glslang of Ubuntu 24.04 does not know the type yet.
@@ -284,7 +288,7 @@ add_executable(gfxi
 target_link_libraries(gfxi PRIVATE gfxserver)
 
 # The video upscaler: its own program on the same Vulkan layer.
-add_executable(gfxv src/video/bench.cpp src/video/main.cpp src/video/pack.cpp src/video/relay.cpp src/video/vae.cpp)
+add_executable(gfxv src/video/bench.cpp src/video/main.cpp src/video/keyframes.cpp src/video/pack.cpp src/video/relay.cpp src/video/vae.cpp)
 target_link_libraries(gfxv PRIVATE gfxgpu)
 
 # Tests that need neither a model nor a GPU. The others are run by tests/run_tests.sh.

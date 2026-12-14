@@ -2,6 +2,7 @@
 #include "core/quant.h"
 #include "core/safetensors.h"
 #include "video/bench.h"
+#include "video/keyframes.h"
 #include "video/pack.h"
 #include "video/relay.h"
 #include "video/vae.h"
@@ -391,62 +392,100 @@ int test_relay(const char *path, const char *reference) {
     return ok ? 0 : 1;
 }
 
-// Small frames of rows x columns in 16-bit RGB and tensor "latent" (key frames x rows x columns x 48) to large frames
-// in 16-bit RGB. The frames may come and go through pipes.
-int relay_decode(const char *path, const char *latents, const char *in, uint32_t rows, uint32_t cols, uint32_t factor, const char *out, bool match,
-                 bool profile) {
+// RelayVSR's large model against PyTorch in single precision: "input" (frames x rows x columns x 3, 0 to 1), "noise" and
+// "latent" (key frames x rows x columns x 48), and after some layers all key frames' tokens x 3072.
+int test_keyframes(const char *path, const char *reference) {
+    SafeTensors model(path), ref(reference);
+    const SafeTensor &in = ref.get("input"), &z = ref.get("latent"), &start = ref.get("noise");
+    const uint32_t n = (uint32_t)in.shape[0], rows = (uint32_t)in.shape[1], cols = (uint32_t)in.shape[2], keys = (uint32_t)z.shape[0];
+    const uint32_t factor = model.get("lq_proj.conv1.weight").shape[1] == 768 ? 4 : 2;
+    const auto t0 = std::chrono::steady_clock::now();
+    Device dev;
+    RelayKeyframes net(dev, model, rows, cols, factor);
+    printf("ready after %.1f s, %.1f GiB on the card\n", std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count(),
+           (double)dev.allocated_bytes() / (1 << 30));
+    if (z.shape[1] != net.latent_rows() || z.shape[2] != net.latent_cols()) throw std::runtime_error("the latent does not fit the picture");
+    const uint32_t high = net.latent_rows() / 2, wide = net.latent_cols() / 2;
+    std::vector<std::vector<uint16_t>> rgb(keys);
+    std::vector<const uint16_t *> frames;
+    for (uint32_t k = 0; k < keys; k++) {
+        std::vector<float> a((size_t)rows * cols * 3);
+        in.to_f32(a.data(), std::min(k * k_relay_interval, n - 1) * a.size(), a.size());
+        for (float v : a) rgb[k].push_back((uint16_t)std::lround(v * 65535));
+        frames.push_back(rgb[k].data());
+    }
+    bool ok = true;
+    double diff = 0, sum = 0;
+    net.after_layer = [&](const std::string &layer, uint32_t frame, const Buffer &x) {
+        if (!ref.has(layer)) return;
+        std::vector<uint16_t> got(x.size / 2);
+        dev.download(x, got.data(), x.size);
+        std::vector<float> exact((size_t)high * wide * 3072);
+        ref.get(layer).to_f32(exact.data(), frame * exact.size(), exact.size());
+        if (!frame) diff = sum = 0;
+        for (size_t i = 0; i < exact.size(); i++) {
+            const uint32_t token = (uint32_t)(i / 3072);
+            const double d = fp16_to_fp32(got[net.tap_index(token / wide, token % wide, i % 3072)]) - exact[i];
+            diff += d * d, sum += (double)exact[i] * exact[i];
+        }
+        if (frame + 1 == keys) printf("%-10s %8.1e\n", layer.c_str(), std::sqrt(diff / sum));
+    };
+    std::vector<float> noise(start.elems()), want(z.elems());
+    start.to_f32(noise.data(), 0, noise.size());
+    z.to_f32(want.data(), 0, want.size());
+    const auto got = net.latents(frames, 0, noise.data());
+    double d2 = 0, s2 = 0;
+    for (size_t i = 0; i < want.size(); i++) d2 += std::pow(got[i] - want[i], 2), s2 += (double)want[i] * want[i];
+    ok &= std::sqrt(d2 / s2) < 2e-2;
+    printf("latents    %8.1e\n%s\n", std::sqrt(d2 / s2), ok ? "ok" : "WRONG");
+    return ok ? 0 : 1;
+}
+
+// RelayVSR through pipes: on stdin scenes, each the number of its frames (32 bits) and the frames, rows x columns in
+// 16-bit RGB; on stdout the frames enlarged. The models stay on the card from scene to scene.
+int relay(const char *large, const char *small, uint32_t rows, uint32_t cols, uint32_t factor, uint64_t seed, bool match, bool profile) {
     using clock = std::chrono::steady_clock;
     const auto since = [](clock::time_point t) { return std::chrono::duration<double>(clock::now() - t).count(); };
     auto t0 = clock::now();
-    SafeTensors model(path), file(latents);
-    const SafeTensor &z = file.get("latent");
+    SafeTensors first(large), second(small);
     Device dev;
     dev.set_timeline(profile);
-    RelayDecoder net(dev, model, rows, cols, factor, match);
-    if (z.shape.size() != 4 || z.shape[1] != net.latent_rows() || z.shape[2] != net.latent_cols() || z.shape[3] != 48)
-        throw std::runtime_error("the latents do not fit frames of this size and factor");
+    RelayKeyframes keyframes(dev, first, rows, cols, factor);
+    RelayDecoder decoder(dev, second, rows, cols, factor, match);
+    const size_t values = (size_t)rows * cols * 3, out = values * factor * factor, each = (size_t)keyframes.latent_rows() * keyframes.latent_cols() * 48;
     fprintf(stderr, "ready after %.1f s, %.1f GiB on the card\n", since(t0), (double)dev.allocated_bytes() / (1 << 30));
-    FILE *from = !strcmp(in, "-") ? stdin : fopen(in, "rb"), *to = !strcmp(out, "-") ? stdout : fopen(out, "wb");
-    if (!from || !to) throw std::runtime_error(std::string("cannot open ") + (from ? out : in));
-    t0 = clock::now();
-    const uint64_t keys = z.shape[0];
-    std::vector<float> latent(z.elems() / keys);
-    const auto key = [&](uint64_t i) {
-        z.to_f32(latent.data(), std::min(i, keys - 1) * latent.size(), latent.size());
-        net.keyframe(latent.data());
-    };
-    const size_t values = (size_t)rows * cols * 3;
-    std::vector<uint16_t> rgb(values), next(values);
-    // Writing goes on while the card computes the next frame, whose memory is another.
-    std::future<bool> written;
-    const auto settle = [&] {
-        if (written.valid() && !written.get()) throw std::runtime_error("write failed");
-    };
-    uint64_t frames = 0, window = 0;
-    bool more = fread(next.data(), 2, values, from) == values;
-    if (!more) throw std::runtime_error("no frames");
-    key(0);
-    while (more) {   // up to the next key frame, which also starts what follows it
-        key(++window);
-        bool fresh = true;
-        if (frames) net.frame(rgb.data(), true), fresh = false;
-        const uint64_t end = window * k_relay_interval + 1;
-        while (more && frames < end) {
-            rgb.swap(next);
-            const uint16_t *got = net.frame(rgb.data(), fresh);
-            fresh = false;
+    std::vector<uint16_t> scene;
+    for (uint32_t n; fread(&n, 4, 1, stdin) == 1;) {
+        if (!n || n > 100000) throw std::runtime_error("a scene of " + std::to_string(n) + " frames");
+        scene.resize(n * values);
+        if (fread(scene.data(), 2, scene.size(), stdin) != scene.size()) throw std::runtime_error("the input ends within a scene");
+        std::vector<const uint16_t *> keys;
+        for (uint32_t f = 0; f + 1 < n; f += k_relay_interval) keys.push_back(&scene[f * values]);
+        keys.push_back(&scene[(n - 1) * values]);
+        t0 = clock::now();
+        const auto latents = keyframes.latents(keys, seed);
+        const double large_time = since(t0);
+        // Writing goes on while the card computes the next frame, whose memory is another.
+        std::future<bool> written;
+        const auto settle = [&] {
+            if (written.valid() && !written.get()) throw std::runtime_error("write failed");
+        };
+        const auto emit = [&](uint32_t f, bool fresh) {
+            const uint16_t *got = decoder.frame(&scene[f * values], fresh);
             settle();
-            written = std::async(std::launch::async, [=] { return fwrite(got, 2, values * factor * factor, to) == values * factor * factor; });
-            frames++;
-            more = fread(next.data(), 2, values, from) == values;
+            written = std::async(std::launch::async, [=] { return fwrite(got, 2, out, stdout) == out; });
+        };
+        decoder.keyframe(&latents[0]);
+        for (uint32_t k = 1, f = 0; f < n; k++) {   // up to the next key frame, which also starts what follows it
+            decoder.keyframe(&latents[std::min<size_t>(k, keys.size() - 1) * each]);
+            const bool again = f != 0;
+            if (again) decoder.frame(&scene[(f - 1) * values], true);
+            for (const uint32_t end = std::min(n, k * k_relay_interval + 1), begin = f; f < end; f++) emit(f, !again && f == begin);
         }
+        settle();
+        if (fflush(stdout)) throw std::runtime_error("write failed");
+        fprintf(stderr, "%u frames in %.1f s, %.1f of them for %zu key frames\n", n, since(t0), large_time, keys.size());
     }
-    settle();
-    if (to != stdout ? fclose(to) : fflush(to)) throw std::runtime_error("write failed");
-    // a key frame every 15 frames, and the last one
-    if (keys != (frames < 2 ? 1 : (frames - 2) / k_relay_interval + 2))
-        throw std::runtime_error(std::to_string(keys) + " latents are not those of " + std::to_string(frames) + " frames");
-    fprintf(stderr, "%llu frames in %.1f s\n", (unsigned long long)frames, since(t0));
     if (profile) print_profile(dev);
     return 0;
 }
@@ -526,16 +565,18 @@ int main(int argc, char **argv) {
     try {
         if (argc >= 3 && !strcmp(argv[1], "test-linear")) return test_linear(argv[2], argc > 3 ? (uint32_t)std::stoul(argv[3]) : 4080);
         if (argc == 3 && !strcmp(argv[1], "test-window")) return test_window(argv[2]);
-        if (argc >= 9 && !strcmp(argv[1], "relay")) {
+        if (argc >= 7 && !strcmp(argv[1], "relay")) {
             bool match = false, profile = false;
-            for (int i = 9; i < argc; i++) {
+            uint64_t seed = 42;
+            for (int i = 7; i < argc; i++) {
                 if (!strcmp(argv[i], "--match")) match = true;
                 else if (!strcmp(argv[i], "--profile")) profile = true;
+                else if (!strcmp(argv[i], "--seed") && i + 1 < argc) seed = std::stoull(argv[++i]);
                 else throw std::runtime_error(std::string("unknown option ") + argv[i]);
             }
-            return relay_decode(argv[2], argv[3], argv[4], (uint32_t)std::stoul(argv[5]), (uint32_t)std::stoul(argv[6]), (uint32_t)std::stoul(argv[7]), argv[8],
-                                match, profile);
+            return relay(argv[2], argv[3], (uint32_t)std::stoul(argv[4]), (uint32_t)std::stoul(argv[5]), (uint32_t)std::stoul(argv[6]), seed, match, profile);
         }
+        if (argc == 4 && !strcmp(argv[1], "test-keyframes")) return test_keyframes(argv[2], argv[3]);
         if (argc == 4 && !strcmp(argv[1], "test-relay")) return test_relay(argv[2], argv[3]);
         if (argc == 2 && !strcmp(argv[1], "bench")) return bench_matrix();
         if (argc == 4 && !strcmp(argv[1], "test-decode")) return test_decode(argv[2], argv[3]);
@@ -543,17 +584,17 @@ int main(int argc, char **argv) {
         if (argc >= 7 && !strcmp(argv[1], "encode"))
             return encode(argv[2], argv[3], (uint32_t)std::stoul(argv[4]), (uint32_t)std::stoul(argv[5]), argv[6], argc > 7 && !strcmp(argv[7], "--profile"));
         if (argc >= 5 && !strcmp(argv[1], "decode")) return decode(argv[2], argv[3], argv[4], argc > 5 && !strcmp(argv[5], "--profile"));
-        fprintf(
-            stderr,
-            "usage: gfxv encode <vae.safetensors> <frames.rgb16f | -> <rows> <columns> <latents.f16 | -> [--profile]\n"
-            "       gfxv decode <vae.safetensors> <latent.safetensors> <frames.rgb16f | -> [--profile]\n"
-            "       gfxv relay  <decoder.safetensors> <latent.safetensors> <small.rgb48 | -> <rows> <columns> <2 | 4> <large.rgb48 | -> [--match] [--profile]\n"
-            "       gfxv test-relay <decoder.safetensors> <reference.safetensors>\n"
-            "       gfxv test-encode | test-decode <vae.safetensors> <reference.safetensors>\n"
-            "       gfxv test-linear <transformer.safetensors> [tokens]\n"
-            "       gfxv test-window <attention.safetensors>\n"
-            "       gfxv bench    the matrix instruction's ceiling and how close the matrix kernels come to it\n"
-            "vae.safetensors: seedvr2_ema_vae_fp16.safetensors\n");
+        fprintf(stderr, "usage: gfxv encode <vae.safetensors> <frames.rgb16f | -> <rows> <columns> <latents.f16 | -> [--profile]\n"
+                        "       gfxv decode <vae.safetensors> <latent.safetensors> <frames.rgb16f | -> [--profile]\n"
+                        "       gfxv relay  <large.safetensors> <small.safetensors> <rows> <columns> <2 | 4> [--match] [--seed N] [--profile]\n"
+                        "               stdin: scenes, each its number of frames (32 bits) and the frames in rgb48; stdout: the frames enlarged\n"
+                        "       gfxv test-keyframes <large.safetensors> <reference.safetensors>\n"
+                        "       gfxv test-relay <decoder.safetensors> <reference.safetensors>\n"
+                        "       gfxv test-encode | test-decode <vae.safetensors> <reference.safetensors>\n"
+                        "       gfxv test-linear <transformer.safetensors> [tokens]\n"
+                        "       gfxv test-window <attention.safetensors>\n"
+                        "       gfxv bench    the matrix instruction's ceiling and how close the matrix kernels come to it\n"
+                        "vae.safetensors: seedvr2_ema_vae_fp16.safetensors\n");
         return 2;
     } catch (const std::exception &e) {
         fprintf(stderr, "gfxv: %s\n", e.what());

@@ -1,6 +1,6 @@
 #version 460
 #extension GL_GOOGLE_include_directive : require
-// Activations in place on a tiled matrix of tokens (vid_tiled.glsl). GATE: SiLU of the first half of the columns
+// Activations in place on a tiled matrix of tokens (vid_tiled.glsl): SiLU, or GELU (its form with tanh). GATE: SiLU of the first half of the columns
 // times the second half, to the first half. A workgroup per tile of 16 tokens x 16 columns.
 #include "common.glsl"
 layout(local_size_x = 64) in;
@@ -9,7 +9,11 @@ layout(push_constant) uniform PC { uint stride; uint half_; } pc;   // elements 
 void main() {
     const uint at = gl_WorkGroupID.y * 4u * pc.stride + gl_WorkGroupID.x * 64u + gl_LocalInvocationIndex;
     const vec4 v = vec4(x[at]);
+#ifdef GELU
+    const vec4 y = 0.5 * v * (1.0 + tanh(clamp(0.7978845608 * (v + 0.044715 * v * v * v), -20.0, 20.0)));
+#else
     vec4 y = v / (1.0 + exp(-v));
+#endif
 #ifdef GATE
     y *= vec4(x[at + pc.half_ * 4u]);
 #endif
