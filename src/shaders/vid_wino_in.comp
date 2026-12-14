@@ -1,0 +1,56 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_control_flow_attributes : require
+// Winograd F(4x4,3x3), forward: every 4x4 block of output pixels reads 6x6 input pixels and gets 36
+// values per channel. Points 0, +-1/sqrt 2, +-sqrt 2 and infinity: they lose less in half precision
+// than the usual 0, +-1, +-2. Pixels outside the frame are zero.
+//   the filter's three frames: two from the cache (rows x columns x channels), the newest from its source
+//   T  36 x blocks x (3 frames x channels), `ts` elements from one block to the next, `tz` between the 36
+#include "common.glsl"
+layout(local_size_x = 64) in;
+layout(binding = 0) readonly buffer BS { f16vec4 src[]; };
+layout(binding = 1) readonly buffer BA { vec4 affine[]; };
+layout(binding = 2) readonly buffer BO { f16vec4 older[]; };
+layout(binding = 3) readonly buffer BN { f16vec4 newer[]; };
+layout(binding = 4) writeonly buffer BT { f16vec4 t[]; };
+// groups: x along a row of blocks and their channels, y rows of blocks from pixel row row0, z the frame
+layout(push_constant) uniform PC { uint cin; uint cols; uint rows; uint row0; uint ts; uint tz; } pc;
+#include "vid_source.glsl"
+const float A = 0.70710678118654752, B = 1.41421356237309505;
+void forward(vec4 d[6], out vec4 o[6]) {
+    const vec4 e1 = d[4] - 2.0 * d[2], e2 = A * d[3] - B * d[1], e3 = d[4] - 0.5 * d[2], e4 = B * d[3] - A * d[1];
+    o[0] = d[4] - 2.5 * d[2] + d[0];
+    o[1] = e1 + e2; o[2] = e1 - e2;
+    o[3] = e3 + e4; o[4] = e3 - e4;
+    o[5] = d[5] - 2.5 * d[3] + d[1];
+}
+void main() {
+    const uint c4 = pc.cin / 4u, i = gl_WorkGroupID.x * 64u + gl_LocalInvocationIndex;
+    const uint ch = i % c4, bc = i / c4, br = gl_WorkGroupID.y, f = gl_WorkGroupID.z;
+    const uint wide = (pc.cols + 3u) / 4u;
+    if (bc >= wide) return;
+    vec4 s[6][6];
+    [[unroll]] for (uint r = 0; r < 6; r++) {
+        vec4 d[6];
+        const uint row = pc.row0 + br * 4u + r - 1u;   // wraps above the first row: not < rows
+        const bool in_rows = row < pc.rows;
+        [[unroll]] for (uint c = 0; c < 6; c++) {
+            const uint col = bc * 4u + c - 1u;
+            const bool inside = in_rows && col < pc.cols;
+            const uint y = inside ? row : 0u, x = inside ? col : 0u;
+            vec4 v;
+            if (f == 2u) v = source(y, x, ch, pc.cols, c4);
+            else if (f == 1u) v = vec4(newer[(y * pc.cols + x) * c4 + ch]);
+            else v = vec4(older[(y * pc.cols + x) * c4 + ch]);
+            d[c] = inside ? v : vec4(0.0);
+        }
+        forward(d, s[r]);
+    }
+    const uint tb = (br * wide + bc) * (pc.ts / 4u) + f * c4 + ch;
+    [[unroll]] for (uint c = 0; c < 6; c++) {
+        vec4 d[6], o[6];
+        [[unroll]] for (uint r = 0; r < 6; r++) d[r] = s[r][c];
+        forward(d, o);
+        [[unroll]] for (uint r = 0; r < 6; r++) t[(r * 6 + c) * (pc.tz / 4u) + tb] = f16vec4(o[r]);
+    }
+}

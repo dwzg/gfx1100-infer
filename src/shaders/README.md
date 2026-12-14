@@ -100,6 +100,23 @@ quantiser), `key_cache.glsl` (where a word of the key cache is: by plane, or wit
 | `q4_mtp_in.comp` | `q4_mtp_in` | Multi-token-prediction block: its input rows, a token's embedding and the trunk's streams one position back, both normalised |
 | `q4_idx_union.comp`, `q4_attn_plan.comp` | `q4_idx_union`, `q4_attn_plan` | Sparse attention: the list of positions a tile of 16 queries attends to between them (or one query, where the selection did not write it); the sub-batches of the matrix-instruction attention kernels, whose rows are as long as the longest list (`GFX_Q4_NO_GATHER=1`: every position, masked) |
 
+## Video models (`gfxv`)
+
+Frames are rows x columns x channels in half precision, sums are single precision.
+
+| File | Kernels | |
+|---|---|---|
+| `vid_linear.comp` | `vid_linear_<T>x<R>` | A half-precision matrix times thousands of tokens on the matrix instructions, T x R tiles a wave; a batch of them for the Winograd convolutions |
+| `vid_wino_in.comp`, `vid_wino_out.comp` | `vid_wino_in_<source>`, `vid_wino_out` | 3x3x3 convolution as Winograd F(4x4,3x3): the transforms before and after 36 matrix products. A quarter of the multiplications, 2 to 3.5 times the speed of the same convolution done directly (1080p, RX 7900 XTX), relative error about 1e-3 instead of 2e-4 |
+| `vid_unfold.comp` | `vid_unfold` | 3x3 convolution with stride 2: lays out the pixels under the filter, the rest is one `vid_linear` |
+| `vid_store.comp` | `vid_store_<source>` | Keeps a convolution's newest frame for the next two |
+| `vid_norm_sum.comp`, `vid_norm_stat.comp` | the same | Group normalisation: partial sums, then a factor and an offset per channel |
+| `vid_soft.comp`, `vid_tile.comp` | `vid_soft`, `vid_tile_rows`, `vid_tile_cols` | Attention within a frame: softmax; keys and values in the layout of `vid_linear`'s matrix |
+| `vid_add.comp` | `vid_add` | Adds a residual branch |
+
+`<source>` says where the newest frame comes from (`vid_source.glsl`): 0 as it is, 1 normalised and
+through a SiLU, 2 from an upsampling step's channels, 3 normalised only, 4 a picture.
+
 ## Measurement
 
 | File | Kernels | |

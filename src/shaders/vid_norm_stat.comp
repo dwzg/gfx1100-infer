@@ -1,0 +1,23 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+// Group normalisation of a frame, second step: mean and deviation of the 32 groups from the partial sums,
+// combined with the layer's weight and bias to a factor and an offset per channel (`affine`: all factors,
+// then all offsets).
+#include "common.glsl"
+layout(local_size_x = 32) in;
+layout(binding = 0) readonly buffer BP { vec2 part[]; };
+layout(binding = 1) readonly buffer BW { float scale_shift[]; };
+layout(binding = 2) writeonly buffer BA { float affine[]; };
+layout(push_constant) uniform PC { uint chans; uint pixels; uint parts; } pc;
+void main() {
+    const uint g = gl_LocalInvocationIndex, per = pc.chans / 32u;
+    vec2 sum = vec2(0.0);
+    for (uint i = 0u; i < pc.parts; i++) sum += part[i * 64u + g] + part[i * 64u + 32u + g];
+    sum /= float(pc.pixels) * float(per);
+    const float inv = inversesqrt(max(sum.y - sum.x * sum.x, 0.0) + 1e-6);
+    for (uint c = g * per; c < (g + 1u) * per; c++) {
+        const float a = scale_shift[c] * inv;
+        affine[c] = a;
+        affine[pc.chans + c] = scale_shift[pc.chans + c] - sum.x * a;
+    }
+}

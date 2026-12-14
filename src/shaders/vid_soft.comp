@@ -1,0 +1,37 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+// Softmax over a query's scores, in place, one query per workgroup (a wave of 64). The weights are written
+// 16 times too large, which keeps an even spread over 32,640 positions out of half precision's
+// subnormal numbers; the factor is taken out of the layer that follows. Columns from `keys` to the row's
+// end only fill up its last tile and get zeros.
+#include "common.glsl"
+layout(local_size_x = 64) in;
+layout(binding = 0) buffer BS { f16vec4 s[]; };
+layout(push_constant) uniform PC { uint keys; uint room; uint stride; } pc;
+void main() {
+    const uint base = gl_WorkGroupID.x * (pc.stride / 4u), n = (pc.keys + 3u) / 4u;
+    const bvec4 past = greaterThanEqual(uvec4(0, 1, 2, 3) + (n - 1u) * 4u, uvec4(pc.keys));
+    float top = -65504.0;
+    for (uint i = gl_LocalInvocationIndex; i < n; i += 64u) {
+        vec4 v = vec4(s[base + i]);
+        if (i == n - 1u) v = mix(v, vec4(-65504.0), past);
+        top = max(top, max(max(v.x, v.y), max(v.z, v.w)));
+    }
+    top = subgroupMax(top);
+    float sum = 0.0;
+    for (uint i = gl_LocalInvocationIndex; i < n; i += 64u) {
+        vec4 v = exp(vec4(s[base + i]) - top);
+        if (i == n - 1u) v = mix(v, vec4(0.0), past);
+        sum += dot(v, vec4(1.0));
+    }
+    const float k = 16.0 / subgroupAdd(sum);
+    for (uint i = gl_LocalInvocationIndex; i < pc.room / 4u; i += 64u) {
+        vec4 v = vec4(0.0);
+        if (i < n) {
+            v = exp(vec4(s[base + i]) - top) * k;
+            if (i == n - 1u) v = mix(v, vec4(0.0), past);
+        }
+        s[base + i] = f16vec4(v);
+    }
+}

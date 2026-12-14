@@ -34,6 +34,7 @@ add_library(gfxcore STATIC
   src/core/qwen4.cpp
   src/core/ref.cpp
   src/core/regex.cpp
+  src/core/safetensors.cpp
   src/core/sampler.cpp
   src/core/tokenizer.cpp
   src/core/unicode.cpp)
@@ -206,6 +207,28 @@ gfx_shader(ink_wvsum_kv8 attn_vsum.comp KV8 RING)
 gfx_shader(ink_wvsum1 attn_vsum.comp RING SCALAR_W NP8)
 gfx_shader(ink_wvsum1_kv8 attn_vsum.comp KV8 RING SCALAR_W NP16)
 
+# Video models (src/video)
+foreach(shape 2x4 4x2 4x4 3x5 5x3 4x5 5x4 2x8)
+  string(REPLACE x ";" nt_nr ${shape})
+  list(GET nt_nr 0 nt)
+  list(GET nt_nr 1 nr)
+  gfx_shader(vid_linear_${shape} vid_linear.comp NT=${nt} NR=${nr})
+endforeach()
+
+foreach(src 0 1 2 4)   # where a convolution's newest frame comes from: vid_source.glsl
+  gfx_shader(vid_wino_in_${src} vid_wino_in.comp SRC=${src})
+  gfx_shader(vid_store_${src} vid_store.comp SRC=${src})
+endforeach()
+gfx_shader(vid_store_3 vid_store.comp SRC=3)
+gfx_shader(vid_wino_out vid_wino_out.comp)
+gfx_shader(vid_unfold vid_unfold.comp)
+gfx_shader(vid_norm_sum vid_norm_sum.comp)
+gfx_shader(vid_norm_stat vid_norm_stat.comp)
+gfx_shader(vid_soft vid_soft.comp)
+gfx_shader(vid_tile_rows vid_tile.comp TURN=0)
+gfx_shader(vid_tile_cols vid_tile.comp TURN=1)
+gfx_shader(vid_add vid_add.comp)
+
 # Measurement
 gfx_shader(memread memread.comp)
 gfx_shader(wsum wsum.comp)
@@ -235,6 +258,10 @@ add_executable(gfxi
   src/tools/verify.cpp
   src/tools/bench.cpp)
 target_link_libraries(gfxi PRIVATE gfxserver)
+
+# The video upscaler: its own program on the same Vulkan layer.
+add_executable(gfxv src/video/main.cpp src/video/pack.cpp src/video/vae.cpp)
+target_link_libraries(gfxv PRIVATE gfxgpu)
 
 # Tests that need neither a model nor a GPU. The others are run by tests/run_tests.sh.
 include(CTest)

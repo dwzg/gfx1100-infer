@@ -1,0 +1,310 @@
+// gfxv: video super-resolution on the engine's Vulkan layer. So far SeedVR2's autoencoder.
+#include "core/quant.h"
+#include "core/safetensors.h"
+#include "video/pack.h"
+#include "video/vae.h"
+#include "vk/vk.h"
+
+#include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+#include <map>
+#include <random>
+
+using namespace gfx;
+
+namespace {
+
+double time_program(Program &p) {
+    using clock = std::chrono::steady_clock;
+    const auto since = [](clock::time_point t) { return std::chrono::duration<double>(clock::now() - t).count(); };
+    auto t0 = clock::now();
+    while (since(t0) < 0.3) p.run();
+    t0 = clock::now();
+    int n = 0;
+    do {
+        p.run();
+        n++;
+    } while (since(t0) < 0.6);
+    return since(t0) / n;
+}
+
+// The matrix kernel on the model's own weights: sampled results against double precision, and its speed.
+int test_linear(const char *path, uint32_t tokens) {
+    SafeTensors model(path);
+    Device dev;
+    printf("%s, %u tokens\n", dev.caps().name.c_str(), tokens);
+    bool ok = true;
+    for (const char *name : {"blocks.0.attn1.to_q", "blocks.0.ffn.net.0.proj", "blocks.0.ffn.net.2"}) {
+        const SafeTensor &w = model.get(std::string(name) + ".weight"), &b = model.get(std::string(name) + ".bias");
+        const uint32_t rows = (uint32_t)w.shape[0], cols = (uint32_t)w.shape[1], pad = 64;
+        const uint32_t room = (tokens + 79) / 80 * 80, room_rows = (rows + 639) / 640 * 640;
+        std::vector<uint16_t> xs((size_t)room * (cols + pad));
+        std::mt19937 rnd(7);
+        std::normal_distribution<float> normal;
+        for (auto &v : xs) v = fp32_to_fp16(normal(rnd));
+        const auto wp = pack_linear(w);
+        const auto bp = pack_bias(b);
+        // the kernels compute whole tiles: rows past the matrix read these zeros
+        Buffer bw = dev.alloc((uint64_t)room_rows * cols * 2), bb = dev.alloc(room_rows * 64ull), bx = dev.alloc(xs.size() * 2),
+               by = dev.alloc((uint64_t)room * (room_rows + pad) * 2);
+        dev.fill_zero(bw);
+        dev.fill_zero(bb);
+        dev.upload(bw, wp.data(), wp.size() * 2);
+        dev.upload(bb, bp.data(), bp.size() * 4);
+        dev.upload(bx, xs.data(), xs.size() * 2);
+        printf("%s  %u x %u\n", name, rows, cols);
+        for (auto [nt, nr] : {std::pair{2u, 4u}, {4u, 2u}, {4u, 4u}, {3u, 5u}, {5u, 3u}, {4u, 5u}, {5u, 4u}, {2u, 8u}}) {
+            const uint32_t ys = room_rows + pad;
+            const struct {
+                uint32_t col_tiles, xs, ys, flags, wz, xz, yz;
+            } pc{cols / 16, cols + pad, ys, 1, 0, 0, 0};
+            Program p(dev);
+            p.dispatch(dev.pipeline("vid_linear_" + std::to_string(nt) + "x" + std::to_string(nr), {}, 32), {R(bw), R(bx), W(by), R(bb)}, &pc, sizeof pc,
+                       (rows + 16 * nr - 1) / (16 * nr), (tokens + 16 * nt - 1) / (16 * nt));
+            p.finish();
+            const double s = time_program(p);
+            std::vector<uint16_t> y((size_t)room * ys);
+            dev.download(by, y.data(), y.size() * 2);
+            double worst = 0, sum = 0, ref2 = 0;
+            for (int i = 0; i < 400; i++) {
+                const uint32_t t = i < 4 ? tokens - 1 - i : rnd() % tokens, r = i < 4 ? rows - 1 - i : rnd() % rows;
+                double want = b.at(r);
+                for (uint32_t c = 0; c < cols; c++) want += (double)w.at((uint64_t)r * cols + c) * fp16_to_fp32(xs[(size_t)t * (cols + pad) + c]);
+                const double d = fp16_to_fp32(y[(size_t)t * ys + r]) - want;
+                worst = std::max(worst, std::fabs(d));
+                sum += d * d;
+                ref2 += want * want;
+            }
+            const double rel = std::sqrt(sum / ref2);
+            ok &= rel < 1e-3;
+            printf("  tiles %ux%u: %6.2f ms  %5.1f x 10^12 multiply-adds/s   relative error %.1e, largest %.1e\n", nt, nr, s * 1e3,
+                   (double)tokens * rows * cols / s / 1e12, rel, worst);
+        }
+    }
+    puts(ok ? "ok" : "WRONG");
+    return ok ? 0 : 1;
+}
+
+void print_profile(const Device &dev) {
+    double total = 0;
+    for (const auto &e : dev.profile()) total += e.seconds;
+    std::map<std::string, Device::ProfileEntry> kernels;
+    for (const auto &e : dev.profile()) {
+        auto &k = kernels[e.name.substr(e.name.rfind(' ') + 1)];
+        k.count += e.count;
+        k.seconds += e.seconds;
+    }
+    for (const auto &[name, k] : kernels)
+        fprintf(stderr, "%8.1f ms %5.1f%% %7llu x %s\n", k.seconds * 1e3, 100 * k.seconds / total, (unsigned long long)k.count, name.c_str());
+    fprintf(stderr, "\n");
+    int n = 0;
+    for (const auto &e : dev.profile())
+        if (n++ < 40) fprintf(stderr, "%8.1f ms %5.1f%% %7llu x %s\n", e.seconds * 1e3, 100 * e.seconds / total, (unsigned long long)e.count, e.name.c_str());
+}
+
+// The layers of the autoencoder against what PyTorch computed in single precision. The reference has every
+// layer's output under its name, frames x rows x columns x channels, beside "pixels", "latent" and "frames".
+class LayerCheck {
+  public:
+    LayerCheck(Device &dev, const SafeTensors &ref) : dev_(dev), ref_(ref) {}
+    void stage(const std::vector<VaeTap> &taps, int stage) {
+        for (const VaeTap &t : taps) {
+            if (t.stage != stage) continue;
+            uint64_t at = seen_[stage];
+            if (t.layer.ends_with("1.downsamplers.0") || t.layer.ends_with("2.downsamplers.0")) {   // halve the number of frames
+                if (at % 2) continue;
+                at /= 2;
+            }
+            std::vector<uint16_t> got(t.elems);
+            dev_.download(t.buf, got.data(), t.elems * 2);
+            std::vector<float> exact(t.elems);
+            ref_.get(t.layer).to_f32(exact.data(), at * t.elems, t.elems);
+            Error &e = errors_[t.layer], now;
+            for (uint64_t i = 0; i < t.elems; i++) now.add((double)fp16_to_fp32(got[i]) - exact[i], exact[i]);
+            if (!at) e.first = now.relative();
+            e.diff += now.diff;
+            e.sum += now.sum;
+            e.worst = std::max(e.worst, now.worst);
+        }
+        seen_[stage]++;
+    }
+    bool report(const std::vector<VaeTap> &taps) {
+        bool ok = true;
+        printf("%-40s %10s %10s %10s\n", "relative error", "frame 0", "all", "largest");
+        for (const VaeTap &t : taps) {
+            const Error &e = errors_[t.layer];
+            ok &= e.relative() < 1e-2;
+            printf("%-40s %10.1e %10.1e %10.1e\n", t.layer.c_str(), e.first, e.relative(), e.worst);
+        }
+        return ok;
+    }
+
+  private:
+    struct Error {
+        double diff = 0, sum = 0, worst = 0, first = 0;
+        void add(double d, double exact) {
+            diff += d * d;
+            sum += exact * exact;
+            worst = std::max(worst, std::isfinite(d) ? std::fabs(d) : HUGE_VAL);
+        }
+        double relative() const { return std::sqrt(diff / sum); }
+    };
+    Device &dev_;
+    const SafeTensors &ref_;
+    std::map<std::string, Error> errors_;
+    uint64_t seen_[3] = {};
+};
+
+int test_decode(const char *path, const char *reference) {
+    SafeTensors model(path), ref(reference);
+    const SafeTensor &z = ref.get("latent"), &want = ref.get("frames");
+    Device dev;
+    VaeDecoder vae(dev, model, (uint32_t)z.shape[1], (uint32_t)z.shape[2], true);
+    LayerCheck layers(dev, ref);
+    vae.after_stage = [&](int stage) { layers.stage(vae.taps(), stage); };
+    const uint64_t pixels = want.shape[1] * want.shape[2];
+    uint64_t frames = 0;
+    double diff = 0, worst = 0;
+    std::vector<uint16_t> latent(z.elems() / z.shape[0]);
+    for (uint64_t i = 0; i < z.shape[0]; i++) {
+        z.to_f16(latent.data(), i * latent.size(), latent.size());
+        vae.decode(latent.data(), [&](const uint16_t *got) {
+            std::vector<float> exact(pixels * 3);
+            want.to_f32(exact.data(), frames++ * exact.size(), exact.size());
+            for (uint64_t k = 0; k < exact.size(); k++) {
+                const double d = (double)fp16_to_fp32(got[k / 3 * 4 + k % 3]) - exact[k];
+                diff += d * d;
+                worst = std::max(worst, std::isfinite(d) ? std::fabs(d) : HUGE_VAL);
+            }
+        });
+    }
+    const double db = 10 * std::log10(4 * (double)(frames * pixels * 3) / diff);
+    const bool ok = layers.report(vae.taps()) && frames == want.shape[0] && db > 55;
+    printf("%llu frames: %.1f dB, largest difference %.2f of 255\n", (unsigned long long)frames, db, worst * 127.5);
+    puts(ok ? "ok" : "WRONG");
+    return ok ? 0 : 1;
+}
+
+int test_encode(const char *path, const char *reference) {
+    SafeTensors model(path), ref(reference);
+    const SafeTensor &x = ref.get("pixels"), &z = ref.get("latent");
+    Device dev;
+    VaeEncoder vae(dev, model, (uint32_t)z.shape[1], (uint32_t)z.shape[2], true);
+    LayerCheck layers(dev, ref);
+    vae.after_stage = [&](int stage) { layers.stage(vae.taps(), stage); };
+    const uint64_t pixels = x.shape[1] * x.shape[2], n = z.elems() / z.shape[0];
+    std::vector<uint16_t> rgb(pixels * 3), rgbx(pixels * 4);
+    uint64_t latents = 0;
+    double diff = 0, sum = 0;
+    for (uint64_t i = 0; i < x.shape[0]; i++) {
+        x.to_f16(rgb.data(), i * rgb.size(), rgb.size());
+        for (uint64_t k = 0; k < rgb.size(); k++) rgbx[k / 3 * 4 + k % 3] = rgb[k];
+        const uint16_t *got = vae.encode(rgbx.data());
+        if (!got) continue;
+        std::vector<float> exact(n);
+        z.to_f32(exact.data(), latents++ * n, n);
+        for (uint64_t k = 0; k < n; k++) {
+            const double d = (double)fp16_to_fp32(got[k / 16 * 32 + k % 16]) - exact[k];
+            diff += d * d;
+            sum += (double)exact[k] * exact[k];
+        }
+    }
+    const double rel = std::sqrt(diff / sum);
+    const bool ok = layers.report(vae.taps()) && latents == z.shape[0] && rel < 5e-3;
+    printf("%llu latents: relative error %.1e\n", (unsigned long long)latents, rel);
+    puts(ok ? "ok" : "WRONG");
+    return ok ? 0 : 1;
+}
+
+// Tensor "latent" (frames x rows x columns x 16) to frames x 8 rows x 8 columns x 3 half-precision values.
+int decode(const char *path, const char *in, const char *out, bool profile) {
+    using clock = std::chrono::steady_clock;
+    const auto since = [](clock::time_point t) { return std::chrono::duration<double>(clock::now() - t).count(); };
+    auto t0 = clock::now();
+    SafeTensors model(path), file(in);
+    const SafeTensor &z = file.get("latent");
+    if (z.shape.size() != 4 || z.shape[3] != 16) throw std::runtime_error("latent: not frames x rows x columns x 16");
+    Device dev;
+    dev.set_timeline(profile);
+    VaeDecoder vae(dev, model, (uint32_t)z.shape[1], (uint32_t)z.shape[2]);
+    fprintf(stderr, "ready after %.1f s, %.1f GiB on the card\n", since(t0), (double)dev.allocated_bytes() / (1 << 30));
+    FILE *f = !strcmp(out, "-") ? stdout : fopen(out, "wb");
+    if (!f) throw std::runtime_error(std::string("cannot write ") + out);
+    t0 = clock::now();
+    double writing = 0;
+    const uint64_t pixels = z.shape[1] * z.shape[2] * 64;
+    std::vector<uint16_t> latent(z.elems() / z.shape[0]), rgb(pixels * 3);
+    uint64_t frames = 0;
+    for (uint64_t i = 0; i < z.shape[0]; i++) {
+        z.to_f16(latent.data(), i * latent.size(), latent.size());
+        vae.decode(latent.data(), [&](const uint16_t *got) {
+            const auto t = clock::now();
+            for (uint64_t k = 0; k < pixels; k++) memcpy(&rgb[k * 3], got + k * 4, 6);
+            if (fwrite(rgb.data(), 2, rgb.size(), f) != rgb.size()) throw std::runtime_error("write failed");
+            writing += since(t);
+            frames++;
+        });
+    }
+    if (f != stdout ? fclose(f) : fflush(f)) throw std::runtime_error("write failed");
+    fprintf(stderr, "%llu frames in %.1f s, %.1f s of them writing\n", (unsigned long long)frames, since(t0), writing);
+    if (profile) print_profile(dev);
+    return 0;
+}
+
+// Frames of rows x columns x 3 half-precision values, about -1 to 1, to latents of rows / 8 x columns / 8 x 16.
+int encode(const char *path, const char *in, uint32_t rows, uint32_t cols, const char *out, bool profile) {
+    using clock = std::chrono::steady_clock;
+    const auto since = [](clock::time_point t) { return std::chrono::duration<double>(clock::now() - t).count(); };
+    auto t0 = clock::now();
+    if (rows % 8 || cols % 8) throw std::runtime_error("the picture's sides are not multiples of 8");
+    SafeTensors model(path);
+    Device dev;
+    dev.set_timeline(profile);
+    VaeEncoder vae(dev, model, rows / 8, cols / 8);
+    fprintf(stderr, "ready after %.1f s, %.1f GiB on the card\n", since(t0), (double)dev.allocated_bytes() / (1 << 30));
+    FILE *from = !strcmp(in, "-") ? stdin : fopen(in, "rb"), *to = !strcmp(out, "-") ? stdout : fopen(out, "wb");
+    if (!from || !to) throw std::runtime_error(std::string("cannot open ") + (from ? out : in));
+    t0 = clock::now();
+    const uint64_t pixels = (uint64_t)rows * cols, n = pixels / 64 * 16;
+    std::vector<uint16_t> rgb(pixels * 3), rgbx(pixels * 4), latent(n);
+    uint64_t frames = 0, latents = 0;
+    while (fread(rgb.data(), 2, rgb.size(), from) == rgb.size()) {
+        for (uint64_t k = 0; k < pixels; k++) memcpy(&rgbx[k * 4], &rgb[k * 3], 6);
+        frames++;
+        const uint16_t *got = vae.encode(rgbx.data());
+        if (!got) continue;
+        for (uint64_t k = 0; k < pixels / 64; k++) memcpy(&latent[k * 16], got + k * 32, 32);
+        if (fwrite(latent.data(), 2, n, to) != n) throw std::runtime_error("write failed");
+        latents++;
+    }
+    if (to != stdout ? fclose(to) : fflush(to)) throw std::runtime_error("write failed");
+    if (from != stdin) fclose(from);
+    if (!frames || frames != latents * 4 - 3) throw std::runtime_error(std::to_string(frames) + " frames: not one and a multiple of four");
+    fprintf(stderr, "%llu frames in %.1f s\n", (unsigned long long)frames, since(t0));
+    if (profile) print_profile(dev);
+    return 0;
+}
+
+}  // namespace
+
+int main(int argc, char **argv) {
+    try {
+        if (argc >= 3 && !strcmp(argv[1], "test-linear")) return test_linear(argv[2], argc > 3 ? (uint32_t)std::stoul(argv[3]) : 4080);
+        if (argc == 4 && !strcmp(argv[1], "test-decode")) return test_decode(argv[2], argv[3]);
+        if (argc == 4 && !strcmp(argv[1], "test-encode")) return test_encode(argv[2], argv[3]);
+        if (argc >= 7 && !strcmp(argv[1], "encode"))
+            return encode(argv[2], argv[3], (uint32_t)std::stoul(argv[4]), (uint32_t)std::stoul(argv[5]), argv[6], argc > 7 && !strcmp(argv[7], "--profile"));
+        if (argc >= 5 && !strcmp(argv[1], "decode")) return decode(argv[2], argv[3], argv[4], argc > 5 && !strcmp(argv[5], "--profile"));
+        fprintf(stderr, "usage: gfxv encode <vae.safetensors> <frames.rgb16f | -> <rows> <columns> <latents.f16 | -> [--profile]\n"
+                        "       gfxv decode <vae.safetensors> <latent.safetensors> <frames.rgb16f | -> [--profile]\n"
+                        "       gfxv test-encode | test-decode <vae.safetensors> <reference.safetensors>\n"
+                        "       gfxv test-linear <transformer.safetensors> [tokens]\n"
+                        "vae.safetensors: seedvr2_ema_vae_fp16.safetensors\n");
+        return 2;
+    } catch (const std::exception &e) {
+        fprintf(stderr, "gfxv: %s\n", e.what());
+        return 1;
+    }
+}

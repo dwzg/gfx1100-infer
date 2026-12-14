@@ -1,0 +1,12 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+// y += x, half precision, `stride` elements from row to row of both.
+#include "common.glsl"
+layout(local_size_x = 64) in;
+layout(binding = 0) readonly buffer BX { f16vec4 x[]; };
+layout(binding = 1) buffer BY { f16vec4 y[]; };
+layout(push_constant) uniform PC { uint stride; } pc;
+void main() {
+    const uint i = gl_WorkGroupID.y * (pc.stride / 4u) + gl_WorkGroupID.x * 64u + gl_LocalInvocationIndex;
+    y[i] = f16vec4(vec4(y[i]) + vec4(x[i]));
+}

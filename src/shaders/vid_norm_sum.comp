@@ -1,0 +1,21 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+// Group normalisation of a frame, first step: sums and sums of squares over `span` pixels per workgroup.
+// 32 groups of channels / 32 each; two lanes share a group, each with every other pixel.
+#include "common.glsl"
+layout(local_size_x = 64) in;
+layout(binding = 0) readonly buffer BX { f16vec4 x[]; };
+layout(binding = 1) writeonly buffer BP { vec2 part[]; };
+layout(push_constant) uniform PC { uint chans; uint pixels; uint span; } pc;
+void main() {
+    const uint c4 = pc.chans / 4u, per = c4 / 32u, g = gl_LocalInvocationIndex & 31u;
+    const uint first = gl_WorkGroupID.x * pc.span, last = min(first + pc.span, pc.pixels);
+    vec4 s = vec4(0.0), q = vec4(0.0);
+    for (uint p = first + (gl_LocalInvocationIndex >> 5); p < last; p += 2u)
+        for (uint k = 0u; k < per; k++) {
+            const vec4 v = vec4(x[p * c4 + g * per + k]);
+            s += v;
+            q += v * v;
+        }
+    part[gl_WorkGroupID.x * 64u + gl_LocalInvocationIndex] = vec2(dot(s, vec4(1.0)), dot(q, vec4(1.0)));
+}

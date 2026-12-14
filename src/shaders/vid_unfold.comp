@@ -1,0 +1,31 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_control_flow_attributes : require
+// For a 3x3 convolution with stride 2 over one or three frames: writes the pixels under the filter for
+// every output pixel as one row, so that the convolution is a product with one matrix (pack_unfold). The
+// frame is continued by zeros on the right and below only.
+//   T  output pixels x (frames x 9 x channels), `ts` elements from one pixel to the next
+#include "common.glsl"
+layout(local_size_x = 64) in;
+layout(binding = 0) readonly buffer BS { f16vec4 src[]; };
+layout(binding = 1) readonly buffer BO { f16vec4 older[]; };
+layout(binding = 2) readonly buffer BN { f16vec4 newer[]; };
+layout(binding = 3) writeonly buffer BT { f16vec4 t[]; };
+// cols, rows: of the input. Groups: x along a row of output pixels and their channels, y rows from row0, z the frame
+layout(push_constant) uniform PC { uint cin; uint cols; uint rows; uint row0; uint ts; uint frames; } pc;
+void main() {
+    const uint c4 = pc.cin / 4u, i = gl_WorkGroupID.x * 64u + gl_LocalInvocationIndex, ch = i % c4, col = i / c4;
+    const uint wide = pc.cols / 2u, f = gl_WorkGroupID.z;
+    if (col >= wide) return;
+    const uint at = (gl_WorkGroupID.y * wide + col) * (pc.ts / 4u) + f * 9u * c4 + ch;
+    [[unroll]] for (uint k = 0; k < 9; k++) {
+        const uint y = (pc.row0 + gl_WorkGroupID.y) * 2u + k / 3, x = col * 2u + k % 3, from = (y * pc.cols + x) * c4 + ch;
+        f16vec4 v = f16vec4(0.0);
+        if (y < pc.rows && x < pc.cols) {
+            if (f + 1u == pc.frames) v = src[from];
+            else if (f == 1u) v = newer[from];
+            else v = older[from];
+        }
+        t[at + k * c4] = v;
+    }
+}

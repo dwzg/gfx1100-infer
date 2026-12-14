@@ -1,0 +1,48 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+// Product of a half-precision matrix with thousands of tokens, on the matrix instructions: the linear
+// layers of the video models. One wave computes NT x NR tiles of 16 tokens x 16 rows. They stay in
+// registers (single precision) while the loop walks the columns, so a step loads NT + NR tiles and
+// multiplies NT * NR.
+//   W  packed (pack_linear): for a tile of 16 rows, then of 16 columns, 256 values, column by column
+//   X  tokens x columns, `xs` elements from one token to the next
+//   B  the bias, each tile of 16 rows written out as 16 equal lines of 16 (flags & 1)
+// Products of a batch are the groups in z: wz, xz and yz elements apart (36 for a Winograd convolution).
+// Y is written for whole tiles: tokens are rounded up to 16 * NT, rows to 16 * NR.
+#extension GL_EXT_control_flow_attributes : require
+#include "common.glsl"
+#include "coopmat.glsl"
+layout(local_size_x = 32) in;
+#ifndef NT
+#define NT 4
+#endif
+#ifndef NR
+#define NR 4
+#endif
+#define CMH coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>
+layout(binding = 0) readonly buffer BW { float16_t w[]; };
+layout(binding = 1) readonly buffer BX { float16_t x[]; };
+layout(binding = 2) writeonly buffer BY { float16_t y[]; };
+layout(binding = 3) readonly buffer BB { float bias[]; };
+layout(push_constant) uniform PC { uint col_tiles; uint xs; uint ys; uint flags; uint wz; uint xz; uint yz; } pc;
+
+void main() {
+    const uint r0 = gl_WorkGroupID.x * NR, t0 = gl_WorkGroupID.y * NT;
+    const uint wb = gl_WorkGroupID.z * pc.wz, xb = gl_WorkGroupID.z * pc.xz, yb = gl_WorkGroupID.z * pc.yz;
+    CMACC acc[NT * NR];
+    [[unroll]] for (uint i = 0; i < NT * NR; i++) acc[i] = CMACC(0.0);
+    for (uint c = 0u; c < pc.col_tiles; c++) {
+        CM(gl_MatrixUseA) a[NT];
+        CM(gl_MatrixUseB) b[NR];
+        [[unroll]] for (uint t = 0; t < NT; t++) coopMatLoad(a[t], x, xb + (t0 + t) * 16u * pc.xs + c * 16u, pc.xs, gl_CooperativeMatrixLayoutRowMajor);
+        [[unroll]] for (uint r = 0; r < NR; r++) coopMatLoad(b[r], w, wb + ((r0 + r) * pc.col_tiles + c) * 256u, 16u, gl_CooperativeMatrixLayoutRowMajor);
+        [[unroll]] for (uint t = 0; t < NT; t++)
+            [[unroll]] for (uint r = 0; r < NR; r++) acc[t * NR + r] = coopMatMulAdd(a[t], b[r], acc[t * NR + r]);
+    }
+    [[unroll]] for (uint r = 0; r < NR; r++) {
+        CMACC bt = CMACC(0.0);
+        if ((pc.flags & 1u) != 0u) coopMatLoad(bt, bias, (r0 + r) * 256u, 16u, gl_CooperativeMatrixLayoutRowMajor);
+        [[unroll]] for (uint t = 0; t < NT; t++)
+            coopMatStore(CMH(acc[t * NR + r] + bt), y, yb + (t0 + t) * 16u * pc.ys + (r0 + r) * 16u, pc.ys, gl_CooperativeMatrixLayoutRowMajor);
+    }
+}
