@@ -7,7 +7,6 @@
 #include <functional>
 #include <map>
 #include <stdexcept>
-#include <tuple>
 #include <vector>
 
 namespace gfx {
@@ -48,8 +47,8 @@ struct Interpolator::Impl {
         Buffer rgb, image, features;
         std::unique_ptr<Program> load;
     } frames[2];
-    Buffer host_rgb, input, unfolded, half, x, y, flow, result, host_result[2];
-    std::map<std::tuple<uint32_t, uint32_t, float>, std::unique_ptr<Program>> programs;   // by the older frame, the result's memory and time
+    Buffer host_rgb, host_time, input, unfolded, half, x, y, flow, result, host_result[2];
+    std::unique_ptr<Program> programs[2][2];   // by the older frame and the result's memory
     uint64_t puts = 0, results = 0;
 
     Buffer upload(const void *data, uint64_t bytes) {
@@ -133,16 +132,15 @@ struct Interpolator::Impl {
             conv("rife_unfold_leaky", m.encode[2], m.x, s, high, wide, 1, m.half, s);
             conv("rife_unfold_leaky", m.encode[3], m.half, s, high, wide, 1, f.features, k_feature_stride);
         }
-        void between(const Frame &older, const Frame &newer, float time, const Buffer &host) {
+        void between(const Frame &older, const Frame &newer, const Buffer &host) {
             for (uint32_t i = 0; i < k_blocks; i++) {
                 const Block &b = m.blocks[i];
                 p.label("block " + std::to_string(i));
                 const uint32_t scale = k_scales[i], rows = m.rows / scale, cols = m.cols / scale;
                 const struct {
                     uint32_t rows, cols, scale, scale_before;
-                    float time;
-                } in{m.rows, m.cols, scale, i ? k_scales[i - 1] : 0, time};
-                std::vector<Binding> sees{R(older.image), R(newer.image), R(older.features), R(newer.features), W(m.input)};
+                } in{m.rows, m.cols, scale, i ? k_scales[i - 1] : 0};
+                std::vector<Binding> sees{R(older.image), R(newer.image), R(older.features), R(newer.features), W(m.input), R(m.host_time)};
                 if (i) sees.insert(sees.end(), {R(m.flow), R(m.blocks[i - 1].result)});
                 p.dispatch(m.dev.pipeline(i ? "rife_in" : "rife_in_first"), sees, &in, sizeof in, groups(cols, 8), groups(rows, 8));
                 const uint32_t s1 = b.down[0].out + k_pad, s = b.down[1].out + k_pad, n = rows / 4 * (cols / 4);
@@ -206,6 +204,7 @@ struct Interpolator::Impl {
         dev.release_stage();
         const uint64_t pixels = (uint64_t)rows * cols, rgb = up(pic_rows * pic_cols * 6, 4);
         host_rgb = dev.alloc_host(rgb);
+        host_time = dev.alloc_host(4);
         for (Frame &f : frames) {
             f.rgb = dev.alloc(rgb);
             f.image = dev.alloc(pixels * 8);
@@ -238,12 +237,13 @@ const uint16_t *Interpolator::between(float time) {
     Impl &m = *impl_;
     if (m.puts < 2) throw std::runtime_error("between: there is no second frame");
     const uint32_t older = m.puts & 1, to = m.results++ & 1;
-    auto &p = m.programs[{older, to, time}];
+    auto &p = m.programs[older][to];
     if (!p) {
         p = std::make_unique<Program>(m.dev);
-        Impl::Recorder{m, *p}.between(m.frames[older], m.frames[older ^ 1], time, m.host_result[to]);
+        Impl::Recorder{m, *p}.between(m.frames[older], m.frames[older ^ 1], m.host_result[to]);
         p->finish();
     }
+    memcpy(m.host_time.mapped, &time, 4);
     p->run();
     return (const uint16_t *)m.host_result[to].mapped;
 }

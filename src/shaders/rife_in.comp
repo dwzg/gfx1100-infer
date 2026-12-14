@@ -11,11 +11,12 @@ layout(binding = 1) readonly buffer B1 { f16vec4 newer[]; };
 layout(binding = 2) readonly buffer B2 { f16vec4 older_features[]; };
 layout(binding = 3) readonly buffer B3 { f16vec4 newer_features[]; };
 layout(binding = 4) writeonly buffer B4 { f16vec4 t[]; };   // tokens of 32 values in tiles
+layout(binding = 5) readonly buffer BT { float time; };
 #ifndef FIRST
-layout(binding = 5) readonly buffer B5 { vec4 flow[]; };
-layout(binding = 6) readonly buffer B6 { f16vec4 before[]; };
+layout(binding = 6) readonly buffer B5 { vec4 flow[]; };
+layout(binding = 7) readonly buffer B6 { f16vec4 before[]; };
 #endif
-layout(push_constant) uniform PC { int rows, cols, scale, scale_before; float time; } pc;
+layout(push_constant) uniform PC { int rows, cols, scale, scale_before; } pc;
 uint feature(int x, int y) { return tiled(uint(y / 2 * (pc.cols / 2) + x / 2), uint(y % 2 * 2 + x % 2), FEATURE_STRIDE); }
 #define OLDER(x, y) vec4(older[(y) * pc.cols + (x)])
 #define NEWER(x, y) vec4(newer[(y) * pc.cols + (x)])
@@ -61,7 +62,7 @@ void main() {
     t[tiled(token, 0u, 32u)] = f16vec4(vec4(a.rgb, b.r) * k);
     t[tiled(token, 1u, 32u)] = f16vec4(vec4(b.gb, fa.xy) * k);
     t[tiled(token, 2u, 32u)] = f16vec4(vec4(fa.zw, fb.xy) * k);
-    t[tiled(token, 3u, 32u)] = f16vec4(vec4(fb.zw * k, pc.time, m.x * k));
+    t[tiled(token, 3u, 32u)] = f16vec4(vec4(fb.zw * k, time, m.x * k));
 #ifndef FIRST
     t[tiled(token, 4u, 32u)] = f16vec4(vec4(m.yzw, more.x) * k);
     t[tiled(token, 5u, 32u)] = f16vec4(vec4(more.yzw, last) * k);
