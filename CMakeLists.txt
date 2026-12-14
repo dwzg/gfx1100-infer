@@ -229,7 +229,13 @@ gfx_shader(vid_tile_cols vid_tile.comp TURN=1)
 gfx_shader(vid_add vid_add.comp)
 gfx_shader(vid_peak_f16 vid_peak.comp ELEM=float16_t SUM=float)
 gfx_shader(vid_peak_f16h vid_peak.comp ELEM=float16_t SUM=float16_t)
-gfx_shader(vid_peak_bf16 vid_peak.comp BF16 ELEM=bfloat16_t SUM=float)
+# A measurement only (gfxv bench). The glslang of Ubuntu 24.04 does not know the type yet.
+file(WRITE ${CMAKE_CURRENT_BINARY_DIR}/bfloat16.comp "#version 460\n#extension GL_EXT_bfloat16 : require\nvoid main() {}\n")
+execute_process(COMMAND ${GLSLANG} -V --target-env vulkan1.3 -o ${CMAKE_CURRENT_BINARY_DIR}/bfloat16.spv ${CMAKE_CURRENT_BINARY_DIR}/bfloat16.comp
+  RESULT_VARIABLE no_bfloat16 OUTPUT_QUIET ERROR_QUIET)
+if(no_bfloat16 EQUAL 0)
+  gfx_shader(vid_peak_bf16 vid_peak.comp BF16 ELEM=bfloat16_t SUM=float)
+endif()
 gfx_shader(vid_peak_i8 vid_peak.comp ELEM=int8_t SUM=int)
 
 # Measurement

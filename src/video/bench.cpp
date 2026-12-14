@@ -97,9 +97,14 @@ int bench_matrix() {
     // nothing a kernel does can be faster than this
     Buffer small = filled(1 << 20), sums = dev.alloc(64 << 20);
     for (const char *k : {"f16", "f16h", "bf16", "i8"}) {
+        const std::string name = std::string("vid_peak_") + k;
+        if (std::ranges::none_of(all_shaders(), [&](const ShaderBlob &b) { return b.name == name; })) {
+            printf("instruction alone, %s: not built, the shader compiler does not know the type\n", k);
+            continue;
+        }
         const uint32_t iters = 4096, waves = 1536;
         Program p(dev);
-        p.dispatch(dev.pipeline(std::string("vid_peak_") + k, {}, 32), {R(small), W(sums)}, &iters, 4, waves);
+        p.dispatch(dev.pipeline(name, {}, 32), {R(small), W(sums)}, &iters, 4, waves);
         p.finish();
         measure(sensors, p, std::string("instruction alone, ") + k, double(waves) * iters * 16 * 4096);
     }
