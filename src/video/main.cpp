@@ -132,33 +132,29 @@ void print_profile(const Device &dev) {
 class LayerCheck {
   public:
     LayerCheck(Device &dev, const SafeTensors &ref) : dev_(dev), ref_(ref) {}
-    void stage(const std::vector<VaeTap> &taps, int stage) {
+    void stage(const std::vector<VaeTap> &taps, int stage, bool first) {
         for (const VaeTap &t : taps) {
             if (t.stage != stage) continue;
-            uint64_t at = seen_[stage];
-            if (t.layer.ends_with("1.downsamplers.0") || t.layer.ends_with("2.downsamplers.0")) {   // halve the number of frames
-                if (at % 2) continue;
-                at /= 2;
-            }
-            std::vector<uint16_t> got(t.elems);
-            dev_.download(t.buf, got.data(), t.elems * 2);
-            std::vector<float> exact(t.elems);
-            ref_.get(t.layer).to_f32(exact.data(), at * t.elems, t.elems);
+            const uint64_t n = (first ? 1 : t.frames) * t.elems;
             Error &e = errors_[t.layer], now;
-            for (uint64_t i = 0; i < t.elems; i++) now.add((double)fp16_to_fp32(got[i]) - exact[i], exact[i]);
-            if (!at) e.first = now.relative();
+            std::vector<uint16_t> got(n);
+            dev_.download(t.buf.sub(0, n * 2), got.data(), n * 2);
+            std::vector<float> exact(n);
+            ref_.get(t.layer).to_f32(exact.data(), e.seen, n);
+            for (uint64_t i = 0; i < n; i++) now.add((double)fp16_to_fp32(got[i]) - exact[i], exact[i]);
+            if (first) e.first = now.relative();
+            e.seen += n;
             e.diff += now.diff;
             e.sum += now.sum;
             e.worst = std::max(e.worst, now.worst);
         }
-        seen_[stage]++;
     }
     bool report(const std::vector<VaeTap> &taps) {
         bool ok = true;
         printf("%-40s %10s %10s %10s\n", "relative error", "frame 0", "all", "largest");
         for (const VaeTap &t : taps) {
             const Error &e = errors_[t.layer];
-            ok &= e.relative() < 1e-2;
+            ok &= e.relative() < 1e-2 && e.seen == ref_.get(t.layer).elems();
             printf("%-40s %10.1e %10.1e %10.1e\n", t.layer.c_str(), e.first, e.relative(), e.worst);
         }
         return ok;
@@ -167,6 +163,7 @@ class LayerCheck {
   private:
     struct Error {
         double diff = 0, sum = 0, worst = 0, first = 0;
+        uint64_t seen = 0;
         void add(double d, double exact) {
             diff += d * d;
             sum += exact * exact;
@@ -177,7 +174,6 @@ class LayerCheck {
     Device &dev_;
     const SafeTensors &ref_;
     std::map<std::string, Error> errors_;
-    uint64_t seen_[3] = {};
 };
 
 int test_decode(const char *path, const char *reference) {
@@ -186,7 +182,7 @@ int test_decode(const char *path, const char *reference) {
     Device dev;
     VaeDecoder vae(dev, model, (uint32_t)z.shape[1], (uint32_t)z.shape[2], true);
     LayerCheck layers(dev, ref);
-    vae.after_stage = [&](int stage) { layers.stage(vae.taps(), stage); };
+    vae.after_stage = [&](int stage, bool first) { layers.stage(vae.taps(), stage, first); };
     const uint64_t pixels = want.shape[1] * want.shape[2];
     uint64_t frames = 0;
     double diff = 0, worst = 0;
@@ -216,7 +212,7 @@ int test_encode(const char *path, const char *reference) {
     Device dev;
     VaeEncoder vae(dev, model, (uint32_t)z.shape[1], (uint32_t)z.shape[2], true);
     LayerCheck layers(dev, ref);
-    vae.after_stage = [&](int stage) { layers.stage(vae.taps(), stage); };
+    vae.after_stage = [&](int stage, bool first) { layers.stage(vae.taps(), stage, first); };
     const uint64_t pixels = x.shape[1] * x.shape[2], n = z.elems() / z.shape[0];
     std::vector<uint16_t> rgb(pixels * 3), rgbx(pixels * 4);
     uint64_t latents = 0;

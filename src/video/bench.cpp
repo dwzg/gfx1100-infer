@@ -74,8 +74,8 @@ void measure(Sensors &s, Program &p, const std::string &name, double macs) {
     const double rate = macs * n / (now() - t);
     s.stop();
     // 96 compute units of two SIMDs of 32 lanes
-    printf("%-48s %5.1f x 10^12 multiply-adds/s   %4.0f MHz %4.0f W   %5.1f per SIMD and clock, %4.2f TMAC/s per W\n", name.c_str(), rate / 1e12, s.clock(), s.power(),
-           rate / (192 * s.clock() * 1e6), rate / 1e12 / s.power());
+    printf("%-48s %5.1f x 10^12 multiply-adds/s   %4.0f MHz %4.0f W   %5.1f per SIMD and clock, %4.2f TMAC/s per W\n", name.c_str(), rate / 1e12, s.clock(),
+           s.power(), rate / (192 * s.clock() * 1e6), rate / 1e12 / s.power());
     fflush(stdout);
 }
 
@@ -108,18 +108,38 @@ int bench_matrix() {
         uint32_t batch, rows, cols, tokens;
     };
     Buffer w = filled(12288ull * 3072 * 2), x = filled(8320ull * (12288 + 64) * 2), y = dev.alloc(8320ull * (12800 + 64) * 2);
-    for (const Shape &s : {Shape{1, 12288, 3072, 8320}, Shape{1, 3072, 12288, 8320}, Shape{36, 512, 1536, 640}, Shape{36, 256, 768, 1280}, Shape{36, 128, 384, 2240}})
+    for (const Shape &s :
+         {Shape{1, 12288, 3072, 8320}, Shape{1, 3072, 12288, 8320}, Shape{36, 512, 1536, 640}, Shape{36, 256, 768, 1280}, Shape{36, 128, 384, 2240}})
         for (const char *k : {"vid_linear", "vid_linear_tiled", "vid_linear_tiled_5x4"}) {
-            const uint32_t nt = strstr(k, "5x4") ? 80 : 64, groups = s.rows / 64, band = s.batch == 1 && strstr(k, "5x4") ? 24 : 0, repeat = s.batch == 1 ? 1 : 8;
+            const uint32_t nt = strstr(k, "5x4") ? 80 : 64, groups = s.rows / 64, band = s.batch == 1 && strstr(k, "5x4") ? 24 : 0,
+                           repeat = s.batch == 1 ? 1 : 8;
             const struct {
                 uint32_t col_tiles, xs, ys, flags, wz, xz, yz;
             } pc{s.cols / 16, s.cols + 64, s.rows + 64, 0, s.rows * s.cols, s.tokens * (s.cols + 64), s.tokens * (s.rows + 64)};
             Program p(dev);
             for (uint32_t i = 0; i < repeat; i++)
-                p.dispatch(dev.pipeline(k, {band}, 32), {R(w), R(x), W(y), R(small)}, &pc, sizeof pc, band ? band : groups, s.tokens / nt, band ? groups / band : s.batch);
+                p.dispatch(dev.pipeline(k, {band}, 32), {R(w), R(x), W(y), R(small)}, &pc, sizeof pc, band ? band : groups, s.tokens / nt,
+                           band ? groups / band : s.batch);
             p.finish();
-            measure(sensors, p, std::string(k) + "  " + std::to_string(s.batch) + " x " + std::to_string(s.rows) + " x " + std::to_string(s.cols) + " x " + std::to_string(s.tokens),
+            measure(sensors, p,
+                    std::string(k) + "  " + std::to_string(s.batch) + " x " + std::to_string(s.rows) + " x " + std::to_string(s.cols) + " x " +
+                        std::to_string(s.tokens),
                     double(repeat) * s.batch * s.rows * s.cols * (s.tokens / nt * nt));
         }
+    // two frames of such a convolution at once; counted as the products of one frame after the other
+    for (const Shape &s : {Shape{36, 512, 512, 384}, Shape{36, 256, 256, 704}, Shape{36, 128, 128, 1280}}) {
+        const uint32_t xs = 4 * s.cols + 64, ys = s.rows + 64, repeat = 8;
+        const struct {
+            uint32_t col_tiles, xs, ys, wz, xz, yz;
+        } pc{s.cols / 16, xs, ys, s.rows * 4 * s.cols, s.tokens * xs, s.tokens * ys};
+        Program p(dev);
+        for (uint32_t i = 0; i < repeat; i++)
+            p.dispatch(dev.pipeline("vid_pair", {}, 32), {R(w), R(x), W(y)}, &pc, sizeof pc, s.rows / 64, s.tokens / 32, s.batch);
+        p.finish();
+        measure(sensors, p,
+                "vid_pair  " + std::to_string(s.batch) + " x " + std::to_string(s.rows) + " x 2 x 3 x " + std::to_string(s.cols) + " x " +
+                    std::to_string(s.tokens),
+                double(repeat) * s.batch * s.rows * 6 * s.cols * s.tokens);
+    }
     return 0;
 }

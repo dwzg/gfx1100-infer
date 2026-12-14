@@ -2,10 +2,12 @@
 #include "video/pack.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstring>
 #include <map>
 #include <stdexcept>
+#include <thread>
 
 namespace gfx {
 
@@ -13,6 +15,9 @@ namespace {
 constexpr uint32_t k_pad = 64;                  // unused elements after a row of a matrix (common.glsl: H_PAD)
 constexpr uint32_t k_tile = 64;                 // vid_linear computes 64 tokens x 64 rows at a time
 constexpr uint64_t k_band_bytes = 75ull << 20;  // of a band's transformed pixels: they should stay in the cache (96 MiB)
+constexpr uint64_t k_pair_bytes = 88ull << 20;  // the same for two frames at once, with the products
+constexpr uint64_t k_affine_bytes = 2 * 512 * 4;   // per frame: vid_source.glsl, AFFINE_NEXT
+constexpr uint64_t k_parts_bytes = 1025ull * 64 * 8;
 constexpr uint32_t k_queries = 2048;            // attention queries whose scores are held at a time
 constexpr double k_soft_scale = 16;             // vid_soft.comp
 
@@ -47,7 +52,7 @@ struct Net {
 
     struct Down {
         uint32_t in, out, frames;
-        Buffer w, bias, cache[2];
+        Buffer w, bias, cache;
     };
     std::map<std::string, Down> downs;
 
@@ -55,30 +60,33 @@ struct Net {
     Buffer attn_in, query, key, value, key_tiles, value_tiles, scores;
 
     struct Step {
-        std::unique_ptr<Program> first, next[2];   // next: by the frame's parity, which half of a cache is the older
+        std::unique_ptr<Program> first, next[2];   // what the two of `next` differ in is up to the stage
     };
-    uint64_t count[3] = {};   // frames a stage has seen
+    uint64_t count = 0;   // of latents decoded, or frames encoded
     std::vector<VaeTap> taps;
 
     Net(Device &d, const SafeTensors &m, const char *s, uint32_t rows, uint32_t cols, bool t) : dev(d), model(m), side(s), want_taps(t) {
         for (uint32_t i = 0; i < 4; i++) lv[i] = {rows << i, cols << i};
         if (!rows || !cols || lv[0].pixels() > 65535)
             throw std::runtime_error("latents of " + std::to_string(rows) + " x " + std::to_string(cols) + " are not supported");
-        affine = alloc(2 * 512 * 4);
-        parts = alloc(1025ull * 64 * 8);
+        affine = alloc(2 * k_affine_bytes);
+        parts = alloc(2 * k_parts_bytes);
         wino_t = alloc(k_band_bytes);
         wino_p = alloc(k_band_bytes);
         const uint64_t tokens = up(lv[0].pixels(), k_tile);
         for (Buffer *b : {&attn_in, &query, &key, &value, &key_tiles, &value_tiles}) *b = alloc(tokens * 512 * 2);
         scores = alloc(k_queries * (tokens + k_pad) * 2);
     }
-    // A frame, with room for the whole tiles vid_linear writes.
-    Buffer plane(int level, uint64_t chans) { return alloc(((uint64_t)lv[level].pixels() + k_tile) * chans * 2); }
+    // One or two frames, with room for the whole tiles vid_linear writes.
+    uint64_t plane_bytes(int level, uint64_t chans, uint64_t frames = 1) const { return (frames * lv[level].pixels() + k_tile) * chans * 2; }
+    Buffer plane(int level, uint64_t chans, uint64_t frames = 1) { return alloc(plane_bytes(level, chans, frames)); }
 
     // Memory that does not fit would not fail: the driver would put it into system memory, and every
-    // frame would crawl over the bus.
+    // frame would crawl over the bus. What a program that has just ended held takes the driver a moment to free.
     Buffer alloc(uint64_t bytes) {
-        if (dev.vram_free() < bytes + (256ull << 20))
+        const uint64_t need = bytes + (256ull << 20);
+        for (int i = 0; i < 40 && dev.vram_free() < need; i++) std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        if (dev.vram_free() < need)
             throw std::runtime_error("not enough free memory on the card: " + std::to_string(dev.allocated_bytes() >> 20) + " MiB taken, " +
                                      std::to_string(dev.vram_free() >> 20) + " MiB free, more needed");
         return dev.alloc(bytes);
@@ -88,12 +96,12 @@ struct Net {
         dev.upload(b, data, bytes);
         return b;
     }
-    const Conv &conv(const std::string &name, Plane p) {
+    const Conv &conv(const std::string &name, Plane p, bool pair) {
         auto [it, fresh] = convs.try_emplace(name);
         Conv &c = it->second;
         if (!fresh) return c;
         const SafeTensor &w = model.get(side + name + ".weight"), &b = model.get(side + name + ".bias");
-        const auto packed = pack_wino44(w, k_tile);
+        const auto packed = pack_wino44(w, k_tile, pair);
         c.in = up((uint32_t)w.shape[1], 16);
         c.out = up((uint32_t)w.shape[0], 4);
         c.room = up(c.out, k_tile);
@@ -137,7 +145,7 @@ struct Net {
         c.frames = (uint32_t)w.shape[2];
         c.w = upload(packed.data(), packed.size() * 2);
         c.bias = upload(bias.data(), bias.size() * 4);
-        for (Buffer &h : c.cache) h = alloc(c.frames > 1 ? (uint64_t)p.pixels() * c.in * 2 : 4);
+        if (c.frames > 1) c.cache = alloc((uint64_t)p.pixels() * c.in * 2);
         return c;
     }
     const Buffer &norm(const std::string &name) {
@@ -153,107 +161,143 @@ struct Net {
         return it->second;
     }
 
+    // Records the layers of a stage. Most stages compute two frames at a time, one after the other in memory.
+    // The first frame of all stands in for those before it, so the first pair is that frame twice.
     struct Recorder {
         Net &m;
         Program &p;
-        int stage, parity;
-        bool first;
+        int stage;
+        bool first;       // nothing came before
+        int frames = 2;
+        int parity = 0;   // of a frame by itself: which half of a cache is the older
+        int slot = 0;     // the first of `frames` in a pair
+
+        // Frame k of the pair by itself, for layers that have no memory for two.
+        Recorder single(int k) const { return {m, p, stage, first && !k, 1, k, k}; }
 
         const Pipeline *kernel(const std::string &name, uint32_t wave = 64) { return m.dev.pipeline(name, {}, wave); }
-        static Buffer cut(const Buffer &b, Plane at, uint32_t chans) { return b.sub(0, (uint64_t)at.pixels() * chans * 2); }
+        static Buffer cut(const Buffer &b, Plane at, uint32_t chans, int k = 0, int n = 1) {
+            const uint64_t bytes = (uint64_t)at.pixels() * chans * 2;
+            return b.sub(k * bytes, n * bytes);
+        }
+        Buffer affine(int k) const { return m.affine.sub(k * k_affine_bytes, k_affine_bytes); }
 
-        void tap(const std::string &layer, const Buffer &x, Plane at, uint32_t chans) {
+        void tap(const std::string &layer, const Buffer &x, Plane at, uint32_t chans, int n = 0) {
             if (!m.want_taps) return;
-            const Buffer from = cut(x, at, chans);
+            if (!n) n = frames;
+            const Buffer from = cut(x, at, chans, 0, n);
             auto t = std::find_if(m.taps.begin(), m.taps.end(), [&](const VaeTap &t) { return t.layer == m.side + layer; });
-            if (t == m.taps.end()) t = m.taps.insert(t, VaeTap{m.side + layer, stage, from.size / 2, m.dev.alloc(from.size)});
-            p.copy(from, t->buf.sub(0, from.size));
+            if (t == m.taps.end()) t = m.taps.insert(t, VaeTap{m.side + layer, stage, 0, from.size / n / 2, m.dev.alloc(2 * from.size / n)});
+            t->frames = std::max(t->frames, slot + n);
+            p.copy(from, t->buf.sub(slot * t->elems * 2, from.size));
         }
 
+        // Factor and offset per channel for vid_source.glsl, from the sums over x in 32 groups.
         void normalise(const std::string &name, const Buffer &x, Plane at, uint32_t chans) {
             p.label(name);
             const uint32_t span = up(std::max(at.pixels() / 512, 64u), 64), n = groups(at.pixels(), span);
             const struct {
                 uint32_t chans, pixels, n;
             } sum{chans, at.pixels(), span}, stat{chans, at.pixels(), n};
-            p.dispatch(kernel("vid_norm_sum"), {R(cut(x, at, chans)), W(m.parts)}, &sum, sizeof sum, n);
-            p.dispatch(kernel("vid_norm_stat", 32), {R(m.parts), R(m.norm(name)), W(m.affine)}, &stat, sizeof stat, 1);
+            for (int k = 0; k < frames; k++) {
+                const Buffer parts = m.parts.sub(k * k_parts_bytes, k_parts_bytes);
+                p.dispatch(kernel("vid_norm_sum"), {R(cut(x, at, chans, k)), W(parts)}, &sum, sizeof sum, n);
+                p.dispatch(kernel("vid_norm_stat", 32), {R(parts), R(m.norm(name)), W(affine(k))}, &stat, sizeof stat, 1);
+            }
         }
-        void store(int source, const Buffer &src, const Buffer &dst, Plane at, uint32_t chans, uint32_t row0, uint32_t rows) {
+        // Rows of frame k of src
+        void store(int source, const Buffer &src, const Buffer &dst, Plane at, uint32_t chans, uint32_t row0, uint32_t rows, int k = 0) {
             const struct {
                 uint32_t chans, cols, row0;
             } pc{chans, at.cols, row0};
-            p.dispatch(kernel("vid_store_" + std::to_string(source)), {R(src), R(m.affine), W(dst)}, &pc, sizeof pc, groups((uint64_t)at.cols * chans / 4, 64),
-                       rows);
+            p.dispatch(kernel("vid_store_" + std::to_string(source)), {R(cut(src, at, source == PICTURE ? 4 : chans, k)), R(affine(k)), W(dst)}, &pc, sizeof pc,
+                       groups((uint64_t)at.cols * chans / 4, 64), rows);
         }
 
         // A 3x3x3 convolution whose newest frame comes from x by way of `source`; its size `at` is that of
         // y. With `residual`, y already holds what the result is added to.
         void conv(const std::string &name, Source source, const Buffer &x, const Buffer &y, Plane at, bool residual = false) {
-            const Conv &c = m.conv(name, at);
+            const bool pair = frames == 2;
+            const Conv &c = m.conv(name, at, pair);
             p.label(name);
-            const Buffer src = cut(x, at, source == PICTURE ? 4 : c.in), dst = cut(y, at, c.out), &older = c.cache[parity], &newer = c.cache[1 - parity];
-            if (first)   // nothing came before: the first frame stands in for the two before it
-                for (const Buffer &h : c.cache) store(source, src, h, at, c.in, 0, at.rows);
-            // Bands of block rows, small enough for the cache. The older frame of the cache is replaced by
-            // the newest as soon as no band needs its rows any more.
-            const uint32_t wide = groups(at.cols, 4), high = groups(at.rows, 4), ts = 3 * c.in + k_pad, ps = c.room + k_pad;
-            const uint64_t line = 36ull * 2 * std::max(ts, ps);
-            const uint32_t most = (uint32_t)((k_band_bytes / line - k_tile) / wide);
+            const uint32_t from = source == PICTURE ? 4 : c.in;
+            const Buffer src = cut(x, at, from, 0, frames), &older = c.cache[parity], &newer = c.cache[1 - parity];
+            if (first)
+                for (const Buffer &h : c.cache) store(source, x, h, at, c.in, 0, at.rows);
+            // Bands of block rows, small enough for the cache. The frames of the cache are replaced by the
+            // newest as soon as no band needs their rows any more.
+            const uint32_t wide = groups(at.cols, 4), high = groups(at.rows, 4), ts = (pair ? 4 : 3) * c.in + k_pad, ps = c.room + k_pad;
+            const auto room_for = [&](uint64_t bytes, uint64_t elems) { return (uint32_t)((bytes / (36 * 2 * elems) - k_tile) / wide); };
+            uint32_t most = room_for(k_band_bytes, std::max(ts, frames * ps));
             if (!most) throw std::runtime_error("frames this wide are not supported");
+            if (pair) most = std::clamp(room_for(k_pair_bytes, ts + 2 * ps), 1u, most);
             const uint32_t bands = groups(high, most);
             uint32_t stored = 0;
             for (uint32_t b = 0; b < bands; b++) {
                 const uint32_t begin = high * b / bands, end = high * (b + 1) / bands, blocks = (end - begin) * wide, room = up(blocks, k_tile);
                 const struct {
-                    uint32_t cin, cols, rows, row0, ts, tz;
-                } in{c.in, at.cols, at.rows, begin * 4, ts, room * ts};
-                p.dispatch(kernel("vid_wino_in_" + std::to_string(source)), {R(src), R(m.affine), R(older), R(newer), W(m.wino_t)}, &in, sizeof in,
-                           groups((uint64_t)wide * c.in / 4, 64), end - begin, 3);
-                const struct {
-                    uint32_t col_tiles, xs, ys, flags, wz, xz, yz;
-                } mul{3 * c.in / 16, ts, ps, 0, c.room * 3 * c.in, room * ts, room * ps};
-                p.dispatch(kernel("vid_linear_tiled", 32), {R(c.w), R(m.wino_t), W(m.wino_p), R(c.bias)}, &mul, sizeof mul, c.room / k_tile, room / k_tile, 36);
+                    uint32_t cin, cols, rows, row0, ts, tz, next;
+                } in{c.in, at.cols, at.rows, begin * 4, ts, room * ts, at.pixels() * from / 4};
+                p.dispatch(kernel((pair ? "vid_wino_in2_" : "vid_wino_in_") + std::to_string(source)),
+                           {R(src), R(pair ? m.affine : affine(0)), R(older), R(newer), W(m.wino_t)}, &in, sizeof in, groups((uint64_t)wide * c.in / 4, 64),
+                           end - begin, pair ? 4 : 3);
+                if (pair) {
+                    const struct {
+                        uint32_t col_tiles, xs, ys, wz, xz, yz;
+                    } mul{c.in / 16, ts, ps, c.room * 4 * c.in, room * ts, room * ps};
+                    p.dispatch(kernel("vid_pair", 32), {R(c.w), R(m.wino_t), W(m.wino_p)}, &mul, sizeof mul, c.room / 64, room / 32, 36);
+                } else {
+                    const struct {
+                        uint32_t col_tiles, xs, ys, flags, wz, xz, yz;
+                    } mul{3 * c.in / 16, ts, ps, 0, c.room * 3 * c.in, room * ts, room * ps};
+                    p.dispatch(kernel("vid_linear_tiled", 32), {R(c.w), R(m.wino_t), W(m.wino_p), R(c.bias)}, &mul, sizeof mul, c.room / k_tile, room / k_tile,
+                               36);
+                }
                 const uint32_t until = b + 1 == bands ? at.rows : end * 4 - 1;
-                store(source, src, older, at, c.in, stored, until - stored);
+                for (int k = 0; k < frames; k++) store(source, x, pair ? c.cache[k] : older, at, c.in, stored, until - stored, k);
                 stored = until;
                 const struct {
                     uint32_t cout, cols, rows, row0, ps, pz, add;
-                } out{c.out, at.cols, at.rows, begin * 4, ps, room * ps, residual};
-                p.dispatch(kernel("vid_wino_out"), {R(m.wino_p), W(dst), R(c.bias), R(dst)}, &out, sizeof out, groups((uint64_t)wide * c.out / 4, 64),
-                           end - begin);
+                } out{c.out, at.cols, at.rows, begin * 4, ps, frames * room * ps, residual};
+                for (int k = 0; k < frames; k++) {
+                    const uint64_t skip = 2ull * k * room * ps;
+                    const Buffer dst = cut(y, at, c.out, k);
+                    p.dispatch(kernel("vid_wino_out"), {R(m.wino_p.sub(skip, m.wino_p.size - skip)), W(dst), R(c.bias), R(dst)}, &out, sizeof out,
+                               groups((uint64_t)wide * c.out / 4, 64), end - begin);
+                }
             }
         }
 
-        // A 3x3 or 3x3x3 convolution with stride 2 from x, of size `at`, to y. The latter has an output for
-        // every other frame only; for those between it just keeps x.
+        // A 3x3 convolution with stride 2 of the two frames x, of size `at`, to y; or a 3x3x3 one with stride 2
+        // over time as well, which makes one frame of the two and the one before them.
         void down(const std::string &name, const Buffer &x, const Buffer &y, Plane at) {
             const Down &c = m.down(name + ".conv", at);
             p.label(name);
-            const Buffer src = cut(x, at, c.in), &older = c.cache[parity], &newer = c.cache[1 - parity];
-            if (c.frames > 1 && first)
-                for (const Buffer &h : c.cache) store(RAW, src, h, at, c.in, 0, at.rows);
-            if (c.frames == 1 || !parity) {
-                const Plane half{at.rows / 2, at.cols / 2};
-                const uint32_t cols = c.frames * 9 * c.in, ts = cols + k_pad, most = (uint32_t)((k_band_bytes / 2 / ts - k_tile) / half.cols);
-                if (!most) throw std::runtime_error("frames this wide are not supported");
+            const Plane half{at.rows / 2, at.cols / 2};
+            const bool time = c.frames > 1;
+            if (time && first) store(RAW, x, c.cache, at, c.in, 0, at.rows);
+            const uint32_t cols = c.frames * 9 * c.in, ts = cols + k_pad, most = (uint32_t)((k_band_bytes / 2 / ts - k_tile) / half.cols);
+            if (!most) throw std::runtime_error("frames this wide are not supported");
+            for (int k = time ? 1 : 0; k < 2; k++) {
+                const Buffer newest = cut(x, at, c.in, k), newer = cut(x, at, c.in, 0), older = time ? c.cache : newer;
+                const uint64_t skip = time ? 0 : (uint64_t)k * half.pixels();
                 for (uint32_t row = 0; row < half.rows; row += most) {
                     const uint32_t rows = std::min(most, half.rows - row), tiles = groups((uint64_t)rows * half.cols, k_tile);
                     const struct {
                         uint32_t cin, cols, rows, row0, ts, frames;
                     } in{c.in, at.cols, at.rows, row, ts, c.frames};
-                    p.dispatch(kernel("vid_unfold"), {R(src), R(older), R(newer), W(m.wino_t)}, &in, sizeof in, groups((uint64_t)half.cols * c.in / 4, 64),
+                    p.dispatch(kernel("vid_unfold"), {R(newest), R(older), R(newer), W(m.wino_t)}, &in, sizeof in, groups((uint64_t)half.cols * c.in / 4, 64),
                                rows, c.frames);
                     const struct {
                         uint32_t col_tiles, xs, ys, flags, wz, xz, yz;
                     } mul{cols / 16, ts, c.out, 1, 0, 0, 0};
                     p.dispatch(kernel("vid_linear_tiled_x", 32),
-                               {R(c.w), R(m.wino_t), W(y.sub((uint64_t)row * half.cols * c.out * 2, (uint64_t)tiles * k_tile * c.out * 2)), R(c.bias)}, &mul,
-                               sizeof mul, c.out / k_tile, tiles);
+                               {R(c.w), R(m.wino_t), W(y.sub((skip + (uint64_t)row * half.cols) * c.out * 2, (uint64_t)tiles * k_tile * c.out * 2)), R(c.bias)},
+                               &mul, sizeof mul, c.out / k_tile, tiles);
                 }
-                tap(name, y, half, c.out);
             }
-            if (c.frames > 1) store(RAW, src, older, at, c.in, 0, at.rows);
+            tap(name, y, half, c.out, time ? 1 : 2);
+            if (time) store(RAW, x, c.cache, at, c.in, 0, at.rows, 1);
         }
 
         // tokens x l.in -> tokens x l.out
@@ -279,15 +323,19 @@ struct Net {
         void resnet(const std::string &name, const Buffer &x, const Buffer &y, const Buffer &h, Plane at, uint32_t in, uint32_t out) {
             normalise(name + ".norm1", x, at, in);
             conv(name + ".conv1", NORM, x, h, at);
-            linear(name, m.linear(name + ".conv_shortcut"), x, y, at.pixels());
+            linear(name, m.linear(name + ".conv_shortcut"), x, y, frames * at.pixels());
             normalise(name + ".norm2", h, at, out);
             conv(name + ".conv2", NORM, h, y, at, true);
             tap(name, y, at, out);
         }
-        // x, a frame of size `at`, to y, twice as large; the expansion, 4 pixels' channels for each of x, goes to u.
-        void upsample(const std::string &name, const Buffer &x, const Buffer &u, const Buffer &y, Plane at, uint32_t chans, int phase, int phases) {
-            const Linear &l = m.linear(name + ".upscale_conv", phase * chans, chans, phases * chans);
-            linear(name, l, x, u, at.pixels());
+        // x, frames of size `at`, to y, twice as large; the expansion, 4 pixels' channels for each of x, goes to u.
+        // With `doubled`, x is one frame and becomes two: each has its own half of the expansion.
+        void upsample(const std::string &name, const Buffer &x, const Buffer &u, const Buffer &y, Plane at, uint32_t chans, bool doubled) {
+            for (int k = 0; k < (doubled ? 2 : 1); k++) {
+                const Linear &l = m.linear(name + ".upscale_conv", doubled && !first ? k * chans : 0, chans, doubled ? 2 * chans : chans);
+                const uint64_t skip = (uint64_t)k * at.pixels() * l.out * 2;
+                linear(name, l, x, u.sub(skip, u.size - skip), doubled ? at.pixels() : frames * at.pixels());
+            }
             const Plane big{at.rows * 2, at.cols * 2};
             conv(name + ".conv", SHUFFLE, u, y, big);
             tap(name, y, big, chans);
@@ -297,7 +345,7 @@ struct Net {
         void attention(const std::string &name, const Buffer &x, Plane at) {
             const uint32_t c = 512, n = at.pixels(), room = up(n, k_tile);
             normalise(name + ".group_norm", x, at, c);
-            store(NORM_ONLY, cut(x, at, c), m.attn_in, at, c, 0, at.rows);
+            store(NORM_ONLY, x, m.attn_in, at, c, 0, at.rows);
             const double s = 1 / std::sqrt((double)c);
             linear(name, m.linear(name + ".to_q", 0, 0, 0, s, s), m.attn_in, m.query, n);
             linear(name, m.linear(name + ".to_k"), m.attn_in, m.key, n);
@@ -335,13 +383,13 @@ struct Net {
 
 struct VaeDecoder::Impl : Net {
     Buffer latent, host_latent, frame, host_frame;
-    Buffer x0, h0, x1, h1, area[2];
-    Step steps[3][2];   // [stage][phase of the upsampling it starts with]
+    Buffer x0, h0, x1, h1, heap;
+    Step steps[3];   // next: of the first stage by the latent's parity, of the last by which frame of x1 it starts with
 
     struct Stages : Recorder {
         Impl &m;
-        Stages(Impl &impl, Program &p, int stage, int parity, bool first) : Recorder{impl, p, stage, parity, first}, m(impl) {}
-        void low() {
+        Stages(Impl &impl, const Recorder &r) : Recorder(r), m(impl) {}
+        void low() {   // a latent
             const Plane at = m.lv[0];
             p.copy(m.host_latent, m.latent);
             conv("conv_in", RAW, m.latent, m.x0, at);
@@ -351,25 +399,33 @@ struct VaeDecoder::Impl : Net {
             resnet("mid_block.resnets.1", m.x0, m.h0, at, 512);
             for (const char *r : {"0", "1", "2"}) resnet(std::string("up_blocks.0.resnets.") + r, m.x0, m.h0, at, 512);
         }
-        void middle(int phase) {
-            upsample("up_blocks.0.upsamplers.0", m.x0, m.h1, m.x1, m.lv[0], 512, phase, 2);
+        void middle() {   // becomes two frames
+            upsample("up_blocks.0.upsamplers.0", m.x0, m.h1, m.x1, m.lv[0], 512, true);
             for (const char *r : {"0", "1", "2"}) resnet(std::string("up_blocks.1.resnets.") + r, m.x1, m.h1, m.lv[1], 512);
         }
-        void high(int phase) {
-            const Buffer &a = m.area[0], &b = m.area[1];
-            upsample("up_blocks.1.upsamplers.0", m.x1, a, b, m.lv[1], 512, phase, 2);
-            // half an area holds a frame of this level with 512 channels, or two with 256
-            const Buffer a1 = a.sub(a.size / 2 / 256 * 256, a.size - a.size / 2 / 256 * 256),
-                         b1 = b.sub(b.size / 2 / 256 * 256, b.size - b.size / 2 / 256 * 256);
-            resnet("up_blocks.2.resnets.0", b, a, a1, m.lv[2], 512, 256);
-            resnet("up_blocks.2.resnets.1", a, a1, m.lv[2], 256);
-            resnet("up_blocks.2.resnets.2", a, a1, m.lv[2], 256);
-            upsample("up_blocks.2.upsamplers.0", a, b, a, m.lv[2], 256, 0, 1);
-            resnet("up_blocks.3.resnets.0", a, b, b1, m.lv[3], 256, 128);
-            resnet("up_blocks.3.resnets.1", b, b1, m.lv[3], 128);
-            resnet("up_blocks.3.resnets.2", b, b1, m.lv[3], 128);
-            normalise("conv_norm_out", b, m.lv[3], 128);
-            conv("conv_out", NORM, b, m.frame, m.lv[3]);
+        // A part of the heap in units: two frames of the level below the last with 256 channels, or one of the last with 128
+        Buffer at(int first_unit, int units) const {
+            const uint64_t unit = m.heap.size / 5 / 256 * 256;
+            return m.heap.sub(first_unit * unit, units * unit);
+        }
+        void high(int which) {   // and each of those two again
+            const Buffer out = at(0, 2), x2 = at(4, 1);
+            upsample("up_blocks.1.upsamplers.0", cut(m.x1, m.lv[1], 512, which), at(0, 2), at(2, 2), m.lv[1], 512, true);
+            resnet("up_blocks.2.resnets.0", at(2, 2), x2, at(0, 1), m.lv[2], 512, 256);
+            resnet("up_blocks.2.resnets.1", x2, at(0, 1), m.lv[2], 256);
+            resnet("up_blocks.2.resnets.2", x2, at(0, 1), m.lv[2], 256);
+            // At the full size two frames with 256 channels, and what comes of them, are too much at once. The second
+            // frame's overwrite its input.
+            for (int k = 0; k < 2; k++) {
+                Recorder one = single(k);
+                const Buffer big = at(2 + k, 2);
+                one.upsample("up_blocks.2.upsamplers.0", cut(x2, m.lv[2], 256, k), at(k, 2), big, m.lv[2], 256, false);
+                one.resnet("up_blocks.3.resnets.0", big, cut(out, m.lv[3], 128, k), at(1 + k, 1), m.lv[3], 256, 128);
+            }
+            resnet("up_blocks.3.resnets.1", out, at(2, 2), m.lv[3], 128);
+            resnet("up_blocks.3.resnets.2", out, at(2, 2), m.lv[3], 128);
+            normalise("conv_norm_out", out, m.lv[3], 128);
+            conv("conv_out", NORM, out, m.frame, m.lv[3]);
             p.copy(m.frame, m.host_frame);
         }
     };
@@ -379,20 +435,20 @@ struct VaeDecoder::Impl : Net {
         host_latent = dev.alloc_host(latent.size);
         x0 = plane(0, 512);
         h0 = plane(0, 512);
-        x1 = plane(1, 512);
-        h1 = plane(1, 512);
-        for (Buffer &a : area) a = plane(3, 256);   // everything from the second upsampling on
-        frame = plane(3, 4);
+        x1 = plane(1, 512, 2);
+        h1 = plane(1, 512, 2);
+        heap = alloc(5 * up(plane_bytes(2, 512), 256));
+        frame = plane(3, 4, 2);
         host_frame = dev.alloc_host(frame.size);
         for (int stage = 0; stage < 3; stage++)
-            for (int phase = 0; phase < (stage ? 2 : 1); phase++)
-                for (int kind = phase ? 1 : 0; kind < 3; kind++) {   // the first frame of all has only the first phase
-                    auto p = std::make_unique<Program>(dev);
-                    Stages r(*this, *p, stage, kind == 2, kind == 0);
-                    stage == 0 ? r.low() : stage == 1 ? r.middle(phase) : r.high(phase);
-                    p->finish();
-                    (kind == 0 ? steps[stage][phase].first : steps[stage][phase].next[kind - 1]) = std::move(p);
-                }
+            for (int kind = 0; kind < 3; kind++) {
+                if (stage == 1 && kind == 2) continue;
+                auto p = std::make_unique<Program>(dev);
+                Stages r(*this, stage ? Recorder{*this, *p, stage, kind == 0} : Recorder{*this, *p, stage, kind == 0, 1, kind == 2});
+                stage == 0 ? r.low() : stage == 1 ? r.middle() : r.high(kind == 2);
+                p->finish();
+                (kind == 0 ? steps[stage].first : steps[stage].next[kind - 1]) = std::move(p);
+            }
         dev.release_stage();
     }
 };
@@ -405,33 +461,29 @@ const std::vector<VaeTap> &VaeDecoder::taps() const { return impl_->taps; }
 void VaeDecoder::decode(const uint16_t *latent, const std::function<void(const uint16_t *)> &frame) {
     Impl &m = *impl_;
     memcpy(m.host_latent.mapped, latent, (size_t)m.lv[0].pixels() * 16 * 2);
-    const bool first = m.count[0] == 0;
-    const auto run = [&](int stage, int phase) {
-        Net::Step &s = m.steps[stage][phase];
-        (first ? s.first : s.next[m.count[stage] & 1])->run();
-        m.count[stage]++;
-        if (after_stage) after_stage(stage);
+    const uint64_t n = m.count++;
+    const auto run = [&](int stage, uint64_t which) {
+        (n ? m.steps[stage].next[which] : m.steps[stage].first)->run();
+        if (after_stage) after_stage(stage, !n);
     };
-    run(0, 0);
-    for (int i = 0; i < (first ? 1 : 2); i++) {   // the first frame is not doubled
-        run(1, i);
-        for (int j = 0; j < (first ? 1 : 2); j++) {
-            run(2, j);
-            frame((const uint16_t *)m.host_frame.mapped);
-        }
+    run(0, n & 1);
+    run(1, 0);
+    for (int i = 0; i < (n ? 2 : 1); i++) {   // the first latent is a single frame
+        run(2, i);
+        for (int k = 0; k < (n ? 2 : 1); k++) frame((const uint16_t *)m.host_frame.mapped + k * (size_t)m.lv[3].pixels() * 4);
     }
 }
 
 struct VaeEncoder::Impl : Net {
     Buffer frame, host_frame, latent, host_latent;
     Buffer x3, h3, x2, y2, h2, x1, y1, h1, x0, h0;
-    Step steps[3];
+    Step steps[3];   // next: of the first stage by which frame of x1 it makes, of the last by the latent's parity
 
     struct Stages : Recorder {
         Impl &m;
-        Stages(Impl &impl, Program &p, int stage, int parity, bool first) : Recorder{impl, p, stage, parity, first}, m(impl) {}
+        Stages(Impl &impl, const Recorder &r) : Recorder(r), m(impl) {}
 
-        void high() {   // every frame
+        void high(int which) {   // two frames become one
             const Plane big = m.lv[3], at = m.lv[2];
             p.copy(m.host_frame, m.frame);
             conv("conv_in", PICTURE, m.frame, m.x3, big);
@@ -440,15 +492,17 @@ struct VaeEncoder::Impl : Net {
             down("down_blocks.0.downsamplers.0", m.x3, m.x2, big);
             resnet("down_blocks.1.resnets.0", m.x2, m.y2, m.h2, at, 128, 256);
             resnet("down_blocks.1.resnets.1", m.y2, m.h2, at, 256);
-            down("down_blocks.1.downsamplers.0", m.y2, m.x1, at);
+            const uint64_t skip = which * (uint64_t)m.lv[1].pixels() * 256 * 2;
+            down("down_blocks.1.downsamplers.0", m.y2, m.x1.sub(skip, m.x1.size - skip), at);
         }
-        void middle() {   // every second
+        void middle() {   // and two of those one
             const Plane at = m.lv[1];
+            if (first) p.copy(cut(m.x1, at, 256), cut(m.x1, at, 256, 1));
             resnet("down_blocks.2.resnets.0", m.x1, m.y1, m.h1, at, 256, 512);
             resnet("down_blocks.2.resnets.1", m.y1, m.h1, at, 512);
             down("down_blocks.2.downsamplers.0", m.y1, m.x0, at);
         }
-        void low() {   // every fourth
+        void low() {
             const Plane at = m.lv[0];
             for (const char *r : {"0", "1"}) resnet(std::string("down_blocks.3.resnets.") + r, m.x0, m.h0, at, 512);
             resnet("mid_block.resnets.0", m.x0, m.h0, at, 512);
@@ -462,21 +516,22 @@ struct VaeEncoder::Impl : Net {
     };
 
     Impl(Device &d, const SafeTensors &m, uint32_t rows, uint32_t cols, bool t) : Net(d, m, "encoder.", rows, cols, t) {
-        frame = plane(3, 4);
+        frame = plane(3, 4, 2);
         host_frame = dev.alloc_host(frame.size);
         latent = plane(0, 32);
         host_latent = dev.alloc_host(latent.size);
-        for (Buffer *b : {&x3, &h3}) *b = plane(3, 128);
-        x2 = plane(2, 128);
-        for (Buffer *b : {&y2, &h2}) *b = plane(2, 256);
-        x1 = plane(1, 256);
-        for (Buffer *b : {&y1, &h1}) *b = plane(1, 512);
+        for (Buffer *b : {&x3, &h3}) *b = plane(3, 128, 2);
+        x2 = plane(2, 128, 2);
+        for (Buffer *b : {&y2, &h2}) *b = plane(2, 256, 2);
+        x1 = plane(1, 256, 2);
+        for (Buffer *b : {&y1, &h1}) *b = plane(1, 512, 2);
         for (Buffer *b : {&x0, &h0}) *b = plane(0, 512);
         for (int stage = 0; stage < 3; stage++)
             for (int kind = 0; kind < 3; kind++) {
+                if (stage == 1 && kind == 2) continue;
                 auto p = std::make_unique<Program>(dev);
-                Stages r(*this, *p, stage, kind == 2, kind == 0);
-                stage == 0 ? r.high() : stage == 1 ? r.middle() : r.low();
+                Stages r(*this, stage < 2 ? Recorder{*this, *p, stage, kind == 0} : Recorder{*this, *p, stage, kind == 0, 1, kind == 2});
+                stage == 0 ? r.high(kind == 2) : stage == 1 ? r.middle() : r.low();
                 p->finish();
                 (kind == 0 ? steps[stage].first : steps[stage].next[kind - 1]) = std::move(p);
             }
@@ -491,13 +546,20 @@ const std::vector<VaeTap> &VaeEncoder::taps() const { return impl_->taps; }
 
 const uint16_t *VaeEncoder::encode(const uint16_t *frame) {
     Impl &m = *impl_;
-    memcpy(m.host_frame.mapped, frame, (size_t)m.lv[3].pixels() * 4 * 2);
-    for (int stage = 0; stage < 3; stage++) {
-        const uint64_t n = m.count[stage]++;
-        (n ? m.steps[stage].next[n & 1] : m.steps[stage].first)->run();
-        if (after_stage) after_stage(stage);
-        if (stage < 2 && n & 1) return nullptr;   // the next stage waits for the second frame of a pair
-    }
+    const size_t elems = (size_t)m.lv[3].pixels() * 4;
+    const uint64_t n = m.count++;
+    uint16_t *pair = (uint16_t *)m.host_frame.mapped;
+    if (!n || n & 1) memcpy(pair, frame, elems * 2);
+    if (n & 1) return nullptr;   // waits for the second frame of its pair
+    memcpy(pair + elems, frame, elems * 2);
+    const auto run = [&](int stage, uint64_t which) {
+        (n ? m.steps[stage].next[which] : m.steps[stage].first)->run();
+        if (after_stage) after_stage(stage, !n);
+    };
+    run(0, n / 2 % 2 ? 0 : 1);
+    if (n % 4) return nullptr;
+    run(1, 0);
+    run(2, n / 4 % 2);
     return (const uint16_t *)m.host_latent.mapped;
 }
 

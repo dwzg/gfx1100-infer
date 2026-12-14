@@ -2,7 +2,8 @@
 // 16 channels and back: the first frame one latent, then every four frames another.
 //
 // It is causal in time, and everything in it but the convolutions works on a frame by itself. So it runs
-// one frame at a time and keeps, for every convolution, its last two input frames on the card.
+// two frames at a time (a convolution of two needs fewer products than two of one) and keeps, for every
+// convolution, its last two input frames on the card.
 #pragma once
 #include "core/safetensors.h"
 #include "vk/vk.h"
@@ -18,7 +19,8 @@ namespace gfx {
 struct VaeTap {
     std::string layer;   // as the model's file names it
     int stage;           // the part of the network it is in: they run at different rates
-    uint64_t elems;
+    int frames;          // how many of them, one after the other; after the first run only the first is meant
+    uint64_t elems;      // of a frame
     Buffer buf;
 };
 
@@ -34,7 +36,7 @@ class VaeDecoder {
     void decode(const uint16_t *latent, const std::function<void(const uint16_t *)> &frame);
 
     const std::vector<VaeTap> &taps() const;
-    std::function<void(int stage)> after_stage;   // the taps of `stage` hold its newest frame
+    std::function<void(int stage, bool first)> after_stage;   // the taps of `stage` hold its newest frames
 
   private:
     struct Impl;
@@ -53,7 +55,7 @@ class VaeEncoder {
     const uint16_t *encode(const uint16_t *frame);
 
     const std::vector<VaeTap> &taps() const;
-    std::function<void(int stage)> after_stage;
+    std::function<void(int stage, bool first)> after_stage;
 
   private:
     struct Impl;

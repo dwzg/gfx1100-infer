@@ -107,7 +107,8 @@ Frames are rows x columns x channels in half precision, sums are single precisio
 | File | Kernels | |
 |---|---|---|
 | `vid_linear.comp` | `vid_linear`, `vid_linear_tiled`, `vid_linear_tiled_x`, `vid_linear_tiled_5x4` | A half-precision matrix times thousands of tokens on the matrix instructions, 4x4 (5x4) tiles of 16 tokens x 16 rows per wave; tokens and results row by row or in tiles of 16 x 16 (`vid_tiled.glsl`) |
-| `vid_wino_in.comp`, `vid_wino_out.comp` | `vid_wino_in_<source>`, `vid_wino_out` | 3x3x3 convolution as Winograd F(4x4,3x3): the transforms before and after 36 matrix products. A quarter of the multiplications, 2 to 3.5 times the speed of the same convolution done directly (1080p, RX 7900 XTX), relative error about 1e-3 instead of 2e-4 |
+| `vid_wino_in.comp`, `vid_wino_out.comp` | `vid_wino_in_<source>`, `vid_wino_in2_<source>`, `vid_wino_out` | 3x3x3 convolution as Winograd F(4x4,3x3): the transforms before and after 36 matrix products. A quarter of the multiplications, 2 to 3.5 times the speed of the same convolution done directly (1080p, RX 7900 XTX), relative error about 1e-3 instead of 2e-4 |
+| `vid_pair.comp` | `vid_pair` | Those matrix products for two frames at once, Winograd F(2,3) over time: four instead of six, 1.35 to 1.55 times the speed of `vid_linear_tiled` on the same frames. `vid_wino_in2_<source>` is its forward transform |
 | `vid_unfold.comp` | `vid_unfold` | 3x3 convolution with stride 2: lays out the pixels under the filter, the rest is one `vid_linear` |
 | `vid_store.comp` | `vid_store_<source>` | Keeps a convolution's newest frame for the next two |
 | `vid_norm_sum.comp`, `vid_norm_stat.comp` | the same | Group normalisation: partial sums, then a factor and an offset per channel |

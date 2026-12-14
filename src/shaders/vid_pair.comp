@@ -1,0 +1,59 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+// The matrix products of a 3x3x3 convolution for two frames at once: Winograd F(2,3) over time, on top
+// of F(4x4,3x3) within the frame. With the four input frames d0 to d3 and the filter's w0 to w2
+//   m1 = (d0 - d2) w0    m2 = (d1 + d2) (w0 + w1 + w2) / 2    m3 = (d2 - d1) (w0 - w1 + w2) / 2    m4 = (d3 - d1) w2
+//   y0 = m2 + m3 + m1    y1 = m2 - m3 + m4
+// so four products instead of six. m2 and m3 are summed up first, side by side; their sum and their
+// difference then are the accumulators m1 and m4 are added to.
+//   W  as vid_linear.comp reads it, rows x (4 products x channels)
+//   X  blocks x (4 products x channels), in tiles (vid_tiled.glsl), in the order m2 m3 m1 m4
+//   Y  for each of the two frames blocks x rows, in tiles, yz elements apart
+// Groups in z: the 36 points of the spatial transform, wz, xz and 2 yz elements apart.
+#extension GL_EXT_control_flow_attributes : require
+#include "common.glsl"
+#include "coopmat.glsl"
+layout(local_size_x = 32) in;
+const uint NT = 2, NR = 4;
+#define CMH coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>
+layout(binding = 0) readonly buffer BW { float16_t w[]; };
+layout(binding = 1) readonly buffer BX { float16_t x[]; };
+layout(binding = 2) writeonly buffer BY { float16_t y[]; };
+layout(push_constant) uniform PC { uint col_tiles; uint xs; uint ys; uint wz; uint xz; uint yz; } pc;   // col_tiles: of one product
+
+void main() {
+    const uint z = gl_WorkGroupID.z, r0 = gl_WorkGroupID.x * NR, t0 = gl_WorkGroupID.y * NT;
+    CMACC p[NT * NR], q[NT * NR];
+    [[unroll]] for (uint i = 0; i < NT * NR; i++) p[i] = q[i] = CMACC(0.0);
+    [[unroll]] for (uint step2 = 0; step2 < 2; step2++) {
+        const uint first = step2 * 2u * pc.col_tiles;
+        for (uint c = 0u; c < pc.col_tiles; c++) {
+            CM(gl_MatrixUseA) a[2 * NT];
+            CM(gl_MatrixUseB) b[2 * NR];
+            [[unroll]] for (uint k = 0; k < 2; k++) {
+                const uint at = (first + k * pc.col_tiles + c) * 256u;
+                [[unroll]] for (uint t = 0; t < NT; t++)
+                    coopMatLoad(a[k * NT + t], x, z * pc.xz + (t0 + t) * 16u * pc.xs + at, 16u, gl_CooperativeMatrixLayoutRowMajor);
+                [[unroll]] for (uint r = 0; r < NR; r++)
+                    coopMatLoad(b[k * NR + r], w, z * pc.wz + (r0 + r) * 4u * pc.col_tiles * 256u + at, 16u, gl_CooperativeMatrixLayoutColumnMajor);
+            }
+            [[unroll]] for (uint t = 0; t < NT; t++)
+                [[unroll]] for (uint r = 0; r < NR; r++) {
+                    p[t * NR + r] = coopMatMulAdd(a[t], b[r], p[t * NR + r]);
+                    q[t * NR + r] = coopMatMulAdd(a[NT + t], b[NR + r], q[t * NR + r]);
+                }
+        }
+        if (step2 == 0)
+            [[unroll]] for (uint i = 0; i < NT * NR; i++) {
+                const CMACC sum = p[i] + q[i];
+                q[i] = p[i] - q[i];
+                p[i] = sum;
+            }
+    }
+    [[unroll]] for (uint t = 0; t < NT; t++)
+        [[unroll]] for (uint r = 0; r < NR; r++) {
+            const uint at = 2u * z * pc.yz + (t0 + t) * 16u * pc.ys + (r0 + r) * 256u;
+            coopMatStore(CMH(p[t * NR + r]), y, at, 16u, gl_CooperativeMatrixLayoutRowMajor);
+            coopMatStore(CMH(q[t * NR + r]), y, at + pc.yz, 16u, gl_CooperativeMatrixLayoutRowMajor);
+        }
+}

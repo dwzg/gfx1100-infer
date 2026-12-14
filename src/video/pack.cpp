@@ -52,19 +52,23 @@ std::vector<float> pack_bias(const SafeTensor &b, uint64_t first, uint64_t n, do
     return out;
 }
 
-std::vector<uint16_t> pack_wino44(const SafeTensor &w, uint64_t row_tile) {
+std::vector<uint16_t> pack_wino44(const SafeTensor &w, uint64_t row_tile, bool pair) {
     if (!is_conv3(w) || row_tile % 16) throw std::runtime_error("pack_wino44: not a 3x3x3 filter of whole tiles");
     const double a = std::sqrt(0.5), b = std::sqrt(2.0);
     const double g[6][3] = {{1, 0, 0}, {-1 / 1.5, -a / 1.5, -.5 / 1.5}, {-1 / 1.5, a / 1.5, -.5 / 1.5}, {1 / 6., b / 6, 2 / 6.}, {1 / 6., -b / 6, 2 / 6.},
                             {0, 0, 1}};
-    const uint64_t out = w.shape[0], room = (out + row_tile - 1) / row_tile * row_tile, have = w.shape[1], in = (have + 15) / 16 * 16, cols = 3 * in;
+    const double single[3][3] = {{1, 0, 0}, {0, 1, 0}, {0, 0, 1}}, both[4][3] = {{.5, .5, .5}, {.5, -.5, .5}, {1, 0, 0}, {0, 0, 1}};
+    const uint64_t out = w.shape[0], room = (out + row_tile - 1) / row_tile * row_tile, have = w.shape[1], in = (have + 15) / 16 * 16,
+                   cols = (pair ? 4 : 3) * in;
     std::vector<uint16_t> packed(36 * room * cols);
     parallel(out, [&](uint64_t first, uint64_t end) {
         for (uint64_t o = first; o < end; o++)
             for (uint64_t c = 0; c < cols; c++) {
                 if (c % in >= have) continue;
-                float f[9];
-                w.to_f32(f, ((o * have + c % in) * 3 + c / in) * 9, 9);
+                float all[27], f[9];
+                w.to_f32(all, (o * have + c % in) * 27, 27);
+                const double *time = pair ? both[c / in] : single[c / in];
+                for (int i = 0; i < 9; i++) f[i] = (float)(time[0] * all[i] + time[1] * all[9 + i] + time[2] * all[18 + i]);
                 for (uint64_t q = 0; q < 36; q++) {
                     double v = 0;
                     for (int i = 0; i < 9; i++) v += g[q / 6][i / 3] * g[q % 6][i % 3] * f[i];
