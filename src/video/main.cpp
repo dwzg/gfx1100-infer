@@ -36,7 +36,11 @@ int test_linear(const char *path, uint32_t tokens) {
     Device dev;
     printf("%s, %u tokens\n", dev.caps().name.c_str(), tokens);
     bool ok = true;
-    for (const char *name : {"blocks.0.attn1.to_q", "blocks.0.ffn.net.0.proj", "blocks.0.ffn.net.2"}) {
+    uint32_t found = 0;
+    for (const char *name : {"blocks.0.attn.proj_out.vid", "blocks.0.mlp.vid.proj_in", "blocks.0.mlp.vid.proj_out",   // SeedVR2
+                             "blocks.0.attn1.to_q", "blocks.0.ffn.net.0.proj", "blocks.0.ffn.net.2"}) {              // ReCaVSR
+        if (!model.has(std::string(name) + ".weight")) continue;
+        found++;
         const SafeTensor &w = model.get(std::string(name) + ".weight"), &b = model.get(std::string(name) + ".bias");
         const uint32_t rows = (uint32_t)w.shape[0], cols = (uint32_t)w.shape[1], pad = 64;
         const uint32_t room = (tokens + 79) / 80 * 80, room_rows = (rows + 639) / 640 * 640;
@@ -83,6 +87,7 @@ int test_linear(const char *path, uint32_t tokens) {
                    (double)tokens * rows * cols / s / 1e12, rel, worst);
         }
     }
+    if (!found) throw std::runtime_error("no layer of SeedVR2 or ReCaVSR in this file");
     puts(ok ? "ok" : "WRONG");
     return ok ? 0 : 1;
 }
