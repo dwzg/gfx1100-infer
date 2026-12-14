@@ -1,0 +1,27 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+// The picture as RelayVSR's large model takes it in: 16-bit RGB, continued past its edge by its last pixels and
+// enlarged `zoom` times between neighbouring pixels, to -1 .. 1; each square of unit x unit pixels becomes a token
+// of 3 x unit x unit channels, row by row in tiles. Groups: x, y the tokens, z the colours.
+#include "common.glsl"
+#include "vid_tiled.glsl"
+layout(local_size_x = 64) in;
+layout(binding = 0) readonly buffer BS { uint16_t src[]; };
+layout(binding = 1) writeonly buffer BT { f16vec4 t[]; };
+layout(push_constant) uniform PC { uint pic_rows, pic_cols, rows, cols, zoom, unit, stride; } pc;   // picture, the same continued
+float at(ivec2 p) {
+    p = min(clamp(p, ivec2(0), ivec2(pc.cols, pc.rows) - 1), ivec2(pc.pic_cols, pc.pic_rows) - 1);
+    return float(uint(src[(uint(p.y) * pc.pic_cols + uint(p.x)) * 3u + gl_WorkGroupID.z])) * (2.0 / 65535.0) - 1.0;
+}
+void main() {
+    const uint i = gl_LocalInvocationIndex, wide = pc.cols * pc.zoom / pc.unit;
+    if (i >= pc.unit * pc.unit / 4u) return;
+    const uvec2 first = gl_WorkGroupID.xy * pc.unit + uvec2(i * 4u % pc.unit, i * 4u / pc.unit);
+    vec4 v;
+    for (uint j = 0u; j < 4u; j++) {
+        const vec2 p = (vec2(first) + vec2(j, 0) + 0.5) / float(pc.zoom) - 0.5, f = fract(p);
+        const ivec2 q = ivec2(floor(p));
+        v[j] = pc.zoom == 1u ? at(ivec2(first) + ivec2(j, 0)) : mix(mix(at(q), at(q + ivec2(1, 0)), f.x), mix(at(q + ivec2(0, 1)), at(q + 1), f.x), f.y);
+    }
+    t[tiled(gl_WorkGroupID.y * wide + gl_WorkGroupID.x, gl_WorkGroupID.z * pc.unit * pc.unit / 4u + i, pc.stride)] = f16vec4(v);
+}

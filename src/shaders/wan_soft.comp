@@ -1,0 +1,21 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+// Softmax in place over each head's scores for the 512 tokens of the text, the heads side by side in tiles.
+// Groups: x tokens, y heads.
+#include "common.glsl"
+#include "vid_tiled.glsl"
+layout(local_size_x = 64) in;
+layout(binding = 0) buffer BS { f16vec4 s[]; };
+layout(push_constant) uniform PC { uint stride; } pc;
+void main() {
+    const uint at = tiled(gl_WorkGroupID.x, gl_WorkGroupID.y * 128u + gl_LocalInvocationIndex * 2u, pc.stride);   // two neighbours are in one tile
+    vec4 a = vec4(s[at]), b = vec4(s[at + 1u]);
+    const vec4 m = max(a, b);
+    const float top = subgroupMax(max(max(m.x, m.y), max(m.z, m.w)));
+    a = exp(a - top);
+    b = exp(b - top);
+    const float k = 1.0 / subgroupAdd(dot(a + b, vec4(1.0)));
+    s[at] = f16vec4(a * k);
+    s[at + 1u] = f16vec4(b * k);
+}

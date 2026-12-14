@@ -1,0 +1,48 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_control_flow_attributes : require
+// The finished picture, 16-bit RGB: the small one enlarged (bicubic, a = -0.75, as PyTorch does it) plus the
+// decoder's 16 x 16 pixels x 3 channels per token. MATCH: less what those add to the colour of the surroundings
+// (relay_mean.comp), interpolated between tokens. A workgroup per token.
+#include "common.glsl"
+#include "vid_tiled.glsl"
+layout(local_size_x = 16, local_size_y = 16) in;
+layout(binding = 0) readonly buffer BL { uint16_t small[]; };
+layout(binding = 1) readonly buffer BR { float16_t res[]; };
+layout(binding = 2) writeonly buffer BO { uint16_t pic[]; };
+#ifdef MATCH
+layout(binding = 3) readonly buffer BM { vec4 mean[]; };
+#endif
+layout(push_constant) uniform PC { uint rows, cols, factor, wide, stride; } pc;   // of the small picture; blocks per row, elements per token
+vec3 at(ivec2 p) {
+    p = clamp(p, ivec2(0), ivec2(pc.cols, pc.rows) - 1);
+    const uint i = (uint(p.y) * pc.cols + uint(p.x)) * 3u;
+    return vec3(uint(small[i]), uint(small[i + 1u]), uint(small[i + 2u])) / 65535.0;
+}
+vec4 cubic(float t) {
+    const float a = -0.75, u = 1.0 - t;
+    return vec4(((a * (t + 1.0) - 5.0 * a) * (t + 1.0) + 8.0 * a) * (t + 1.0) - 4.0 * a, ((a + 2.0) * t - (a + 3.0)) * t * t + 1.0,
+                ((a + 2.0) * u - (a + 3.0)) * u * u + 1.0, ((a * (u + 1.0) - 5.0 * a) * (u + 1.0) + 8.0 * a) * (u + 1.0) - 4.0 * a);
+}
+void main() {
+    const uvec2 p = gl_GlobalInvocationID.xy, t = gl_WorkGroupID.xy, d = gl_LocalInvocationID.xy;
+    if (p.x >= pc.cols * pc.factor || p.y >= pc.rows * pc.factor) return;
+    const vec2 s = (vec2(p) + 0.5) / float(pc.factor) - 0.5, f = floor(s);
+    const vec4 wx = cubic(s.x - f.x), wy = cubic(s.y - f.y);
+    vec3 v = vec3(0.0);
+    [[unroll]] for (int y = 0; y < 4; y++)
+        [[unroll]] for (int x = 0; x < 4; x++) v += wx[x] * wy[y] * at(ivec2(f) + ivec2(x, y) - 1);
+#ifdef MATCH
+    const ivec2 last = (ivec2(pc.cols, pc.rows) * int(pc.factor) + 15) / 16 - 1;
+    const vec2 m = (vec2(p) + 0.5) / 16.0 - 0.5, g = floor(m);
+    const ivec2 a = clamp(ivec2(g), ivec2(0), last), b = clamp(ivec2(g) + 1, ivec2(0), last);
+    const int line = last.x + 1;
+    v -= 0.5 * mix(mix(mean[a.y * line + a.x].rgb, mean[a.y * line + b.x].rgb, m.x - g.x),
+                   mix(mean[b.y * line + a.x].rgb, mean[b.y * line + b.x].rgb, m.x - g.x), m.y - g.y);
+#endif
+    const uint token = (t.y / 4u * pc.wide + t.x / 4u) * 16u + t.y % 4u * 4u + t.x % 4u, to = (p.y * pc.cols * pc.factor + p.x) * 3u;
+    [[unroll]] for (uint c = 0; c < 3; c++) {
+        const uint e = c * 256u + d.y * 16u + d.x;
+        pic[to + c] = uint16_t(uint(clamp(v[c] + 0.5 * float(res[tiled(token, e / 4u, pc.stride) * 4u + e % 4u]), 0.0, 1.0) * 65535.0 + 0.5));
+    }
+}

@@ -1,0 +1,32 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+// What stands between the layers of RelayVSR's large model: the residual stream X takes a layer's output Y times
+// a gate per channel (flags & 1), and N gets it with mean 0 and variance 1, times a factor plus an offset per
+// channel (flags & 2). A workgroup per token of 3072 channels.
+#include "common.glsl"
+#include "vid_tiled.glsl"
+layout(local_size_x = 64) in;
+layout(binding = 0) buffer BX { f16vec4 x[]; };
+layout(binding = 1) readonly buffer BY { f16vec4 y[]; };
+layout(binding = 2) writeonly buffer BN { f16vec4 n[]; };
+layout(binding = 3) readonly buffer BP { vec4 p[2304]; };   // gates, factors, offsets
+layout(push_constant) uniform PC { uint stride; uint flags; } pc;
+void main() {
+    const uint c = gl_LocalInvocationIndex * 12u;
+    vec4 v[12];
+    float sum = 0.0, squares = 0.0;
+    for (uint j = 0u; j < 12u; j++) {
+        const uint at = tiled(gl_WorkGroupID.x, c + j, pc.stride);
+        v[j] = vec4(x[at]);
+        if ((pc.flags & 1u) != 0u) {
+            v[j] += vec4(y[at]) * p[c + j];
+            x[at] = f16vec4(v[j]);
+        }
+        sum += dot(v[j], vec4(1.0));
+        squares += dot(v[j], v[j]);
+    }
+    if ((pc.flags & 2u) == 0u) return;
+    const float mean = subgroupAdd(sum) / 3072.0, k = inversesqrt(subgroupAdd(squares) / 3072.0 - mean * mean + 1e-6);
+    for (uint j = 0u; j < 12u; j++) n[tiled(gl_WorkGroupID.x, c + j, pc.stride)] = f16vec4((v[j] - mean) * k * p[768u + c + j] + p[1536u + c + j]);
+}

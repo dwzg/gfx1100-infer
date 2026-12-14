@@ -113,10 +113,46 @@ Frames are rows x columns x channels in half precision, sums are single precisio
 | `vid_store.comp` | `vid_store_<source>` | Keeps a convolution's newest frame for the next two |
 | `vid_norm_sum.comp`, `vid_norm_stat.comp` | the same | Group normalisation: partial sums, then a factor and an offset per channel |
 | `vid_soft.comp`, `vid_tile.comp` | `vid_soft`, `vid_tile_rows`, `vid_tile_cols` | Attention within a frame: softmax; keys and values in the layout of `vid_linear`'s matrix |
+| `vid_window.comp` | `vid_window_64x2`, `vid_window_128x1` | Attention over windows around each token, for heads of 64 (keys shared by four) and 128 dimensions: scores, softmax and weighted sum of 16 neighbouring queries in one kernel on the matrix instructions. 32 x 10^12 multiply-adds/s on RelayVSR's decoder, 3.1 times ComfyUI's kernel for ROCm |
 | `vid_add.comp` | `vid_add` | Adds a residual branch |
 
 `<source>` says where the newest frame comes from (`vid_source.glsl`): 0 as it is, 1 normalised and
 through a SiLU, 2 from an upsampling step's channels, 3 normalised only, 4 a picture.
+
+RelayVSR's decoder (`src/video/relay.cpp`) keeps its tokens in blocks of 4x4 and everything in tiles. Beside
+`vid_linear_tiled` and `vid_window_64x2` it uses:
+
+| File | Kernels | Purpose |
+|---|---|---|
+| `relay_unfold.comp` | `relay_unfold`, `relay_unfold_picture` | 3x3 convolution with a border of zeros: lays out the pixels under the filter, from the picture or through SiLU from the layer before |
+| `relay_norm.comp` | `relay_norm_<mode>` | Adds a layer's output to the residual stream and normalises it for the next layer by its root mean square |
+| `relay_heads.comp` | `relay_heads` | Queries, keys and values from one product: normalisation, rotary positions, layout for `vid_window` |
+| `relay_turn.comp` | `relay_turn` | Turns a frame's keys on by one step in time, to be the keys of the frame before |
+| `relay_act.comp` | `relay_silu`, `relay_gate` | Activations in place |
+| `relay_mean.comp` | `relay_mean`, `relay_blur` | What the decoder adds to the colour of an area, to take it out again |
+| `relay_out.comp` | `relay_out`, `relay_out_matched` | The finished picture: bicubic enlargement plus the decoder's output, 16-bit RGB |
+
+Its large model (`src/video/keyframes.cpp`) shares that layout and `relay_unfold`, uses `vid_window_128x1`, and adds:
+
+| File | Kernels | Purpose |
+|---|---|---|
+| `wan_patch.comp` | `wan_patch` | The small picture, enlarged if the model wants that, as tokens |
+| `wan_norm.comp` | `wan_norm` | Adds a layer's output times a gate per channel and normalises the sum for the next layer |
+| `wan_heads.comp` | `wan_heads` | Queries, keys and values from one product: normalisation, rotary positions in time, rows and columns, layout for `vid_window` |
+| `wan_rms.comp` | `wan_rms` | Root mean square normalisation in place |
+| `wan_soft.comp` | `wan_soft` | Softmax over the tokens of the text |
+| `relay_act.comp` | `relay_gelu` | GELU in place |
+
+RIFE, frames between frames (`src/video/interpolate.cpp`), is convolutions through `relay_unfold` (with its own
+activations: `rife_unfold`, `rife_unfold_leaky`, `rife_unfold_frame`) and `vid_linear_tiled`, and:
+
+| File | Kernels | Purpose |
+|---|---|---|
+| `rife_pad.comp` | `rife_pad` | A frame mirrored up to a multiple of 64 pixels |
+| `rife_in.comp` | `rife_in`, `rife_in_first` | What a block sees: frames and features moved along the flow so far, at the block's scale. Only the pixels that count there are worked out |
+| `rife_res.comp` | `rife_res`, `rife_res_first` | Residual and leaky ReLU |
+| `rife_flow.comp` | `rife_flow` | Adds a block's result to the flow at full size |
+| `rife_out.comp` | `rife_out` | The frame in between, 16-bit RGB |
 
 ## Measurement
 

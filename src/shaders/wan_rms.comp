@@ -1,0 +1,26 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+// Divides a token's channels by their root mean square, times a weight per channel, in place; with `act` through
+// SiLU after that. A workgroup per token, 1024 in x.
+#include "common.glsl"
+#include "vid_tiled.glsl"
+layout(local_size_x = 64) in;
+layout(binding = 0) buffer BX { f16vec4 x[]; };
+layout(binding = 1) readonly buffer BW { vec4 w[]; };
+layout(push_constant) uniform PC { uint stride; uint c4; uint act; } pc;   // elements per token, vec4s of channels
+void main() {
+    const uint token = gl_WorkGroupID.y * 1024u + gl_WorkGroupID.x;
+    float sum = 0.0;
+    for (uint c = gl_LocalInvocationIndex; c < pc.c4; c += 64u) {
+        const vec4 v = vec4(x[tiled(token, c, pc.stride)]);
+        sum += dot(v, v);
+    }
+    const float k = inversesqrt(subgroupAdd(sum) / float(pc.c4 * 4u) + 1e-6);
+    for (uint c = gl_LocalInvocationIndex; c < pc.c4; c += 64u) {
+        const uint at = tiled(token, c, pc.stride);
+        vec4 v = vec4(x[at]) * k * w[c];
+        if (pc.act != 0u) v /= 1.0 + exp(-v);
+        x[at] = f16vec4(v);
+    }
+}

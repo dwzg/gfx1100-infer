@@ -1,0 +1,70 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_control_flow_attributes : require
+// What a block of RIFE sees, at 1/scale of the frame's size: both frames and their features moved along the flow found so
+// far, the point in time, and the block before's mask and features, and the flow itself (FIRST: the frames as they are).
+// Everything is worked out only for the four pixels in the middle of each square of scale x scale, whose mean is taken.
+#include "rife.glsl"
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(binding = 0) readonly buffer B0 { f16vec4 older[]; };
+layout(binding = 1) readonly buffer B1 { f16vec4 newer[]; };
+layout(binding = 2) readonly buffer B2 { f16vec4 older_features[]; };
+layout(binding = 3) readonly buffer B3 { f16vec4 newer_features[]; };
+layout(binding = 4) writeonly buffer B4 { f16vec4 t[]; };   // tokens of 32 values in tiles
+#ifndef FIRST
+layout(binding = 5) readonly buffer B5 { vec4 flow[]; };
+layout(binding = 6) readonly buffer B6 { f16vec4 before[]; };
+#endif
+layout(push_constant) uniform PC { int rows, cols, scale, scale_before; float time; } pc;
+uint feature(int x, int y) { return tiled(uint(y / 2 * (pc.cols / 2) + x / 2), uint(y % 2 * 2 + x % 2), FEATURE_STRIDE); }
+#define OLDER(x, y) vec4(older[(y) * pc.cols + (x)])
+#define NEWER(x, y) vec4(newer[(y) * pc.cols + (x)])
+#define OLDER_F(x, y) vec4(older_features[feature(x, y)])
+#define NEWER_F(x, y) vec4(newer_features[feature(x, y)])
+#ifndef FIRST
+int wide;
+#define MASK(x, y) vec4(before[in_block(x, y, wide, 1u)])
+#define MORE(x, y) vec4(before[in_block(x, y, wide, 2u)])
+#define LAST(x, y) float(before[in_block(x, y, wide, 3u)][0])
+#endif
+void main() {
+    const ivec2 size = ivec2(pc.cols, pc.rows), to = ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(to, size / pc.scale))) return;
+    const ivec2 first = to * pc.scale + max(pc.scale / 2 - 1, 0);
+    const int n = pc.scale > 1 ? 2 : 1;
+    vec4 a = vec4(0.0), b = vec4(0.0), fa = vec4(0.0), fb = vec4(0.0), fl = vec4(0.0), m = vec4(0.0), more = vec4(0.0);
+    float last = 0.0;
+    for (int j = 0; j < n * n; j++) {
+        const ivec2 p = first + ivec2(j % n, j / n);
+#ifdef FIRST
+        a += OLDER(p.x, p.y);
+        b += NEWER(p.x, p.y);
+        fa += OLDER_F(p.x, p.y);
+        fb += NEWER_F(p.x, p.y);
+#else
+        const vec4 f = flow[p.y * pc.cols + p.x];
+        const Near u = near(vec2(p) + f.xy, size), v = near(vec2(p) + f.zw, size);
+        a += MIX4(OLDER, u);
+        b += MIX4(NEWER, v);
+        fa += MIX4(OLDER_F, u);
+        fb += MIX4(NEWER_F, v);
+        fl += f;
+        wide = pc.cols / pc.scale_before;
+        const Near w = near((vec2(p) + 0.5) / float(pc.scale_before) - 0.5, size / pc.scale_before);
+        m += MIX4(MASK, w);
+        more += MIX4(MORE, w);
+        last += MIX4(LAST, w);
+#endif
+    }
+    const float k = 1.0 / float(n * n);
+    const uint token = uint(to.y * (pc.cols / pc.scale) + to.x);
+    t[tiled(token, 0u, 32u)] = f16vec4(vec4(a.rgb, b.r) * k);
+    t[tiled(token, 1u, 32u)] = f16vec4(vec4(b.gb, fa.xy) * k);
+    t[tiled(token, 2u, 32u)] = f16vec4(vec4(fa.zw, fb.xy) * k);
+    t[tiled(token, 3u, 32u)] = f16vec4(vec4(fb.zw * k, pc.time, m.x * k));
+#ifndef FIRST
+    t[tiled(token, 4u, 32u)] = f16vec4(vec4(m.yzw, more.x) * k);
+    t[tiled(token, 5u, 32u)] = f16vec4(vec4(more.yzw, last) * k);
+    t[tiled(token, 6u, 32u)] = f16vec4(fl * k / float(pc.scale));
+#endif
+}

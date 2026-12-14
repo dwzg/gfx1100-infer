@@ -98,4 +98,20 @@ std::vector<uint16_t> pack_unfold(const SafeTensor &w) {
     return packed;
 }
 
+std::vector<uint16_t> pack_conv33(const SafeTensor &w) {
+    if (w.shape.size() != 4 || w.shape[0] % 16 || w.shape[2] != 3 || w.shape[3] != 3) throw std::runtime_error("pack_conv33: not a 3x3 filter of whole tiles");
+    const uint64_t out = w.shape[0], in = w.shape[1], room = (in + 3) / 4 * 4, cols = (9 * room + 15) / 16 * 16;
+    std::vector<uint16_t> packed(out * cols);
+    for (uint64_t o = 0; o < out; o++)
+        for (uint64_t i = 0; i < in; i++) {
+            uint16_t g[9];
+            w.to_f16(g, (o * in + i) * 9, 9);
+            for (uint64_t k = 0; k < 9; k++) {
+                const uint64_t c = k * room + i;
+                packed[(o / 16 * (cols / 16) + c / 16) * 256 + o % 16 * 16 + c % 16] = g[k];
+            }
+        }
+    return packed;
+}
+
 }  // namespace gfx

@@ -1,0 +1,129 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+// Attention of a frame's tokens over windows of up to four key frames around each of them, on the matrix
+// instructions. The tokens are in blocks of 4 x 4, so the 16 queries of a tile have nearly the same
+// windows: a wave takes one such tile for NH heads, walks all blocks of keys one of its windows touches
+// and masks what a query does not see. Scores, softmax and the weighted sum stay in registers: the
+// weights are exp(score - m) with m the largest score so far, and when a later score is more than e^8
+// times as large, what is summed up is scaled down to the new m.
+//   Q, O  tiles of 16 tokens x 16 dimensions, token by token (vid_tiled.glsl), qs and os elements per token
+//   K     the same, ks elements per token; heads of K and V may serve several heads of Q (SHARE)
+//   V     the same tiles, but dimension by dimension and the 16 keys in the order 0 2 .. 14 1 3 .. 15
+// Groups: x the tiles of queries, y the heads by NH, z is free.
+// The driver spreads a 16x16 result over a wave so that lane l has column l & 15 and the rows
+// 2 i + (l >> 4); test-window would show if that changed.
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_KHR_shader_subgroup_vote : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#include "common.glsl"
+#include "coopmat.glsl"
+layout(local_size_x = 32) in;
+// HD: dimensions of a head; NH: heads a wave computes; SHARE: heads of Q per head of K and V
+const uint ND = HD / 16;
+#define CMH coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>
+layout(binding = 0) readonly buffer BQ { float16_t qv[]; };
+layout(binding = 1) readonly buffer BK { float16_t kv[]; };
+layout(binding = 2) readonly buffer BV { float16_t vv[]; };
+layout(binding = 3) writeonly buffer BO { float16_t ov[]; };
+layout(push_constant) uniform PC {
+    uint rows, cols;     // of tokens
+    uint planes;         // key frames
+    uint clamped;        // windows at the border are moved inwards instead of cut
+    uvec4 window;        // per key frame: rows | columns << 16
+    uvec4 first;         // and its first tile of 16 tokens in K and V
+    uint qs, ks, os;
+    float scale;
+} pc;
+
+// the keys a query at `at` sees along an axis of `size`: from x to before y
+ivec2 seen(int at, int size, int window) {
+    int low = at - window / 2;
+    if (pc.clamped != 0u) low = clamp(low, 0, size - window);
+    return ivec2(max(low, 0), min(low + window, size));
+}
+uint bits(ivec2 r, int first) {
+    const ivec2 e = clamp(r - first, 0, 4);
+    return ((1u << e.y) - 1u) & ~((1u << e.x) - 1u);
+}
+
+void main() {
+    const int tw = int(pc.cols + 3u) / 4, tile = int(gl_WorkGroupID.x), ty = tile / tw * 4, tx = tile % tw * 4;
+    const uint h0 = gl_WorkGroupID.y * NH, lane = gl_SubgroupInvocationID, odd = lane >> 4;
+    const int qy = ty + int((lane & 15u) >> 2), qx = tx + int(lane & 3u);
+    CM(gl_MatrixUseB) q[NH * ND];
+    CMACC o[NH * ND];
+    float top[NH], sum[NH];
+    [[unroll]] for (uint h = 0; h < NH; h++) {
+        top[h] = -1e6;
+        sum[h] = 0.0;
+        [[unroll]] for (uint d = 0; d < ND; d++) {
+            coopMatLoad(q[h * ND + d], qv, uint(tile) * 16u * pc.qs + ((h0 + h) * ND + d) * 256u, 16u, gl_CooperativeMatrixLayoutColumnMajor);
+            o[h * ND + d] = CMACC(0.0);
+        }
+    }
+    for (uint p = 0u; p < pc.planes; p++) {
+        const int wh = int(pc.window[p] & 65535u), ww = int(pc.window[p] >> 16);
+        const ivec2 ry = seen(qy, int(pc.rows), wh), rx = seen(qx, int(pc.cols), ww);
+        // the blocks the tile's first to last query see
+        const int y0 = seen(ty, int(pc.rows), wh).x / 4, y1 = (seen(min(ty + 3, int(pc.rows) - 1), int(pc.rows), wh).y + 3) / 4;
+        const int x0 = seen(tx, int(pc.cols), ww).x / 4, x1 = (seen(min(tx + 3, int(pc.cols) - 1), int(pc.cols), ww).y + 3) / 4;
+        for (int by = y0; by < y1; by++) {
+            uint row = bits(ry, by * 4);
+            row = (row & 1u) | (row & 2u) << 3 | (row & 4u) << 6 | (row & 8u) << 9;
+            for (int bx = x0; bx < x1; bx++) {
+                const uint mask = (row * bits(rx, bx * 4)) >> odd;
+                const uint at = (pc.first[p] + uint(by * tw + bx)) * 16u * pc.ks + h0 / SHARE * ND * 256u;
+                CMACC s[NH];
+                [[unroll]] for (uint h = 0; h < NH; h++) s[h] = CMACC(0.0);
+                [[unroll]] for (uint d = 0; d < ND; d++) {
+                    CM(gl_MatrixUseA) k;
+                    coopMatLoad(k, kv, at + d * 256u, 16u, gl_CooperativeMatrixLayoutRowMajor);
+                    [[unroll]] for (uint h = 0; h < NH; h++) s[h] = coopMatMulAdd(k, q[h * ND + d], s[h]);
+                }
+                CM(gl_MatrixUseB) w[NH];
+                [[unroll]] for (uint h = 0; h < NH; h++) {
+                    float v[8], most = -1e6;
+                    [[unroll]] for (uint i = 0; i < 8; i++) {
+                        v[i] = (mask & (1u << (2u * i))) != 0u ? s[h][i] * pc.scale : -1e6;
+                        most = max(most, v[i]);
+                    }
+                    most = max(most, subgroupShuffleXor(most, 16u));
+                    if (subgroupAny(most > top[h] + 8.0)) {
+                        const float now = most > top[h] + 8.0 ? most : top[h], less = exp(top[h] - now);
+                        top[h] = now;
+                        sum[h] *= less;
+                        [[unroll]] for (uint d = 0; d < ND; d++)
+                            [[unroll]] for (uint i = 0; i < 8; i++) o[h * ND + d][i] *= less;
+                    }
+                    f16vec4 mine[2];
+                    [[unroll]] for (uint i = 0; i < 8; i++) {
+                        const float e = exp(v[i] - top[h]);
+                        sum[h] += e;
+                        mine[i >> 2][i & 3] = float16_t(e);
+                    }
+                    const uvec4 own = uvec4(packFloat2x16(mine[0].xy), packFloat2x16(mine[0].zw), packFloat2x16(mine[1].xy), packFloat2x16(mine[1].zw));
+                    const uvec4 other = subgroupShuffleXor(own, 16u), even = odd == 0u ? own : other, rest = odd == 0u ? other : own;
+                    [[unroll]] for (uint i = 0; i < 4; i++) {
+                        const f16vec2 a = unpackFloat2x16(even[i]), b = unpackFloat2x16(rest[i]);
+                        w[h][2 * i] = a.x;
+                        w[h][2 * i + 1] = a.y;
+                        w[h][8 + 2 * i] = b.x;
+                        w[h][8 + 2 * i + 1] = b.y;
+                    }
+                }
+                [[unroll]] for (uint d = 0; d < ND; d++) {
+                    CM(gl_MatrixUseA) v;
+                    coopMatLoad(v, vv, at + d * 256u, 16u, gl_CooperativeMatrixLayoutRowMajor);
+                    [[unroll]] for (uint h = 0; h < NH; h++) o[h * ND + d] = coopMatMulAdd(v, w[h], o[h * ND + d]);
+                }
+            }
+        }
+    }
+    [[unroll]] for (uint h = 0; h < NH; h++) {
+        const float all = sum[h] + subgroupShuffleXor(sum[h], 16u), k = all > 0.0 ? 1.0 / all : 0.0;   // nothing seen: a token past the frame
+        [[unroll]] for (uint d = 0; d < ND; d++) {
+            [[unroll]] for (uint i = 0; i < 8; i++) o[h * ND + d][i] *= k;
+            coopMatStore(CMH(o[h * ND + d]), ov, uint(tile) * 16u * pc.os + ((h0 + h) * ND + d) * 256u, 16u, gl_CooperativeMatrixLayoutColumnMajor);
+        }
+    }
+}

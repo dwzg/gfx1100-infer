@@ -1,0 +1,36 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+// What the decoder adds to a picture's colour, by place, for relay_out.comp to take out again. A workgroup per token.
+//   default  the mean of the token's 16 x 16 pixels per channel, to a grid of tokens row by row
+//   BLUR     that grid blurred with a Gaussian of one token, continued by its edge
+#include "common.glsl"
+#include "vid_tiled.glsl"
+layout(local_size_x = 64) in;
+#ifdef BLUR
+layout(binding = 0) readonly buffer BS { vec4 src[]; };
+#else
+layout(binding = 0) readonly buffer BS { f16vec4 src[]; };
+#endif
+layout(binding = 1) writeonly buffer BM { vec4 mean[]; };
+layout(push_constant) uniform PC { uint rows, cols, wide, stride; } pc;   // tokens; blocks per row, elements per token
+void main() {
+    const uvec2 t = gl_WorkGroupID.xy;
+    const uint i = gl_LocalInvocationIndex, to = t.y * pc.cols + t.x;
+#ifdef BLUR
+    const ivec2 d = ivec2(i % 8u, i / 8u) - 3;
+    vec4 v = vec4(0.0);
+    if (d.x < 4 && d.y < 4) {
+        const ivec2 p = clamp(ivec2(t) + d, ivec2(0), ivec2(pc.cols, pc.rows) - 1);
+        v = vec4(src[p.y * int(pc.cols) + p.x].rgb, 1.0) * exp(-0.5 * float(d.x * d.x + d.y * d.y));
+    }
+    v = subgroupAdd(v);
+    if (subgroupElect()) mean[to] = v / v.w;
+#else
+    const uint token = (t.y / 4u * pc.wide + t.x / 4u) * 16u + t.y % 4u * 4u + t.x % 4u;
+    vec3 v;
+    for (uint c = 0u; c < 3u; c++) v[c] = dot(vec4(src[tiled(token, c * 64u + i, pc.stride)]), vec4(1.0 / 256.0));
+    v = subgroupAdd(v);
+    if (subgroupElect()) mean[to] = vec4(v, 0.0);
+#endif
+}
