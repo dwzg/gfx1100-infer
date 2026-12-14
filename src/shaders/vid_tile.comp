@@ -12,8 +12,8 @@ void main() {
     const uint t = gl_WorkGroupID.y, c = gl_WorkGroupID.x * 64u + gl_LocalInvocationIndex;
     const float16_t v = t < pc.tokens ? x[t * pc.chans + c] : float16_t(0.0);
 #if TURN
-    w[((c >> 4) * (pc.room >> 4) + (t >> 4)) * 256u + (t & 15u) * 16u + (c & 15u)] = v;
+    w[((c >> 4) * (pc.room >> 4) + (t >> 4)) * 256u + (c & 15u) * 16u + (t & 15u)] = v;
 #else
-    w[((t >> 4) * (pc.chans >> 4) + (c >> 4)) * 256u + (c & 15u) * 16u + (t & 15u)] = v;
+    w[((t >> 4) * (pc.chans >> 4) + (c >> 4)) * 256u + (t & 15u) * 16u + (c & 15u)] = v;
 #endif
 }

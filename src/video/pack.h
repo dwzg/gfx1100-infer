@@ -7,7 +7,7 @@
 namespace gfx {
 
 // `rows` rows of a matrix from row0 on (0: all of them) times `scale`, both sizes multiples of 16, in
-// tiles of 16 rows, then of 16 columns; in a tile column by column. Trailing dimensions of 1 (a 1x1x1
+// tiles of 16 rows, then of 16 columns; in a tile row by row. Trailing dimensions of 1 (a 1x1x1
 // convolution) are ignored.
 std::vector<uint16_t> pack_linear(const SafeTensor &w, uint64_t row0 = 0, uint64_t rows = 0, double scale = 1);
 // Each 16 values of a bias as 16 equal lines, a tile to add to 16 tokens.

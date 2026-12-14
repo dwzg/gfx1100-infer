@@ -4,15 +4,21 @@
 // layers of the video models. One wave computes NT x NR tiles of 16 tokens x 16 rows. They stay in
 // registers (single precision) while the loop walks the columns, so a step loads NT + NR tiles and
 // multiplies NT * NR.
-//   W  packed (pack_linear): for a tile of 16 rows, then of 16 columns, 256 values, column by column
-//   X  tokens x columns, `xs` elements from one token to the next
+//   W  packed (pack_linear): for a tile of 16 rows, then of 16 columns, 256 values, row by row
+//   X  tokens x columns, `xs` elements from one token to the next; with TILED_X in tiles of 16 x 16 (vid_tiled.glsl)
+//   Y  tokens x rows, `ys` elements from one token to the next; with TILED_Y in tiles
 //   B  the bias, each tile of 16 rows written out as 16 equal lines of 16 (flags & 1)
+// The card runs into its power limit here, so what counts is how few bytes move: a lane loads its 16
+// values of a tile in two instructions, and a tile of tokens is 4 cache lines instead of parts of 16.
 // Products of a batch are the groups in z: wz, xz and yz elements apart (36 for a Winograd convolution).
 // Y is written for whole tiles: tokens are rounded up to 16 * NT, rows to 16 * NR.
 #extension GL_EXT_control_flow_attributes : require
 #include "common.glsl"
 #include "coopmat.glsl"
 layout(local_size_x = 32) in;
+// For one large product: groups of rows that run side by side, z counts these bands. Squarer than all
+// rows at once, so a tile of W serves more tokens before the cache drops it. 0: z is a batch.
+layout(constant_id = 0) const uint BAND = 0;
 #ifndef NT
 #define NT 4
 #endif
@@ -25,17 +31,31 @@ layout(binding = 1) readonly buffer BX { float16_t x[]; };
 layout(binding = 2) writeonly buffer BY { float16_t y[]; };
 layout(binding = 3) readonly buffer BB { float bias[]; };
 layout(push_constant) uniform PC { uint col_tiles; uint xs; uint ys; uint flags; uint wz; uint xz; uint yz; } pc;
+#ifdef TILED_X
+const uint XT = 256u;                  // elements from one tile of columns to the next
+#define XS 16u
+#else
+const uint XT = 16u;
+#define XS pc.xs
+#endif
+#ifdef TILED_Y
+const uint YT = 256u;
+#define YS 16u
+#else
+const uint YT = 16u;
+#define YS pc.ys
+#endif
 
 void main() {
-    const uint r0 = gl_WorkGroupID.x * NR, t0 = gl_WorkGroupID.y * NT;
-    const uint wb = gl_WorkGroupID.z * pc.wz, xb = gl_WorkGroupID.z * pc.xz, yb = gl_WorkGroupID.z * pc.yz;
+    const uint z = BAND == 0u ? gl_WorkGroupID.z : 0u, wb = z * pc.wz, xb = z * pc.xz, yb = z * pc.yz;
+    const uint r0 = (gl_WorkGroupID.z * BAND + gl_WorkGroupID.x) * NR, t0 = gl_WorkGroupID.y * NT;
     CMACC acc[NT * NR];
     [[unroll]] for (uint i = 0; i < NT * NR; i++) acc[i] = CMACC(0.0);
     for (uint c = 0u; c < pc.col_tiles; c++) {
         CM(gl_MatrixUseA) a[NT];
         CM(gl_MatrixUseB) b[NR];
-        [[unroll]] for (uint t = 0; t < NT; t++) coopMatLoad(a[t], x, xb + (t0 + t) * 16u * pc.xs + c * 16u, pc.xs, gl_CooperativeMatrixLayoutRowMajor);
-        [[unroll]] for (uint r = 0; r < NR; r++) coopMatLoad(b[r], w, wb + ((r0 + r) * pc.col_tiles + c) * 256u, 16u, gl_CooperativeMatrixLayoutRowMajor);
+        [[unroll]] for (uint t = 0; t < NT; t++) coopMatLoad(a[t], x, xb + (t0 + t) * 16u * pc.xs + c * XT, XS, gl_CooperativeMatrixLayoutRowMajor);
+        [[unroll]] for (uint r = 0; r < NR; r++) coopMatLoad(b[r], w, wb + ((r0 + r) * pc.col_tiles + c) * 256u, 16u, gl_CooperativeMatrixLayoutColumnMajor);
         [[unroll]] for (uint t = 0; t < NT; t++)
             [[unroll]] for (uint r = 0; r < NR; r++) acc[t * NR + r] = coopMatMulAdd(a[t], b[r], acc[t * NR + r]);
     }
@@ -43,6 +63,6 @@ void main() {
         CMACC bt = CMACC(0.0);
         if ((pc.flags & 1u) != 0u) coopMatLoad(bt, bias, (r0 + r) * 256u, 16u, gl_CooperativeMatrixLayoutRowMajor);
         [[unroll]] for (uint t = 0; t < NT; t++)
-            coopMatStore(CMH(acc[t * NR + r] + bt), y, yb + (t0 + t) * 16u * pc.ys + (r0 + r) * 16u, pc.ys, gl_CooperativeMatrixLayoutRowMajor);
+            coopMatStore(CMH(acc[t * NR + r] + bt), y, yb + (t0 + t) * 16u * pc.ys + (r0 + r) * YT, YS, gl_CooperativeMatrixLayoutRowMajor);
     }
 }

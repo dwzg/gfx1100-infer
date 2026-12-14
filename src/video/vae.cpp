@@ -11,7 +11,7 @@ namespace gfx {
 
 namespace {
 constexpr uint32_t k_pad = 64;                  // unused elements after a row of a matrix (common.glsl: H_PAD)
-constexpr uint32_t k_tile = 64;                 // vid_linear_4x4 computes 64 tokens x 64 rows at a time
+constexpr uint32_t k_tile = 64;                 // vid_linear computes 64 tokens x 64 rows at a time
 constexpr uint64_t k_band_bytes = 75ull << 20;  // of a band's transformed pixels: they should stay in the cache (96 MiB)
 constexpr uint32_t k_queries = 2048;            // attention queries whose scores are held at a time
 constexpr double k_soft_scale = 16;             // vid_soft.comp
@@ -213,7 +213,7 @@ struct Net {
                 const struct {
                     uint32_t col_tiles, xs, ys, flags, wz, xz, yz;
                 } mul{3 * c.in / 16, ts, ps, 0, c.room * 3 * c.in, room * ts, room * ps};
-                p.dispatch(kernel("vid_linear_4x4", 32), {R(c.w), R(m.wino_t), W(m.wino_p), R(c.bias)}, &mul, sizeof mul, c.room / k_tile, room / k_tile, 36);
+                p.dispatch(kernel("vid_linear_tiled", 32), {R(c.w), R(m.wino_t), W(m.wino_p), R(c.bias)}, &mul, sizeof mul, c.room / k_tile, room / k_tile, 36);
                 const uint32_t until = b + 1 == bands ? at.rows : end * 4 - 1;
                 store(source, src, older, at, c.in, stored, until - stored);
                 stored = until;
@@ -247,7 +247,7 @@ struct Net {
                     const struct {
                         uint32_t col_tiles, xs, ys, flags, wz, xz, yz;
                     } mul{cols / 16, ts, c.out, 1, 0, 0, 0};
-                    p.dispatch(kernel("vid_linear_4x4", 32),
+                    p.dispatch(kernel("vid_linear_tiled_x", 32),
                                {R(c.w), R(m.wino_t), W(y.sub((uint64_t)row * half.cols * c.out * 2, (uint64_t)tiles * k_tile * c.out * 2)), R(c.bias)}, &mul,
                                sizeof mul, c.out / k_tile, tiles);
                 }
@@ -263,7 +263,7 @@ struct Net {
                 uint32_t col_tiles, xs, ys, flags, wz, xz, yz;
             } pc{l.in / 16, l.in, l.out, 1, 0, 0, 0};
             const uint64_t room = up(tokens, k_tile);
-            p.dispatch(kernel("vid_linear_4x4", 32), {R(l.w), R(x.sub(0, room * l.in * 2)), W(y.sub(0, room * l.out * 2)), R(l.bias)}, &pc, sizeof pc,
+            p.dispatch(kernel("vid_linear", 32), {R(l.w), R(x.sub(0, room * l.in * 2)), W(y.sub(0, room * l.out * 2)), R(l.bias)}, &pc, sizeof pc,
                        l.out / k_tile, (uint32_t)(room / k_tile));
         }
 
@@ -314,15 +314,15 @@ struct Net {
                 struct {
                     uint32_t col_tiles, xs, ys, flags, wz, xz, yz;
                 } mul{c / 16, c, room + k_pad, 0, 0, 0, 0};
-                p.dispatch(kernel("vid_linear_4x4", 32), {R(m.key_tiles), R(m.query.sub(at_q, bytes)), W(m.scores), R(out.bias)}, &mul, sizeof mul,
-                           room / k_tile, tiles);
+                p.dispatch(kernel("vid_linear", 32), {R(m.key_tiles), R(m.query.sub(at_q, bytes)), W(m.scores), R(out.bias)}, &mul, sizeof mul, room / k_tile,
+                           tiles);
                 const struct {
                     uint32_t keys, room, stride;
                 } soft{n, room, room + k_pad};
                 p.dispatch(kernel("vid_soft"), {W(m.scores)}, &soft, sizeof soft, here);
                 mul = {room / 16, room + k_pad, c, 0, 0, 0, 0};
-                p.dispatch(kernel("vid_linear_4x4", 32), {R(m.value_tiles), R(m.scores), W(m.attn_in.sub(at_q, bytes)), R(out.bias)}, &mul, sizeof mul,
-                           c / k_tile, tiles);
+                p.dispatch(kernel("vid_linear", 32), {R(m.value_tiles), R(m.scores), W(m.attn_in.sub(at_q, bytes)), R(out.bias)}, &mul, sizeof mul, c / k_tile,
+                           tiles);
             }
             linear(name, out, m.attn_in, m.query, n);
             const uint32_t stride = at.cols * c;

@@ -4,6 +4,7 @@
 // Winograd F(4x4,3x3), back: the 36 sums of a block and channel become its 4x4 pixels, plus
 // the bias and, with `add`, the residual branch `z` (which may be the same buffer as the output).
 #include "common.glsl"
+#include "vid_tiled.glsl"
 layout(local_size_x = 64) in;
 layout(binding = 0) readonly buffer BP { f16vec4 p[]; };
 layout(binding = 1) writeonly buffer BY { f16vec4 y[]; };
@@ -22,7 +23,7 @@ void main() {
     const uint c4 = pc.cout / 4u, i = gl_WorkGroupID.x * 64u + gl_LocalInvocationIndex;
     const uint ch = i % c4, bc = i / c4, br = gl_WorkGroupID.y, wide = (pc.cols + 3u) / 4u;
     if (bc >= wide) return;
-    const uint pb = (br * wide + bc) * (pc.ps / 4u) + ch;
+    const uint pb = tiled(br * wide + bc, ch, pc.ps);
     vec4 s[6][4];
     [[unroll]] for (uint r = 0; r < 6; r++) {
         vec4 m[6];

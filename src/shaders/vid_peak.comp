@@ -1,0 +1,28 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+// Ceiling of the matrix instruction per number format: 16x16 tiles that stay in registers, no memory
+// access in the loop.
+#extension GL_EXT_control_flow_attributes : require
+#include "common.glsl"
+#include "coopmat.glsl"
+#ifdef BF16
+#extension GL_EXT_bfloat16 : require
+#endif
+layout(local_size_x = 32) in;
+layout(binding = 0) readonly buffer BX { ELEM x[]; };
+layout(binding = 1) writeonly buffer BY { SUM y[]; };
+layout(push_constant) uniform PC { uint iters; } pc;
+#define ACC coopmat<SUM, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>
+void main() {
+    coopmat<ELEM, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> a[4];
+    coopmat<ELEM, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> b[4];
+    ACC c[16];
+    [[unroll]] for (uint i = 0; i < 4; i++) {
+        coopMatLoad(a[i], x, i * 256u, 16u, gl_CooperativeMatrixLayoutRowMajor);
+        coopMatLoad(b[i], x, 1024u + i * 256u, 16u, gl_CooperativeMatrixLayoutRowMajor);
+    }
+    [[unroll]] for (uint j = 0; j < 16; j++) c[j] = ACC(SUM(0));
+    for (uint i = 0u; i < pc.iters; i++)
+        [[unroll]] for (uint j = 0; j < 16; j++) c[j] = coopMatMulAdd(a[j / 4], b[j % 4], c[j]);
+    [[unroll]] for (uint j = 0; j < 16; j++) coopMatStore(c[j], y, (gl_WorkGroupID.x * 16u + j) * 256u, 16u, gl_CooperativeMatrixLayoutRowMajor);
+}

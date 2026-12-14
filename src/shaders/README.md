@@ -106,7 +106,7 @@ Frames are rows x columns x channels in half precision, sums are single precisio
 
 | File | Kernels | |
 |---|---|---|
-| `vid_linear.comp` | `vid_linear_<T>x<R>` | A half-precision matrix times thousands of tokens on the matrix instructions, T x R tiles a wave; a batch of them for the Winograd convolutions |
+| `vid_linear.comp` | `vid_linear`, `vid_linear_tiled`, `vid_linear_tiled_x`, `vid_linear_tiled_5x4` | A half-precision matrix times thousands of tokens on the matrix instructions, 4x4 (5x4) tiles of 16 tokens x 16 rows per wave; tokens and results row by row or in tiles of 16 x 16 (`vid_tiled.glsl`) |
 | `vid_wino_in.comp`, `vid_wino_out.comp` | `vid_wino_in_<source>`, `vid_wino_out` | 3x3x3 convolution as Winograd F(4x4,3x3): the transforms before and after 36 matrix products. A quarter of the multiplications, 2 to 3.5 times the speed of the same convolution done directly (1080p, RX 7900 XTX), relative error about 1e-3 instead of 2e-4 |
 | `vid_unfold.comp` | `vid_unfold` | 3x3 convolution with stride 2: lays out the pixels under the filter, the rest is one `vid_linear` |
 | `vid_store.comp` | `vid_store_<source>` | Keeps a convolution's newest frame for the next two |
@@ -123,4 +123,5 @@ through a SiLU, 2 from an upsampling step's channels, 3 normalised only, 4 a pic
 |---|---|---|
 | `memread.comp` | `memread` | Reads a buffer with the access pattern of the quantised kernels (`gfxi bench`) |
 | `wmma_peak.comp` | `wmma_peak` | The matrix instruction on tiles in registers: its ceiling |
+| `vid_peak.comp` | `vid_peak_f16`, `vid_peak_f16h`, `vid_peak_bf16`, `vid_peak_i8` | The same per number format (`gfxv bench`) |
 | `wsum.comp` | `wsum` | Checksum of a buffer on the card, to verify uploads |

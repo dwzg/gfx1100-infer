@@ -36,8 +36,8 @@ std::vector<uint16_t> pack_linear(const SafeTensor &w, uint64_t row0, uint64_t r
                 w.to_f32(wide.data(), (row0 + r) * cols, cols);
                 for (uint64_t c = 0; c < cols; c++) line[c] = fp32_to_fp16((float)(wide[c] * scale));
             }
-            uint16_t *tile = out.data() + r / 16 * cols * 16 + r % 16;
-            for (uint64_t c = 0; c < cols; c++) tile[c * 16] = line[c];
+            uint16_t *tiles = out.data() + r / 16 * cols * 16 + r % 16 * 16;
+            for (uint64_t c = 0; c < cols; c += 16) std::copy_n(line.data() + c, 16, tiles + c * 16);
         }
     });
     return out;
@@ -68,7 +68,7 @@ std::vector<uint16_t> pack_wino44(const SafeTensor &w, uint64_t row_tile) {
                 for (uint64_t q = 0; q < 36; q++) {
                     double v = 0;
                     for (int i = 0; i < 9; i++) v += g[q / 6][i / 3] * g[q % 6][i % 3] * f[i];
-                    packed[q * room * cols + (o / 16 * (cols / 16) + c / 16) * 256 + c % 16 * 16 + o % 16] = fp32_to_fp16((float)v);
+                    packed[q * room * cols + (o / 16 * (cols / 16) + c / 16) * 256 + o % 16 * 16 + c % 16] = fp32_to_fp16((float)v);
                 }
             }
     });
@@ -87,7 +87,7 @@ std::vector<uint16_t> pack_unfold(const SafeTensor &w) {
                 w.to_f16(g.data(), (o * in + i) * taps, taps);
                 for (uint64_t k = 0; k < taps; k++) {
                     const uint64_t c = k * in + i;
-                    packed[(o / 16 * (cols / 16) + c / 16) * 256 + c % 16 * 16 + o % 16] = g[k];
+                    packed[(o / 16 * (cols / 16) + c / 16) * 256 + o % 16 * 16 + c % 16] = g[k];
                 }
             }
     });

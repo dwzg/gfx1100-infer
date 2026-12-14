@@ -208,13 +208,10 @@ gfx_shader(ink_wvsum1 attn_vsum.comp RING SCALAR_W NP8)
 gfx_shader(ink_wvsum1_kv8 attn_vsum.comp KV8 RING SCALAR_W NP16)
 
 # Video models (src/video)
-foreach(shape 2x4 4x2 4x4 3x5 5x3 4x5 5x4 2x8)
-  string(REPLACE x ";" nt_nr ${shape})
-  list(GET nt_nr 0 nt)
-  list(GET nt_nr 1 nr)
-  gfx_shader(vid_linear_${shape} vid_linear.comp NT=${nt} NR=${nr})
-endforeach()
-
+gfx_shader(vid_linear vid_linear.comp)
+gfx_shader(vid_linear_tiled vid_linear.comp TILED_X TILED_Y)
+gfx_shader(vid_linear_tiled_x vid_linear.comp TILED_X)
+gfx_shader(vid_linear_tiled_5x4 vid_linear.comp TILED_X TILED_Y NT=5)
 foreach(src 0 1 2 4)   # where a convolution's newest frame comes from: vid_source.glsl
   gfx_shader(vid_wino_in_${src} vid_wino_in.comp SRC=${src})
   gfx_shader(vid_store_${src} vid_store.comp SRC=${src})
@@ -228,6 +225,10 @@ gfx_shader(vid_soft vid_soft.comp)
 gfx_shader(vid_tile_rows vid_tile.comp TURN=0)
 gfx_shader(vid_tile_cols vid_tile.comp TURN=1)
 gfx_shader(vid_add vid_add.comp)
+gfx_shader(vid_peak_f16 vid_peak.comp ELEM=float16_t SUM=float)
+gfx_shader(vid_peak_f16h vid_peak.comp ELEM=float16_t SUM=float16_t)
+gfx_shader(vid_peak_bf16 vid_peak.comp BF16 ELEM=bfloat16_t SUM=float)
+gfx_shader(vid_peak_i8 vid_peak.comp ELEM=int8_t SUM=int)
 
 # Measurement
 gfx_shader(memread memread.comp)
@@ -260,7 +261,7 @@ add_executable(gfxi
 target_link_libraries(gfxi PRIVATE gfxserver)
 
 # The video upscaler: its own program on the same Vulkan layer.
-add_executable(gfxv src/video/main.cpp src/video/pack.cpp src/video/vae.cpp)
+add_executable(gfxv src/video/bench.cpp src/video/main.cpp src/video/pack.cpp src/video/vae.cpp)
 target_link_libraries(gfxv PRIVATE gfxgpu)
 
 # Tests that need neither a model nor a GPU. The others are run by tests/run_tests.sh.

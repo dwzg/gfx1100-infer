@@ -1,6 +1,7 @@
 // gfxv: video super-resolution on the engine's Vulkan layer. So far SeedVR2's autoencoder.
 #include "core/quant.h"
 #include "core/safetensors.h"
+#include "video/bench.h"
 #include "video/pack.h"
 #include "video/vae.h"
 #include "vk/vk.h"
@@ -43,7 +44,7 @@ int test_linear(const char *path, uint32_t tokens) {
         found++;
         const SafeTensor &w = model.get(std::string(name) + ".weight"), &b = model.get(std::string(name) + ".bias");
         const uint32_t rows = (uint32_t)w.shape[0], cols = (uint32_t)w.shape[1], pad = 64;
-        const uint32_t room = (tokens + 79) / 80 * 80, room_rows = (rows + 639) / 640 * 640;
+        const uint32_t room = (tokens + 319) / 320 * 320, room_rows = (rows + 639) / 640 * 640;
         std::vector<uint16_t> xs((size_t)room * (cols + pad));
         std::mt19937 rnd(7);
         std::normal_distribution<float> normal;
@@ -59,14 +60,31 @@ int test_linear(const char *path, uint32_t tokens) {
         dev.upload(bb, bp.data(), bp.size() * 4);
         dev.upload(bx, xs.data(), xs.size() * 2);
         printf("%s  %u x %u\n", name, rows, cols);
-        for (auto [nt, nr] : {std::pair{2u, 4u}, {4u, 2u}, {4u, 4u}, {3u, 5u}, {5u, 3u}, {4u, 5u}, {5u, 4u}, {2u, 8u}}) {
-            const uint32_t ys = room_rows + pad;
+        const uint32_t xs_row = cols + pad, ys = room_rows + pad;
+        // where value c of token t is, with `stride` elements per token
+        const auto at = [](bool tiled, uint64_t t, uint64_t c, uint64_t stride) {
+            return tiled ? t / 16 * 16 * stride + c / 16 * 256 + t % 16 * 16 + c % 16 : t * stride + c;
+        };
+        const struct {
+            const char *name;
+            bool tiled_x, tiled_y;
+            uint32_t tokens, band;   // of a group; groups of rows side by side, 0: all
+        } kernels[] = {{"vid_linear", false, false, 64, 0},
+                       {"vid_linear_tiled_x", true, false, 64, 0},
+                       {"vid_linear_tiled", true, true, 64, 0},
+                       {"vid_linear_tiled_5x4", true, true, 80, 24}};
+        for (const auto &k : kernels) {
+            std::vector<uint16_t> in(xs.size());
+            for (uint32_t t = 0; t < tokens; t++)
+                for (uint32_t c = 0; c < cols; c++) in[at(k.tiled_x, t, c, xs_row)] = xs[(size_t)t * xs_row + c];
+            dev.upload(bx, in.data(), in.size() * 2);
             const struct {
                 uint32_t col_tiles, xs, ys, flags, wz, xz, yz;
-            } pc{cols / 16, cols + pad, ys, 1, 0, 0, 0};
+            } pc{cols / 16, xs_row, ys, 1, 0, 0, 0};
+            const uint32_t groups = (rows + 63) / 64, band = groups % std::max(k.band, 1u) ? 0 : k.band;
             Program p(dev);
-            p.dispatch(dev.pipeline("vid_linear_" + std::to_string(nt) + "x" + std::to_string(nr), {}, 32), {R(bw), R(bx), W(by), R(bb)}, &pc, sizeof pc,
-                       (rows + 16 * nr - 1) / (16 * nr), (tokens + 16 * nt - 1) / (16 * nt));
+            p.dispatch(dev.pipeline(k.name, {band}, 32), {R(bw), R(bx), W(by), R(bb)}, &pc, sizeof pc, band ? band : groups, (tokens + k.tokens - 1) / k.tokens,
+                       band ? groups / band : 1);
             p.finish();
             const double s = time_program(p);
             std::vector<uint16_t> y((size_t)room * ys);
@@ -75,15 +93,15 @@ int test_linear(const char *path, uint32_t tokens) {
             for (int i = 0; i < 400; i++) {
                 const uint32_t t = i < 4 ? tokens - 1 - i : rnd() % tokens, r = i < 4 ? rows - 1 - i : rnd() % rows;
                 double want = b.at(r);
-                for (uint32_t c = 0; c < cols; c++) want += (double)w.at((uint64_t)r * cols + c) * fp16_to_fp32(xs[(size_t)t * (cols + pad) + c]);
-                const double d = fp16_to_fp32(y[(size_t)t * ys + r]) - want;
+                for (uint32_t c = 0; c < cols; c++) want += (double)w.at((uint64_t)r * cols + c) * fp16_to_fp32(xs[(size_t)t * xs_row + c]);
+                const double d = fp16_to_fp32(y[at(k.tiled_y, t, r, ys)]) - want;
                 worst = std::max(worst, std::fabs(d));
                 sum += d * d;
                 ref2 += want * want;
             }
             const double rel = std::sqrt(sum / ref2);
             ok &= rel < 1e-3;
-            printf("  tiles %ux%u: %6.2f ms  %5.1f x 10^12 multiply-adds/s   relative error %.1e, largest %.1e\n", nt, nr, s * 1e3,
+            printf("  %-22s %6.2f ms  %5.1f x 10^12 multiply-adds/s   relative error %.1e, largest %.1e\n", k.name, s * 1e3,
                    (double)tokens * rows * cols / s / 1e12, rel, worst);
         }
     }
@@ -297,6 +315,7 @@ int encode(const char *path, const char *in, uint32_t rows, uint32_t cols, const
 int main(int argc, char **argv) {
     try {
         if (argc >= 3 && !strcmp(argv[1], "test-linear")) return test_linear(argv[2], argc > 3 ? (uint32_t)std::stoul(argv[3]) : 4080);
+        if (argc == 2 && !strcmp(argv[1], "bench")) return bench_matrix();
         if (argc == 4 && !strcmp(argv[1], "test-decode")) return test_decode(argv[2], argv[3]);
         if (argc == 4 && !strcmp(argv[1], "test-encode")) return test_encode(argv[2], argv[3]);
         if (argc >= 7 && !strcmp(argv[1], "encode"))
@@ -306,6 +325,7 @@ int main(int argc, char **argv) {
                         "       gfxv decode <vae.safetensors> <latent.safetensors> <frames.rgb16f | -> [--profile]\n"
                         "       gfxv test-encode | test-decode <vae.safetensors> <reference.safetensors>\n"
                         "       gfxv test-linear <transformer.safetensors> [tokens]\n"
+                        "       gfxv bench    the matrix instruction's ceiling and how close the matrix kernels come to it\n"
                         "vae.safetensors: seedvr2_ema_vae_fp16.safetensors\n");
         return 2;
     } catch (const std::exception &e) {
