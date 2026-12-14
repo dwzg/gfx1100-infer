@@ -211,7 +211,7 @@ struct RelayDecoder::Impl {
 
     Impl(Device &d, const SafeTensors &mo, uint32_t r, uint32_t c, uint32_t f, bool ma, bool t)
         : dev(d), model(mo), rows(r), cols(c), factor(f), stride(16 / std::max(f, 1u)), match(ma), want_taps(t) {
-        if ((f != 2 && f != 4) || !r || !c || r * f > 8192 || c * f > 8192)
+        if ((f != 2 && f != 4) || !r || !c || r * f > 8192 || c * f > 8192 || tokens > 65535)   // workgroups in a row
             throw std::runtime_error(std::to_string(c) + " x " + std::to_string(r) + " pixels times " + std::to_string(f) + " are not supported");
         const uint64_t pixels = (uint64_t)rows * cols * 6, half = (uint64_t)high * stride / 2 * (wide * stride / 2);
         picture = dev.alloc(up((uint32_t)pixels, 4));

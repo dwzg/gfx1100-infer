@@ -169,7 +169,8 @@ struct Interpolator::Impl {
     };
 
     Impl(Device &d, const SafeTensors &mo, uint32_t r, uint32_t c) : dev(d), model(mo), pic_rows(r), pic_cols(c) {
-        if (r < 64 || c < 64 || r > 4320 || c > 8192)
+        if (r < 64 || c < 64 || r > 8192 || c > 8192 || (uint64_t)rows * cols / 4 > 65535ull * k_tile)   // workgroups in a row
+
             throw std::runtime_error("frames of " + std::to_string(c) + " x " + std::to_string(r) + " are not supported");
         for (uint32_t i = 0; i < 3; i++) encode[i] = conv("encode.cnn" + std::to_string(i));
         // 4 features for each of 2 x 2 pixels
