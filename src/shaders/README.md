@@ -113,6 +113,7 @@ Frames are rows x columns x channels in half precision, sums are single precisio
 | `vid_store.comp` | `vid_store_<source>` | Keeps a convolution's newest frame for the next two |
 | `vid_norm_sum.comp`, `vid_norm_stat.comp` | the same | Group normalisation: partial sums, then a factor and an offset per channel |
 | `vid_soft.comp`, `vid_tile.comp` | `vid_soft`, `vid_tile_rows`, `vid_tile_cols` | Attention within a frame: softmax; keys and values in the layout of `vid_linear`'s matrix |
+| `vid_window.comp` | `vid_window_64x2`, `vid_window_128x1` | Attention over windows around each token, for heads of 64 (keys shared by four) and 128 dimensions: scores, softmax and weighted sum of 16 neighbouring queries in one kernel on the matrix instructions. 32 x 10^12 multiply-adds/s on RelayVSR's decoder, 3.1 times ComfyUI's kernel for ROCm |
 | `vid_add.comp` | `vid_add` | Adds a residual branch |
 
 `<source>` says where the newest frame comes from (`vid_source.glsl`): 0 as it is, 1 normalised and

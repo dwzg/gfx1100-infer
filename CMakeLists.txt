@@ -227,6 +227,8 @@ gfx_shader(vid_soft vid_soft.comp)
 gfx_shader(vid_tile_rows vid_tile.comp TURN=0)
 gfx_shader(vid_tile_cols vid_tile.comp TURN=1)
 gfx_shader(vid_add vid_add.comp)
+gfx_shader(vid_window_64x2 vid_window.comp HD=64 NH=2 SHARE=4)
+gfx_shader(vid_window_128x1 vid_window.comp HD=128 NH=1 SHARE=1)
 gfx_shader(vid_peak_f16 vid_peak.comp ELEM=float16_t SUM=float)
 gfx_shader(vid_peak_f16h vid_peak.comp ELEM=float16_t SUM=float16_t)
 # A measurement only (gfxv bench). The glslang of Ubuntu 24.04 does not know the type yet.

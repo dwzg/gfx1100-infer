@@ -6,6 +6,7 @@
 #include "video/vae.h"
 #include "vk/vk.h"
 
+#include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -106,6 +107,90 @@ int test_linear(const char *path, uint32_t tokens) {
         }
     }
     if (!found) throw std::runtime_error("no layer of SeedVR2 or ReCaVSR in this file");
+    puts(ok ? "ok" : "WRONG");
+    return ok ? 0 : 1;
+}
+
+// The window attention on queries, keys and values saved from a model, against the exact result: for each
+// "<name>" the tensors "<name>.q" (1 x rows x columns x heads x dimensions), ".k" and ".v" (frames x rows x
+// columns x heads x dimensions), ".out" as ".q" and ".windows" (frames x 2).
+int test_window(const char *path) {
+    SafeTensors file(path);
+    Device dev;
+    printf("%s\n", dev.caps().name.c_str());
+    bool ok = true;
+    for (const auto &[key, q] : file.all()) {
+        if (!key.ends_with(".q")) continue;
+        const std::string name = key.substr(0, key.size() - 2);
+        const SafeTensor &k = file.get(name + ".k"), &v = file.get(name + ".v"), &want = file.get(name + ".out"), &win = file.get(name + ".windows");
+        const uint32_t rows = (uint32_t)q.shape[1], cols = (uint32_t)q.shape[2], heads = (uint32_t)q.shape[3], dims = (uint32_t)q.shape[4];
+        const uint32_t planes = (uint32_t)k.shape[0], kv_heads = (uint32_t)k.shape[3], pad = 64, wide = (cols + 3) / 4, tiles = (rows + 3) / 4 * wide;
+        // tokens in blocks of 4 x 4, in tiles of 16 tokens x 16 dimensions
+        const auto laid_out = [&](const SafeTensor &t, uint32_t frames, uint32_t width, bool by_dim) {
+            std::vector<uint16_t> out((size_t)frames * tiles * 16 * (width + pad)), in(t.elems());
+            t.to_f16(in.data(), 0, in.size());
+            for (uint32_t f = 0; f < frames; f++)
+                for (uint32_t y = 0; y < rows; y++)
+                    for (uint32_t x = 0; x < cols; x++) {
+                        const size_t tile = f * tiles + y / 4 * wide + x / 4, in_tile = y % 4 * 4 + x % 4;
+                        for (uint32_t c = 0; c < width; c++) {
+                            const size_t at = tile * 16 * (width + pad) + c / 16 * 256;
+                            out[at + (by_dim ? c % 16 * 16 + in_tile % 2 * 8 + in_tile / 2 : in_tile * 16 + c % 16)] =
+                                in[(((size_t)f * rows + y) * cols + x) * width + c];
+                        }
+                    }
+            return out;
+        };
+        const auto buffer = [&](const std::vector<uint16_t> &d) {
+            Buffer b = dev.alloc(d.size() * 2);
+            dev.upload(b, d.data(), d.size() * 2);
+            return b;
+        };
+        const uint32_t width = heads * dims, kv_width = kv_heads * dims;
+        Buffer bq = buffer(laid_out(q, 1, width, false)), bk = buffer(laid_out(k, planes, kv_width, false)), bv = buffer(laid_out(v, planes, kv_width, true)),
+               bo = dev.alloc((uint64_t)tiles * 16 * (width + pad) * 2);
+        struct {
+            uint32_t rows, cols, planes, clamped, window[4], first[4], qs, ks, os;
+            float scale;
+        } pc{rows, cols, planes, dims == 128, {}, {}, width + pad, kv_width + pad, width + pad, 1 / std::sqrt((float)dims)};
+        double macs = 0;
+        for (uint32_t p = 0; p < planes; p++) {
+            const int wh = (int)win.at(p * 2), ww = (int)win.at(p * 2 + 1);
+            pc.window[p] = wh | ww << 16;
+            pc.first[p] = p * tiles;
+            const auto seen = [&](int size, int w) {
+                double n = 0;
+                for (int i = 0; i < size; i++) n += pc.clamped ? w : std::min(i - w / 2 + w, size) - std::max(i - w / 2, 0);
+                return n;
+            };
+            macs += seen((int)rows, wh) * seen((int)cols, ww) * width * 2;
+        }
+        printf("%s: %u x %u tokens, %u heads x %u, %u frames of keys, %.1f x 10^9 multiply-adds\n", name.c_str(), rows, cols, heads, dims, planes, macs / 1e9);
+        {
+            const uint32_t nh = dims == 128 ? 1 : 2;
+            const std::string kernel = "vid_window_" + std::to_string(dims) + "x" + std::to_string(nh);
+            dev.fill_zero(bo);
+            Program p(dev);
+            p.dispatch(dev.pipeline(kernel, {}, 32), {R(bq), R(bk), R(bv), W(bo)}, &pc, sizeof pc, tiles, heads / nh);
+            p.finish();
+            const double s = time_program(p);
+            std::vector<uint16_t> got(bo.size / 2);
+            dev.download(bo, got.data(), bo.size);
+            double diff = 0, sum = 0, worst = 0;
+            for (uint32_t y = 0; y < rows; y++)
+                for (uint32_t x = 0; x < cols; x++)
+                    for (uint32_t c = 0; c < width; c++) {
+                        const size_t tile = y / 4 * wide + x / 4, in_tile = y % 4 * 4 + x % 4;
+                        const double w = want.at(((uint64_t)y * cols + x) * width + c),
+                                     d = fp16_to_fp32(got[tile * 16 * (width + pad) + c / 16 * 256 + in_tile * 16 + c % 16]) - w;
+                        diff += d * d, sum += w * w, worst = std::max(worst, std::isfinite(d) ? std::fabs(d) : HUGE_VAL);
+                    }
+            const double rel = std::sqrt(diff / sum);
+            ok &= rel < 1e-3;
+            printf("  %-18s %6.2f ms  %5.1f x 10^12 multiply-adds/s   relative error %.1e, largest %.1e\n", kernel.c_str(), s * 1e3, macs / s / 1e12, rel,
+                   worst);
+        }
+    }
     puts(ok ? "ok" : "WRONG");
     return ok ? 0 : 1;
 }
@@ -311,6 +396,7 @@ int encode(const char *path, const char *in, uint32_t rows, uint32_t cols, const
 int main(int argc, char **argv) {
     try {
         if (argc >= 3 && !strcmp(argv[1], "test-linear")) return test_linear(argv[2], argc > 3 ? (uint32_t)std::stoul(argv[3]) : 4080);
+        if (argc == 3 && !strcmp(argv[1], "test-window")) return test_window(argv[2]);
         if (argc == 2 && !strcmp(argv[1], "bench")) return bench_matrix();
         if (argc == 4 && !strcmp(argv[1], "test-decode")) return test_decode(argv[2], argv[3]);
         if (argc == 4 && !strcmp(argv[1], "test-encode")) return test_encode(argv[2], argv[3]);
@@ -321,6 +407,7 @@ int main(int argc, char **argv) {
                         "       gfxv decode <vae.safetensors> <latent.safetensors> <frames.rgb16f | -> [--profile]\n"
                         "       gfxv test-encode | test-decode <vae.safetensors> <reference.safetensors>\n"
                         "       gfxv test-linear <transformer.safetensors> [tokens]\n"
+                        "       gfxv test-window <attention.safetensors>\n"
                         "       gfxv bench    the matrix instruction's ceiling and how close the matrix kernels come to it\n"
                         "vae.safetensors: seedvr2_ema_vae_fp16.safetensors\n");
         return 2;
