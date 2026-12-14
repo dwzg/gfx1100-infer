@@ -1,0 +1,56 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_shader_subgroup_clustered : require
+// From one product per token, 8 heads of queries and 2 each of keys and values of 64 dimensions side by side, to
+// what vid_window.comp reads: the queries turned by their position in place; keys and values divided by their
+// root mean square, times a weight per dimension, the keys turned as well, the values by dimension.
+// A position turns pairs of dimensions: 8 by time, which is 0 here, 12 by row, 12 by column.
+// A workgroup per block of 4 x 4 tokens; four lanes share a token, 16 dimensions each.
+#include "common.glsl"
+#include "vid_tiled.glsl"
+layout(local_size_x = 64) in;
+layout(binding = 0) buffer BQ { f16vec4 q[]; };
+layout(binding = 1) writeonly buffer BK { f16vec4 k[]; };
+layout(binding = 2) writeonly buffer BV { float16_t v[]; };
+layout(binding = 3) readonly buffer BW { vec4 w[32]; };       // 64 weights of the keys, 64 of the values
+layout(binding = 4) readonly buffer BR { vec2 turn[][12]; };   // cosine and sine per position and pair
+layout(push_constant) uniform PC { uint wide; uint qs; uint ks; } pc;   // blocks per row, elements per token
+void main() {
+    const uint tile = gl_WorkGroupID.x, t = gl_LocalInvocationIndex >> 2, part = gl_LocalInvocationIndex & 3u, token = tile * 16u + t;
+    const uint row = tile / pc.wide * 4u + t / 4u, col = tile % pc.wide * 4u + t % 4u;
+    vec4 c[4], s[4];
+    for (uint j = 0u; j < 4u; j++) {   // two pairs each
+        vec2 r[2];
+        for (uint i = 0u; i < 2u; i++) {
+            const uint pair = part * 8u + j * 2u + i;
+            r[i] = pair < 8u ? vec2(1.0, 0.0) : pair < 20u ? turn[row][pair - 8u] : turn[col][pair - 20u];
+        }
+        c[j] = vec4(r[0].xx, r[1].xx);
+        s[j] = vec4(-r[0].y, r[0].y, -r[1].y, r[1].y);
+    }
+    for (uint h = 0u; h < 8u; h++) {
+        const uint at = tiled(token, (h * 4u + part) * 4u, pc.qs);
+        for (uint j = 0u; j < 4u; j++) {
+            const vec4 x = vec4(q[at + j]);
+            q[at + j] = f16vec4(x * c[j] + x.yxwz * s[j]);
+        }
+    }
+    for (uint h = 0u; h < 4u; h++) {   // 2 of keys, 2 of values
+        const uint at = tiled(token, (32u + h * 4u + part) * 4u, pc.qs);
+        vec4 x[4];
+        float sum = 0.0;
+        for (uint j = 0u; j < 4u; j++) {
+            x[j] = vec4(q[at + j]);
+            sum += dot(x[j], x[j]);
+        }
+        const float k1 = inversesqrt(subgroupClusteredAdd(sum, 4u) / 64.0 + 1e-5);
+        for (uint j = 0u; j < 4u; j++) {
+            x[j] *= k1 * w[h / 2u * 16u + part * 4u + j];
+            if (h < 2u) k[tiled(token, (h * 4u + part) * 4u + j, pc.ks)] = f16vec4(x[j] * c[j] + x[j].yxwz * s[j]);
+            else {
+                const uint to = tile * 16u * pc.ks + ((h - 2u) * 4u + part) * 256u + j * 64u + t % 2u * 8u + t / 2u;
+                for (uint i = 0u; i < 4u; i++) v[to + i * 16u] = float16_t(x[j][i]);
+            }
+        }
+    }
+}

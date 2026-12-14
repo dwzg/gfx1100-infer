@@ -3,6 +3,7 @@
 #include "core/safetensors.h"
 #include "video/bench.h"
 #include "video/pack.h"
+#include "video/relay.h"
 #include "video/vae.h"
 #include "vk/vk.h"
 
@@ -11,6 +12,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <future>
 #include <map>
 #include <random>
 
@@ -322,6 +324,133 @@ int test_encode(const char *path, const char *reference) {
     return ok ? 0 : 1;
 }
 
+// RelayVSR's decoder against PyTorch in single precision: "input" and "frames" (frames x rows x columns x 3, 0 to
+// 1), "latent" (key frames x rows x columns x 48) and the output of every layer, tokens x 512 per run of it.
+int test_relay(const char *path, const char *reference) {
+    SafeTensors model(path), ref(reference);
+    const SafeTensor &in = ref.get("input"), &want = ref.get("frames"), &z = ref.get("latent");
+    const uint32_t n = (uint32_t)in.shape[0], rows = (uint32_t)in.shape[1], cols = (uint32_t)in.shape[2], factor = (uint32_t)(want.shape[1] / rows);
+    Device dev;
+    RelayDecoder net(dev, model, rows, cols, factor, false, true);
+    const uint32_t high = net.latent_rows(), wide = net.latent_cols();
+    if (z.shape[1] != high || z.shape[2] != wide) throw std::runtime_error("the latent does not fit the picture");
+    std::map<std::string, std::pair<double, double>> errors;
+    uint64_t runs[2] = {};
+    const auto check = [&](bool condition) {
+        const uint64_t run = runs[condition]++;
+        for (const auto &t : net.taps()) {
+            if (t.condition != condition) continue;
+            std::vector<uint16_t> got(t.buf.size / 2);
+            dev.download(t.buf, got.data(), t.buf.size);
+            std::vector<float> exact((size_t)high * wide * 512);
+            ref.get(t.layer).to_f32(exact.data(), run * exact.size(), exact.size());
+            std::vector<float> embedding(512);
+            if (t.layer == "encoder") model.get("video_type_embedding").to_f32(embedding.data(), 0, 512);   // already added
+            auto &[diff, sum] = errors[t.layer];
+            for (size_t i = 0; i < exact.size(); i++) {
+                const uint32_t token = (uint32_t)(i / 512), c = i % 512;
+                const double e = exact[i] + embedding[c], d = fp16_to_fp32(got[net.tap_index(token / wide, token % wide, c)]) - e;
+                diff += d * d, sum += e * e;
+            }
+        }
+    };
+    const auto key = [&](uint64_t i) {
+        std::vector<float> l((size_t)high * wide * 48);
+        z.to_f32(l.data(), i * l.size(), l.size());
+        net.keyframe(l.data());
+        check(true);
+    };
+    double diff = 0, worst = 0;
+    key(0);
+    for (uint32_t first = 0, k = 1; first + 1 < n; first += k_relay_interval, k++) {
+        key(k);
+        for (uint32_t f = first; f <= std::min(first + k_relay_interval, n - 1); f++) {
+            std::vector<float> a((size_t)rows * cols * 3), b(a.size() * factor * factor);
+            std::vector<uint16_t> rgb(a.size());
+            in.to_f32(a.data(), f * a.size(), a.size());
+            for (size_t i = 0; i < a.size(); i++) rgb[i] = (uint16_t)std::lround(a[i] * 65535);
+            const uint16_t *got = net.frame(rgb.data(), f == first);
+            check(false);
+            if (first && f == first) continue;
+            want.to_f32(b.data(), f * b.size(), b.size());
+            for (size_t i = 0; i < b.size(); i++) {
+                const double d = got[i] / 65535.0 - b[i];
+                diff += d * d, worst = std::max(worst, std::fabs(d));
+            }
+        }
+    }
+    bool ok = true;
+    for (const auto &[layer, e] : errors) {
+        const double rel = std::sqrt(e.first / e.second);
+        ok &= rel < 1e-2;
+        printf("%-14s %8.1e\n", layer.c_str(), rel);
+    }
+    const double db = -10 * std::log10(diff / (double)want.elems());
+    ok &= db > 55;
+    printf("%u frames times %u: %.1f dB, largest difference %.2f of 255\n%s\n", n, factor, db, worst * 255, ok ? "ok" : "WRONG");
+    return ok ? 0 : 1;
+}
+
+// Small frames of rows x columns in 16-bit RGB and tensor "latent" (key frames x rows x columns x 48) to large frames
+// in 16-bit RGB. The frames may come and go through pipes.
+int relay_decode(const char *path, const char *latents, const char *in, uint32_t rows, uint32_t cols, uint32_t factor, const char *out, bool match,
+                 bool profile) {
+    using clock = std::chrono::steady_clock;
+    const auto since = [](clock::time_point t) { return std::chrono::duration<double>(clock::now() - t).count(); };
+    auto t0 = clock::now();
+    SafeTensors model(path), file(latents);
+    const SafeTensor &z = file.get("latent");
+    Device dev;
+    dev.set_timeline(profile);
+    RelayDecoder net(dev, model, rows, cols, factor, match);
+    if (z.shape.size() != 4 || z.shape[1] != net.latent_rows() || z.shape[2] != net.latent_cols() || z.shape[3] != 48)
+        throw std::runtime_error("the latents do not fit frames of this size and factor");
+    fprintf(stderr, "ready after %.1f s, %.1f GiB on the card\n", since(t0), (double)dev.allocated_bytes() / (1 << 30));
+    FILE *from = !strcmp(in, "-") ? stdin : fopen(in, "rb"), *to = !strcmp(out, "-") ? stdout : fopen(out, "wb");
+    if (!from || !to) throw std::runtime_error(std::string("cannot open ") + (from ? out : in));
+    t0 = clock::now();
+    const uint64_t keys = z.shape[0];
+    std::vector<float> latent(z.elems() / keys);
+    const auto key = [&](uint64_t i) {
+        z.to_f32(latent.data(), std::min(i, keys - 1) * latent.size(), latent.size());
+        net.keyframe(latent.data());
+    };
+    const size_t values = (size_t)rows * cols * 3;
+    std::vector<uint16_t> rgb(values), next(values);
+    // Writing goes on while the card computes the next frame, whose memory is another.
+    std::future<bool> written;
+    const auto settle = [&] {
+        if (written.valid() && !written.get()) throw std::runtime_error("write failed");
+    };
+    uint64_t frames = 0, window = 0;
+    bool more = fread(next.data(), 2, values, from) == values;
+    if (!more) throw std::runtime_error("no frames");
+    key(0);
+    while (more) {   // up to the next key frame, which also starts what follows it
+        key(++window);
+        bool fresh = true;
+        if (frames) net.frame(rgb.data(), true), fresh = false;
+        const uint64_t end = window * k_relay_interval + 1;
+        while (more && frames < end) {
+            rgb.swap(next);
+            const uint16_t *got = net.frame(rgb.data(), fresh);
+            fresh = false;
+            settle();
+            written = std::async(std::launch::async, [=] { return fwrite(got, 2, values * factor * factor, to) == values * factor * factor; });
+            frames++;
+            more = fread(next.data(), 2, values, from) == values;
+        }
+    }
+    settle();
+    if (to != stdout ? fclose(to) : fflush(to)) throw std::runtime_error("write failed");
+    // a key frame every 15 frames, and the last one
+    if (keys != (frames < 2 ? 1 : (frames - 2) / k_relay_interval + 2))
+        throw std::runtime_error(std::to_string(keys) + " latents are not those of " + std::to_string(frames) + " frames");
+    fprintf(stderr, "%llu frames in %.1f s\n", (unsigned long long)frames, since(t0));
+    if (profile) print_profile(dev);
+    return 0;
+}
+
 // Tensor "latent" (frames x rows x columns x 16) to frames x 8 rows x 8 columns x 3 half-precision values.
 int decode(const char *path, const char *in, const char *out, bool profile) {
     using clock = std::chrono::steady_clock;
@@ -397,19 +526,34 @@ int main(int argc, char **argv) {
     try {
         if (argc >= 3 && !strcmp(argv[1], "test-linear")) return test_linear(argv[2], argc > 3 ? (uint32_t)std::stoul(argv[3]) : 4080);
         if (argc == 3 && !strcmp(argv[1], "test-window")) return test_window(argv[2]);
+        if (argc >= 9 && !strcmp(argv[1], "relay")) {
+            bool match = false, profile = false;
+            for (int i = 9; i < argc; i++) {
+                if (!strcmp(argv[i], "--match")) match = true;
+                else if (!strcmp(argv[i], "--profile")) profile = true;
+                else throw std::runtime_error(std::string("unknown option ") + argv[i]);
+            }
+            return relay_decode(argv[2], argv[3], argv[4], (uint32_t)std::stoul(argv[5]), (uint32_t)std::stoul(argv[6]), (uint32_t)std::stoul(argv[7]), argv[8],
+                                match, profile);
+        }
+        if (argc == 4 && !strcmp(argv[1], "test-relay")) return test_relay(argv[2], argv[3]);
         if (argc == 2 && !strcmp(argv[1], "bench")) return bench_matrix();
         if (argc == 4 && !strcmp(argv[1], "test-decode")) return test_decode(argv[2], argv[3]);
         if (argc == 4 && !strcmp(argv[1], "test-encode")) return test_encode(argv[2], argv[3]);
         if (argc >= 7 && !strcmp(argv[1], "encode"))
             return encode(argv[2], argv[3], (uint32_t)std::stoul(argv[4]), (uint32_t)std::stoul(argv[5]), argv[6], argc > 7 && !strcmp(argv[7], "--profile"));
         if (argc >= 5 && !strcmp(argv[1], "decode")) return decode(argv[2], argv[3], argv[4], argc > 5 && !strcmp(argv[5], "--profile"));
-        fprintf(stderr, "usage: gfxv encode <vae.safetensors> <frames.rgb16f | -> <rows> <columns> <latents.f16 | -> [--profile]\n"
-                        "       gfxv decode <vae.safetensors> <latent.safetensors> <frames.rgb16f | -> [--profile]\n"
-                        "       gfxv test-encode | test-decode <vae.safetensors> <reference.safetensors>\n"
-                        "       gfxv test-linear <transformer.safetensors> [tokens]\n"
-                        "       gfxv test-window <attention.safetensors>\n"
-                        "       gfxv bench    the matrix instruction's ceiling and how close the matrix kernels come to it\n"
-                        "vae.safetensors: seedvr2_ema_vae_fp16.safetensors\n");
+        fprintf(
+            stderr,
+            "usage: gfxv encode <vae.safetensors> <frames.rgb16f | -> <rows> <columns> <latents.f16 | -> [--profile]\n"
+            "       gfxv decode <vae.safetensors> <latent.safetensors> <frames.rgb16f | -> [--profile]\n"
+            "       gfxv relay  <decoder.safetensors> <latent.safetensors> <small.rgb48 | -> <rows> <columns> <2 | 4> <large.rgb48 | -> [--match] [--profile]\n"
+            "       gfxv test-relay <decoder.safetensors> <reference.safetensors>\n"
+            "       gfxv test-encode | test-decode <vae.safetensors> <reference.safetensors>\n"
+            "       gfxv test-linear <transformer.safetensors> [tokens]\n"
+            "       gfxv test-window <attention.safetensors>\n"
+            "       gfxv bench    the matrix instruction's ceiling and how close the matrix kernels come to it\n"
+            "vae.safetensors: seedvr2_ema_vae_fp16.safetensors\n");
         return 2;
     } catch (const std::exception &e) {
         fprintf(stderr, "gfxv: %s\n", e.what());

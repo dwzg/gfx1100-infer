@@ -1,0 +1,42 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_control_flow_attributes : require
+// For a 3x3 convolution with a border of zeros: writes the 9 pixels under the filter for every output pixel
+// as one row, so that the convolution is a product with one matrix (pack_conv33).
+//   S  PICTURE: 16-bit RGB, continued past its edge by its last pixels up to rows x cols, taken to -1 .. 1;
+//      otherwise the features of the layer before, row by row in tiles (vid_tiled.glsl), through SiLU
+//   T  output pixels x (9 x channels) in tiles, row by row or, for `blocks`, in blocks of 4 x 4
+#include "common.glsl"
+#include "vid_tiled.glsl"
+layout(local_size_x = 64) in;
+#ifdef PICTURE
+layout(binding = 0) readonly buffer BS { uint16_t src[]; };
+#else
+layout(binding = 0) readonly buffer BS { f16vec4 src[]; };
+#endif
+layout(binding = 1) writeonly buffer BT { f16vec4 t[]; };
+// Groups: x along a row of output pixels and their channels, y output rows
+layout(push_constant) uniform PC {
+    uint c4, rows, cols, ss;         // input: vec4s per pixel, size, elements per pixel
+    uint stride, wide, ts, blocks;   // output: pixels per row, elements per pixel
+    uint pic_rows, pic_cols;
+} pc;
+void main() {
+    const uint i = gl_WorkGroupID.x * 64u + gl_LocalInvocationIndex, ch = i % pc.c4, col = i / pc.c4, row = gl_WorkGroupID.y;
+    if (col >= pc.wide) return;
+    const uint pixel = pc.blocks != 0u ? (row / 4u * (pc.wide / 4u) + col / 4u) * 16u + row % 4u * 4u + col % 4u : row * pc.wide + col;
+    [[unroll]] for (uint k = 0; k < 9; k++) {
+        const uint y = row * pc.stride + k / 3 - 1u, x = col * pc.stride + k % 3 - 1u;   // wraps before the first: not < rows
+        f16vec4 v = f16vec4(0.0);
+        if (y < pc.rows && x < pc.cols) {
+#ifdef PICTURE
+            const uint p = (min(y, pc.pic_rows - 1u) * pc.pic_cols + min(x, pc.pic_cols - 1u)) * 3u;
+            v = f16vec4(vec4(vec3(uint(src[p]), uint(src[p + 1u]), uint(src[p + 2u])) * (2.0 / 65535.0) - 1.0, 0.0));
+#else
+            const vec4 s = vec4(src[tiled(y * pc.cols + x, ch, pc.ss)]);
+            v = f16vec4(s / (1.0 + exp(-s)));
+#endif
+        }
+        t[tiled(pixel, k * pc.c4 + ch, pc.ts)] = v;
+    }
+}

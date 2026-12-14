@@ -229,6 +229,19 @@ gfx_shader(vid_tile_cols vid_tile.comp TURN=1)
 gfx_shader(vid_add vid_add.comp)
 gfx_shader(vid_window_64x2 vid_window.comp HD=64 NH=2 SHARE=4)
 gfx_shader(vid_window_128x1 vid_window.comp HD=128 NH=1 SHARE=1)
+gfx_shader(relay_unfold relay_unfold.comp)
+gfx_shader(relay_unfold_picture relay_unfold.comp PICTURE)
+foreach(mode 0 1 2 3)
+  gfx_shader(relay_norm_${mode} relay_norm.comp MODE=${mode})
+endforeach()
+gfx_shader(relay_heads relay_heads.comp)
+gfx_shader(relay_turn relay_turn.comp)
+gfx_shader(relay_silu relay_act.comp)
+gfx_shader(relay_gate relay_act.comp GATE)
+gfx_shader(relay_out relay_out.comp)
+gfx_shader(relay_out_matched relay_out.comp MATCH)
+gfx_shader(relay_mean relay_mean.comp)
+gfx_shader(relay_blur relay_mean.comp BLUR)
 gfx_shader(vid_peak_f16 vid_peak.comp ELEM=float16_t SUM=float)
 gfx_shader(vid_peak_f16h vid_peak.comp ELEM=float16_t SUM=float16_t)
 # A measurement only (gfxv bench). The glslang of Ubuntu 24.04 does not know the type yet.
@@ -271,7 +284,7 @@ add_executable(gfxi
 target_link_libraries(gfxi PRIVATE gfxserver)
 
 # The video upscaler: its own program on the same Vulkan layer.
-add_executable(gfxv src/video/bench.cpp src/video/main.cpp src/video/pack.cpp src/video/vae.cpp)
+add_executable(gfxv src/video/bench.cpp src/video/main.cpp src/video/pack.cpp src/video/relay.cpp src/video/vae.cpp)
 target_link_libraries(gfxv PRIVATE gfxgpu)
 
 # Tests that need neither a model nor a GPU. The others are run by tests/run_tests.sh.

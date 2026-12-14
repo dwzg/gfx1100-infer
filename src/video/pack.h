@@ -21,4 +21,8 @@ std::vector<uint16_t> pack_wino44(const SafeTensor &w, uint64_t row_tile, bool p
 // out x in x frames x 3 x 3 filters as a matrix of out x (frames x 9 x in), for vid_unfold.comp.
 std::vector<uint16_t> pack_unfold(const SafeTensor &w);
 
+// out x in x 3 x 3 filters as a matrix of out x (9 x in), for relay_unfold.comp: input channels are filled up to a
+// multiple of 4 with zeros, the columns to one of 16.
+std::vector<uint16_t> pack_conv33(const SafeTensor &w);
+
 }  // namespace gfx

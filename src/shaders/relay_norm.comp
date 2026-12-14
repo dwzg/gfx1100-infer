@@ -1,0 +1,39 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+// What stands between the layers of RelayVSR's decoder: the residual stream X takes the layer's output Y, and N
+// gets it divided by its root mean square, times a weight per channel. A workgroup per token of 512 channels.
+//   MODE 0  X = normalised Y + an embedding: the stream's start      1  X += Y, N = normalised X
+//        2  N = normalised X                                         3  X += Y
+#include "common.glsl"
+#include "vid_tiled.glsl"
+layout(local_size_x = 64) in;
+layout(binding = 0) buffer BX { f16vec4 x[]; };
+layout(binding = 1) readonly buffer BY { f16vec4 y[]; };
+layout(binding = 2) writeonly buffer BN { f16vec4 n[]; };
+layout(binding = 3) readonly buffer BW { vec4 w[256]; };   // 512 weights, then the embedding
+layout(push_constant) uniform PC { uint stride; } pc;
+void main() {
+    const uint c = gl_LocalInvocationIndex * 2u, at = tiled(gl_WorkGroupID.x, c, pc.stride);   // two neighbours are in one tile
+#if MODE == 0
+    vec4 a = vec4(y[at]), b = vec4(y[at + 1u]);
+#elif MODE == 2
+    vec4 a = vec4(x[at]), b = vec4(x[at + 1u]);
+#else
+    vec4 a = vec4(x[at]) + vec4(y[at]), b = vec4(x[at + 1u]) + vec4(y[at + 1u]);
+    x[at] = f16vec4(a);
+    x[at + 1u] = f16vec4(b);
+#endif
+#if MODE != 3
+    const float k = inversesqrt(subgroupAdd(dot(a, a) + dot(b, b)) / 512.0 + 1e-5);
+    a *= k * w[c];
+    b *= k * w[c + 1u];
+#if MODE == 0
+    x[at] = f16vec4(a + w[128u + c]);
+    x[at + 1u] = f16vec4(b + w[129u + c]);
+#else
+    n[at] = f16vec4(a);
+    n[at + 1u] = f16vec4(b);
+#endif
+#endif
+}

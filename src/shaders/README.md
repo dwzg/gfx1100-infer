@@ -119,6 +119,19 @@ Frames are rows x columns x channels in half precision, sums are single precisio
 `<source>` says where the newest frame comes from (`vid_source.glsl`): 0 as it is, 1 normalised and
 through a SiLU, 2 from an upsampling step's channels, 3 normalised only, 4 a picture.
 
+RelayVSR's decoder (`src/video/relay.cpp`) keeps its tokens in blocks of 4x4 and everything in tiles. Beside
+`vid_linear_tiled` and `vid_window_64x2` it uses:
+
+| File | Kernels | Purpose |
+|---|---|---|
+| `relay_unfold.comp` | `relay_unfold`, `relay_unfold_picture` | 3x3 convolution with a border of zeros: lays out the pixels under the filter, from the picture or through SiLU from the layer before |
+| `relay_norm.comp` | `relay_norm_<mode>` | Adds a layer's output to the residual stream and normalises it for the next layer by its root mean square |
+| `relay_heads.comp` | `relay_heads` | Queries, keys and values from one product: normalisation, rotary positions, layout for `vid_window` |
+| `relay_turn.comp` | `relay_turn` | Turns a frame's keys on by one step in time, to be the keys of the frame before |
+| `relay_act.comp` | `relay_silu`, `relay_gate` | Activations in place |
+| `relay_mean.comp` | `relay_mean`, `relay_blur` | What the decoder adds to the colour of an area, to take it out again |
+| `relay_out.comp` | `relay_out`, `relay_out_matched` | The finished picture: bicubic enlargement plus the decoder's output, 16-bit RGB |
+
 ## Measurement
 
 | File | Kernels | |

@@ -1,0 +1,18 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+// A frame's keys become those of the frame before: their first 16 dimensions are turned on by one step back in
+// time. A workgroup per two tiles of 16 tokens.
+#include "common.glsl"
+#include "vid_tiled.glsl"
+layout(local_size_x = 64) in;
+layout(binding = 0) buffer BK { f16vec4 k[]; };
+layout(binding = 1) readonly buffer BR { vec2 turn[8]; };
+layout(push_constant) uniform PC { uint ks; } pc;
+void main() {
+    const uint token = gl_WorkGroupID.x * 32u + gl_LocalInvocationIndex / 2u, h = gl_LocalInvocationIndex % 2u, at = tiled(token, h * 16u, pc.ks);
+    for (uint j = 0u; j < 4u; j++) {
+        const vec4 x = vec4(k[at + j]);
+        const vec2 a = turn[j * 2u], b = turn[j * 2u + 1u];
+        k[at + j] = f16vec4(x * vec4(a.xx, b.xx) + x.yxwz * vec4(-a.y, a.y, -b.y, b.y));
+    }
+}
