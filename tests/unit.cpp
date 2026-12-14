@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstring>
 #include <random>
 #include <stdexcept>
 #include <string>
@@ -14,6 +15,7 @@
 #include "core/lookup.h"
 #include "core/sampler.h"
 #include "core/gguf.h"
+#include "core/safetensors.h"
 
 using namespace gfx;
 
@@ -273,7 +275,42 @@ static void test_sampler() {
     }
 }
 
+void test_safetensors() {
+    const auto file = [](const std::string &header, size_t data) {
+        std::vector<uint8_t> f(8 + header.size() + data);
+        const uint64_t n = header.size();
+        memcpy(f.data(), &n, 8);
+        memcpy(f.data() + 8, header.data(), n);
+        return f;
+    };
+    const auto fails = [](const std::vector<uint8_t> &f) {
+        try {
+            SafeTensors::parse(f.data(), f.size());
+        } catch (const std::runtime_error &) { return true; }
+        return false;
+    };
+    auto f =
+        file(R"({"__metadata__":{"a":"b"},"h":{"dtype":"BF16","shape":[2,1],"data_offsets":[0,4]},"f":{"dtype":"F32","shape":[1],"data_offsets":[4,8]}})", 8);
+    const uint16_t bf[2] = {0x3FC0, 0xC000};   // 1.5, -2
+    const float one = 0.25f;
+    memcpy(f.data() + f.size() - 8, bf, 4);
+    memcpy(f.data() + f.size() - 4, &one, 4);
+    const auto t = SafeTensors::parse(f.data(), f.size());
+    CHECK(t.size() == 2 && t.at("h").elems() == 2 && t.at("h").at(0) == 1.5f && t.at("h").at(1) == -2.0f && t.at("f").at(0) == 0.25f);
+    uint16_t half[2];
+    t.at("h").to_f16(half, 0, 2);
+    CHECK(half[0] == 0x3E00 && half[1] == 0xC000);
+    CHECK(fails({1, 2, 3}));
+    CHECK(fails({255, 255, 255, 255, 255, 255, 255, 255, 0}));   // a header longer than the file
+    CHECK(fails(file(R"({"h":{"dtype":"F16","shape":[2],"data_offsets":[0,8]}})", 8)));                       // size and shape
+    CHECK(fails(file(R"({"h":{"dtype":"F16","shape":[4],"data_offsets":[4,12]}})", 8)));                      // past the end
+    CHECK(fails(file(R"({"h":{"dtype":"F16","shape":[4294967296,4294967296,2],"data_offsets":[0,0]}})", 8)));   // overflow
+    CHECK(fails(file(R"({"h":{"dtype":"F16","shape":[-1],"data_offsets":[0,2]}})", 8)));
+    CHECK(fails(file(R"({"h":{"dtype":"I64","shape":[1],"data_offsets":[0,8]}})", 8)));
+}
+
 int main() {
+    test_safetensors();
     test_sampler();
     test_chat_format();
     test_repeat();

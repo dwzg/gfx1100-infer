@@ -1,0 +1,48 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_control_flow_attributes : require
+// Winograd F(4x4,3x3), back: the 36 sums of a block and channel become its 4x4 pixels, plus
+// the bias and, with `add`, the residual branch `z` (which may be the same buffer as the output).
+#include "common.glsl"
+#include "vid_tiled.glsl"
+layout(local_size_x = 64) in;
+layout(binding = 0) readonly buffer BP { f16vec4 p[]; };
+layout(binding = 1) writeonly buffer BY { f16vec4 y[]; };
+layout(binding = 2) readonly buffer BB { vec4 bias[]; };
+layout(binding = 3) readonly buffer BZ { f16vec4 z[]; };
+layout(push_constant) uniform PC { uint cout; uint cols; uint rows; uint row0; uint ps; uint pz; uint add; } pc;
+const float A = 0.70710678118654752, B = 1.41421356237309505;
+void back(vec4 m[6], out vec4 o[4]) {
+    const vec4 s1 = m[1] + m[2], d1 = A * (m[1] - m[2]), s3 = m[3] + m[4], d3 = B * (m[3] - m[4]);
+    o[0] = m[0] + s1 + s3;
+    o[1] = d1 + d3;
+    o[2] = 0.5 * s1 + 2.0 * s3;
+    o[3] = 0.5 * d1 + 2.0 * d3 + m[5];
+}
+void main() {
+    const uint c4 = pc.cout / 4u, i = gl_WorkGroupID.x * 64u + gl_LocalInvocationIndex;
+    const uint ch = i % c4, bc = i / c4, br = gl_WorkGroupID.y, wide = (pc.cols + 3u) / 4u;
+    if (bc >= wide) return;
+    const uint pb = tiled(br * wide + bc, ch, pc.ps);
+    vec4 s[6][4];
+    [[unroll]] for (uint r = 0; r < 6; r++) {
+        vec4 m[6];
+        [[unroll]] for (uint c = 0; c < 6; c++) m[c] = vec4(p[(r * 6 + c) * (pc.pz / 4u) + pb]);
+        back(m, s[r]);
+    }
+    const vec4 b = bias[ch];
+    [[unroll]] for (uint c = 0; c < 4; c++) {
+        vec4 m[6], o[4];
+        [[unroll]] for (uint r = 0; r < 6; r++) m[r] = s[r][c];
+        back(m, o);
+        const uint col = bc * 4u + c;
+        if (col >= pc.cols) break;
+        [[unroll]] for (uint r = 0; r < 4; r++) {
+            const uint row = pc.row0 + br * 4u + r, at = (row * pc.cols + col) * c4 + ch;
+            if (row >= pc.rows) break;
+            vec4 v = o[r] + b;
+            if (pc.add != 0u) v += vec4(z[at]);
+            y[at] = f16vec4(v);
+        }
+    }
+}

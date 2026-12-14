@@ -1,0 +1,19 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+// Writes rows of a convolution's newest frame (vid_source.glsl) as they went into the convolution: into
+// the cache the next two frames read, or as the input of a linear layer.
+#include "common.glsl"
+layout(local_size_x = 64) in;
+layout(binding = 0) readonly buffer BS { f16vec4 src[]; };
+layout(binding = 1) readonly buffer BA { vec4 affine[]; };
+layout(binding = 2) writeonly buffer BD { f16vec4 dst[]; };
+// groups: x along a row of pixels and their channels, y rows from row0
+layout(push_constant) uniform PC { uint chans; uint cols; uint row0; } pc;
+#define FRAME_NEXT 0u
+#include "vid_source.glsl"
+void main() {
+    const uint c4 = pc.chans / 4u, i = gl_WorkGroupID.x * 64u + gl_LocalInvocationIndex, col = i / c4, ch = i % c4;
+    if (col >= pc.cols) return;
+    const uint row = pc.row0 + gl_WorkGroupID.y;
+    dst[(row * pc.cols + col) * c4 + ch] = f16vec4(finish(raw(0u, row * pc.cols + col, ch, pc.cols, c4), curve_of(0u, ch, c4)));
+}
