@@ -1,6 +1,7 @@
 #include "prompt.h"
 
 #include <algorithm>
+#include <cstring>
 #include <stdexcept>
 
 #include "core/chat.h"
@@ -63,6 +64,42 @@ const char *k_qwen4_head = "# Tools\n\nYou may call one or more functions to ass
 const char *k_qwen4_tail = "</tools>\n\nIf you choose to call a function, use exactly this format:\n<tool_call>\n<function={function-name}>\n"
                            "<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n</tool_call>";
 
+// What stands in for a block this server cannot give the model: it says that the content is not
+// there. With a bare "[image]" Qwen 4 described a picture it had never seen, shapes and colours.
+const char *unseen(const std::string &type) {
+    if (type == "image")
+        return "[An image is attached here. This model cannot see images, so what it shows is unknown: say that, and do not describe or guess it.]";
+    if (type == "document")
+        return "[A document is attached here (a PDF, for example). This model cannot read attached documents, so its content is unknown: say that, and do not "
+               "guess it.]";
+    return "";
+}
+
+// A tool that Anthropic's servers run by themselves (web search, web fetch, code execution): the
+// request names its type and gives no schema, and nothing here could run it.
+bool server_run_tool(const Json &tool) {
+    const std::string &type = tool["type"].str();
+    if (tool["input_schema"].is_object()) return false;
+    for (const char *kind : {"web_search", "web_fetch", "code_execution"})
+        if (type.compare(0, strlen(kind), kind) == 0) return true;
+    return false;
+}
+
+}   // namespace
+
+bool tools_forbidden(const Json &req) {
+    if (req["tool_choice"]["type"].str() == "none") return true;
+    const auto &messages = req["messages"].items();
+    if (messages.empty() || messages.back()["role"].str() != "user") return false;
+    const Json &content = messages.back()["content"];
+    if (content.is_string()) return content.str().find("Do NOT call any tools") != std::string::npos;
+    for (const Json &b : content.items())
+        if (b["type"].str() == "text" && b["text"].str().find("Do NOT call any tools") != std::string::npos) return true;
+    return false;
+}
+
+namespace {
+
 // Text of a content value: a string, or the text blocks of an array (other block types are named).
 std::string plain_text(const Json &content, const char *sep) {
     if (content.is_string()) return content.str();
@@ -74,8 +111,7 @@ std::string plain_text(const Json &content, const char *sep) {
     for (const Json &b : content.items()) {
         const std::string &type = b["type"].str();
         if (type == "text") add(b["text"].str());
-        else if (type == "image") add("[image]");
-        else if (type == "document") add("[document]");
+        else if (type == "image" || type == "document") add(unseen(type));
     }
     return out;
 }
@@ -101,8 +137,7 @@ std::string result_text(const Json &content, const Json &tools) {
     for (const Json &b : content.items()) {
         const std::string &type = b["type"].str();
         if (type == "text") add(b["text"].str());
-        else if (type == "image") add("[image]");
-        else if (type == "document") add("[document]");
+        else if (type == "image" || type == "document") add(unseen(type));
         else if (type == "tool_reference") {
             bool found = false;
             for (const Json &tool : tools.items())
@@ -400,13 +435,7 @@ static Prompt render_inkling(const ChatTemplate &t, const Json &req, const Rende
                                               .markup("<|end_message|>"),
                                           false});
                 else if (type == "text" || type == "image" || type == "document")
-                    out.pieces.push_back({MarkedText()
-                                              .markup(open)
-                                              .quote(type == "text"    ? b["text"].str()
-                                                     : type == "image" ? "[image]"
-                                                                       : "[document]")
-                                              .markup("<|end_message|>"),
-                                          false});
+                    out.pieces.push_back({MarkedText().markup(open).quote(type == "text" ? b["text"].str() : unseen(type)).markup("<|end_message|>"), false});
             }
         } else throw std::runtime_error("messages." + std::to_string(i) + ".role: expected \"user\" or \"assistant\"");
     }
@@ -522,7 +551,7 @@ static Prompt render_qwen4(const ChatTemplate &t, const Json &req, const RenderO
                     known &= found;
                     results.emplace_back(at, &b);
                 } else {
-                    std::string piece = type == "text" ? b["text"].str() : type == "image" ? "[image]" : type == "document" ? "[document]" : "";
+                    std::string piece = type == "text" ? b["text"].str() : unseen(type);
                     if (piece.empty()) continue;
                     if (!rest.empty()) rest += "\n";
                     rest += piece;
@@ -559,6 +588,12 @@ static Prompt render_qwen4(const ChatTemplate &t, const Json &req, const RenderO
 Prompt render_prompt(const ChatTemplate &t, const Json &req, const RenderOptions &o) {
     if (!t.supported) throw std::runtime_error("chat template not supported: " + t.problem);
     if (!req["messages"].is_array() || req["messages"].items().empty()) throw std::runtime_error("messages: at least one message is required");
+    // A request whose only tools are ones Anthropic's servers run asks for just that (Claude Code's
+    // WebSearch sends one with the search tool alone): answered here, the model would write search
+    // results from memory. Beside other tools such a tool is left out, like any without a schema.
+    if (const auto &tools = req["tools"].items(); !tools.empty() && std::all_of(tools.begin(), tools.end(), server_run_tool))
+        throw std::runtime_error("tools: " + tools[0]["type"].str() +
+                                 " is run by Anthropic's servers, and this server has no such tool (it has no web access and runs no code)");
     if (t.family == ChatTemplate::Family::Inkling) return render_inkling(t, req, o);
     if (t.family == ChatTemplate::Family::Qwen4) return render_qwen4(t, req, o);
     const Json &messages = req["messages"];
@@ -662,7 +697,7 @@ Prompt render_prompt(const ChatTemplate &t, const Json &req, const RenderOptions
                         const std::string body = result_text(b["content"], req["tools"]);
                         results.markup("\n<tool_response>\n").quote(t.trim ? strip(body) : std::string_view(body)).markup("\n</tool_response>");
                     } else {
-                        std::string piece = type == "text" ? b["text"].str() : type == "image" ? "[image]" : type == "document" ? "[document]" : "";
+                        std::string piece = type == "text" ? b["text"].str() : unseen(type);
                         if (piece.empty()) continue;
                         flush_results();
                         if (!text.empty()) text += "\n";

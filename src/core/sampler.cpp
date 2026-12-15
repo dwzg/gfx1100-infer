@@ -80,14 +80,32 @@ float runner_up(const LogitView &v, int32_t a) {
     return second;
 }
 
+bool Sampler::banned(int32_t t) const {
+    for (int32_t b : p_.banned)
+        if (b == t) return true;
+    return false;
+}
+
 int32_t Sampler::sample(const LogitView &v) {
     if (v.all) return sample(v.all, v.n_vocab);
-    if (p_.temperature <= 0.0f) return argmax(v);
+    if (p_.temperature <= 0.0f && p_.banned.empty()) return argmax(v);
+    if (p_.temperature <= 0.0f) {   // the largest logit of a token that is not banned
+        int32_t best = -1;
+        float m = 0;
+        for (int i = 0; i < v.n_blocks; i++)
+            for (int j = v.block[i] * k_block, e = std::min(v.n_vocab, j + k_block), o = 0; j < e; j++, o++)
+                if (!banned(j) && (best < 0 || v.value[i * k_block + o] > m)) {
+                    m = v.value[i * k_block + o];
+                    best = j;
+                }
+        return best;
+    }
     const int need = blocks_needed(), n_all = (v.n_vocab + k_block - 1) / k_block;
     if (need == 0 || v.n_blocks < std::min(need, n_all)) throw std::runtime_error("internal: a view of the logits with too few blocks for this sampler");
     cand_.clear();
     for (int i = 0; i < v.n_blocks; i++)
-        for (int j = v.block[i] * k_block, e = std::min(v.n_vocab, j + k_block), o = 0; j < e; j++, o++) cand_.push_back({v.value[i * k_block + o], j});
+        for (int j = v.block[i] * k_block, e = std::min(v.n_vocab, j + k_block), o = 0; j < e; j++, o++)
+            if (!banned(j)) cand_.push_back({v.value[i * k_block + o], j});
     const size_t keep = std::min<size_t>((size_t)p_.top_k, cand_.size());
     std::partial_sort(cand_.begin(), cand_.begin() + keep, cand_.end(),
                       [](const auto &a, const auto &b) { return a.first > b.first || (a.first == b.first && a.second < b.second); });
@@ -96,6 +114,18 @@ int32_t Sampler::sample(const LogitView &v) {
 }
 
 int32_t Sampler::sample(const float *logits, int n) {
+    if (!p_.banned.empty()) {   // rare (a reply that must not call a tool): the plain way, on a copy
+        std::vector<float> l(logits, logits + n);
+        for (int32_t b : p_.banned)
+            if (b >= 0 && b < n) l[b] = -3e38f;
+        SamplerParams q = p_;
+        q.banned.clear();
+        Sampler plain(q);
+        plain.rng_ = rng_;
+        const int32_t t = plain.sample(l.data(), n);
+        rng_ = plain.rng_;
+        return t;
+    }
     if (p_.temperature <= 0.0f) return argmax(logits, n);
     size_t keep = (p_.top_k > 0 && p_.top_k < n) ? (size_t)p_.top_k : (size_t)n;
     // Largest first, and of equal logits the lower token first.

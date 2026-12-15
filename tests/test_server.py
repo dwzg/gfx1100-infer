@@ -98,5 +98,29 @@ try:
 except anthropic.BadRequestError as e:
     check('malformed request is refused', True, str(e)[:90])
 
+# 9. What the server cannot give the model. A request that offers nothing but a tool Anthropic's
+# servers run is refused (answered here, the model would write search results from memory); beside
+# other tools such a tool is left out. A picture is accepted, and a note stands in for it.
+SEARCH = {'type': 'web_search_20250305', 'name': 'web_search', 'max_uses': 1}
+ask = [{'role': 'user', 'content': 'What is in notes.txt?'}]
+try:
+    client.messages.create(model=model, max_tokens=8, tools=[SEARCH], messages=ask)
+    check('search-only request is refused', False)
+except anthropic.BadRequestError as e:
+    check('search-only request is refused', 'web_search' in str(e), str(e)[:90])
+plain = client.messages.count_tokens(model=model, tools=TOOLS, messages=ask).input_tokens
+check('a search tool beside others is left out', client.messages.count_tokens(model=model, tools=TOOLS + [SEARCH], messages=ask).input_tokens == plain)
+PIXEL = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=='
+shown = client.messages.count_tokens(model=model, tools=TOOLS, messages=[{'role': 'user', 'content': [
+    {'type': 'image', 'source': {'type': 'base64', 'media_type': 'image/png', 'data': PIXEL}}, {'type': 'text', 'text': ask[0]['content']}]}]).input_tokens
+check('a picture becomes a note that it cannot be seen', plain + 15 < shown < plain + 60, f'{shown - plain} tokens more')
+
+# 10. A request that forbids tool calls gets none, with its tools still in it: Claude Code asks for
+# its summary that way when it compacts a conversation.
+for name, extra, last in (('tool_choice none', {'tool_choice': {'type': 'none'}}, 'Read notes.txt now.'),
+                          ('a text-only instruction', {}, 'Read notes.txt now.\n\nCRITICAL: Respond with TEXT ONLY. Do NOT call any tools.')):
+    m = client.messages.create(model=model, max_tokens=200, system=SYSTEM, tools=TOOLS, messages=[{'role': 'user', 'content': last}], **extra)
+    check(f'no tool call under {name}', m.stop_reason != 'tool_use' and all(b.type != 'tool_use' for b in m.content), f'{m.stop_reason}: {[b.type for b in m.content]}')
+
 print('FAILED: ' + ', '.join(failed) if failed else 'ALL SERVER CHECKS PASSED')
 sys.exit(1 if failed else 0)

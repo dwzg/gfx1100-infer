@@ -11,6 +11,9 @@ struct SamplerParams {
     int top_k = 20;            // <= 0 disables
     float top_p = 0.8f;        // >= 1 disables
     uint64_t seed = 0;
+    // Tokens never drawn (the server's way to keep a reply from opening a tool call). Each costs
+    // the view one block more, so that the candidates kept are still the largest of the others.
+    std::vector<int32_t> banned;
 };
 
 // A position's logits as a sampler reads them: all of them (`all`), or, where the engine sends
@@ -46,10 +49,14 @@ class Sampler {
     int32_t sample(const float *logits, int n_vocab);
     int32_t sample(const LogitView &v);
     // The blocks a LogitView needs for this sampler: the candidates it keeps; 0: all the logits.
-    int blocks_needed() const { return p_.temperature <= 0.0f ? 1 : p_.top_k > 0 ? p_.top_k : 0; }
+    int blocks_needed() const {
+        const int base = p_.temperature <= 0.0f ? 1 : p_.top_k > 0 ? p_.top_k : 0;
+        return base == 0 ? 0 : base + (int)p_.banned.size();
+    }
 
   private:
     int32_t draw();   // from cand_, the kept candidates, largest first
+    bool banned(int32_t t) const;
     SamplerParams p_;
     std::mt19937_64 rng_;
     std::vector<std::pair<float, int32_t>> cand_;

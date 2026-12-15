@@ -258,6 +258,7 @@ class Service {
         : tok_(tok), tmpl_(tmpl), opt_(opt), cache_(model, opt.cache) {
         if (!tmpl.body_end.empty()) body_end_ids_ = tok.encode(tmpl.body_end, false, true);
         if (tmpl.reasoning && tmpl.family != ChatTemplate::Family::Inkling) think_close_ids_ = tok.encode("</think>", false, true);
+        if (const auto ids = tok.encode("<tool_call>", false, true); ids.size() == 1 && tmpl.family != ChatTemplate::Family::Inkling) call_open_id_ = ids[0];
     }
 
     void handle(Conn &c, const HttpRequest &req) {
@@ -430,6 +431,12 @@ class Service {
             if (body["top_k"].is_number()) sp.top_k = (int)body["top_k"].integer();
         }
         sp.seed = std::random_device{}();
+        // A reply that must not call a tool cannot open one: Claude Code asks for its summary with
+        // all the tools in the request and a line that says not to use them, and Qwen 4 called a
+        // tool anyway after its reasoning (the summary came back empty and the session ended).
+        const bool no_tools = tools_forbidden(body);
+        if (no_tools && call_open_id_ >= 0) sp.banned.push_back(call_open_id_);
+        if (no_tools && body["tools"].is_array() && !body["tools"].items().empty()) logf("the request forbids tool calls: none can be opened");
         cache_.top_blocks(Sampler(sp).blocks_needed());   // before the prompt: its last token's logits are the first sampled from
         if (opt_.log_prompts) logf("prompt:\n%s", b.prompt.text().c_str());
 
@@ -482,7 +489,7 @@ class Service {
                                                                   .set("stop_sequence", nullptr)
                                                                   .set("usage", usage)));
 
-            ReplyParser parser(tmpl_, body["tools"], b.prompt.starts_reasoning, stops);
+            ReplyParser parser(tmpl_, no_tools ? Json::array() : body["tools"], b.prompt.starts_reasoning, stops);
             Sampler sampler(sp);
             std::vector<int32_t> raw = b.prefix;     // the reply's body as tokens, for remember()
             std::vector<ReplyEvent> events;
@@ -717,6 +724,7 @@ class Service {
     std::deque<std::string> generated_order_;
     std::vector<int32_t> body_end_ids_;
     std::vector<int32_t> think_close_ids_;   // "</think>" where the format ends reasoning with it
+    int32_t call_open_id_ = -1;   // "<tool_call>" where it is one token
 };
 
 void serve_connection(Service &svc, int fd) {

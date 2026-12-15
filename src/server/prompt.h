@@ -88,6 +88,11 @@ struct Prompt {
     std::string text() const;
 };
 
+// Whether the reply must not call a tool: `tool_choice` none, or the last message asks for text
+// only the way Claude Code does when it compacts a conversation ("Do NOT call any tools"), with all
+// its tools still in the request. The prompt stays the same either way (and so does its cache).
+bool tools_forbidden(const Json &request);
+
 // Throws std::runtime_error on malformed requests.
 Prompt render_prompt(const ChatTemplate &t, const Json &request, const RenderOptions &o);
 // Canonical body of an assistant message with these content blocks (thinking, text, tool_use).

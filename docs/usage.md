@@ -91,6 +91,12 @@ What the server does with a request:
   result that says so; at ten times (`--repeat-stop N`) it answers in the model's place, which
   ends the client's turn. Calls whose results differ (waiting for something that changes) are
   not counted; `0` turns either off.
+- **Holds back tool calls a request forbids.** With `tool_choice` none, or when the last message
+  says "Do NOT call any tools" (Claude Code's request for a summary when it compacts a
+  conversation, which still lists every tool), the reply cannot open a tool call: the sampler
+  never draws the token that starts one. The prompt is the same as with tools allowed, so the
+  conversation's cache is used in full. Qwen 4 had called a tool there after its reasoning; the
+  summary came back empty and Claude Code ended the session.
 - **Keeps reasoning in the conversation.** Earlier reasoning stays in the prompt (as Qwen 3.8's
   template does by default), so the conversation only ever grows at its end. `--drop-thinking`
   follows templates that drop it instead, at the cost of reprocessing each turn.
@@ -118,7 +124,7 @@ ListenStream=127.0.0.1:8080
 [Unit]
 Requires=gfxi-serve.socket
 [Service]
-ExecCondition=/bin/sh -c '! pgrep -x "gfxi|llama-server" >/dev/null'   # one GPU process at a time
+ExecCondition=/bin/sh -c '! pgrep -x "gfxi|gfxv|llama-server" >/dev/null'   # one GPU process at a time
 ExecStart=%h/.local/bin/gfxi serve %h/models/model.gguf --kv8 --prompt-cache %h/.cache/gfxi --idle-exit 600
 Restart=on-failure
 ```
@@ -143,9 +149,14 @@ Limits to know about:
   system prompt, the end of each request); a request that diverges from a conversation elsewhere
   reprocesses from the nearest earlier copy. For Qwen 3.8 27B a copy is about 150 MiB of main
   memory, and up to 8 conversations x 5 copies are kept (`--conversations`, `--checkpoints`).
-- Not implemented: images and documents (replaced by a placeholder), structured-output schemas
-  (not enforced), server-side tools such as web search (ignored), and `tool_choice` beyond forcing
-  a call.
+- Not implemented: images and documents, structured-output schemas (not enforced), tools that
+  Anthropic's servers run (web search, web fetch, code execution), and `tool_choice` beyond forcing
+  a call. The server says so where silence would mislead. In place of a picture or a document the
+  model reads a note that it cannot see it (given a bare placeholder, Qwen 4 described a picture
+  it had never seen). A server-run tool beside other tools is left out; a request that offers
+  nothing else is refused, because the model would write the search results from memory. Claude
+  Code's WebSearch is such a request: it now reports the server's error, and the model goes on
+  with WebFetch, which fetches the page itself and works.
 
 ## Getting the most context out of 24 GB
 

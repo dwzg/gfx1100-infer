@@ -272,6 +272,20 @@ static void test_sampler() {
         gfx::SamplerParams greedy;
         greedy.temperature = 0;
         CHECK(gfx::Sampler(greedy).sample(two) == a && gfx::Sampler(greedy).blocks_needed() == 1 && gfx::Sampler(p).blocks_needed() == p.top_k);
+        // A banned token is never drawn; the draw is then the one from the logits without it, from
+        // all of them or from the blocks (one more per banned token), greedy or not.
+        gfx::SamplerParams pb = p, gb = greedy;
+        pb.banned = gb.banned = {a};
+        std::vector<float> without = l;
+        without[a] = -3e38f;
+        gfx::top_blocks(l.data(), n, pb.top_k + 1, blk, val);
+        const gfx::LogitView vb{n, nullptr, (int)blk.size(), blk.data(), val.data()};
+        const int32_t want_b = gfx::Sampler(p).sample(without.data(), n);
+        CHECK(gfx::Sampler(pb).sample(vb) == want_b && gfx::Sampler(pb).sample(l.data(), n) == want_b && want_b != a);
+        gfx::top_blocks(l.data(), n, 2, blk, val);
+        const gfx::LogitView gv{n, nullptr, (int)blk.size(), blk.data(), val.data()};
+        CHECK(gfx::Sampler(gb).sample(gv) == gfx::argmax(without.data(), n) && gfx::Sampler(gb).sample(l.data(), n) == gfx::argmax(without.data(), n));
+        CHECK(gfx::Sampler(pb).blocks_needed() == p.top_k + 1 && gfx::Sampler(gb).blocks_needed() == 2);
     }
 }
 
