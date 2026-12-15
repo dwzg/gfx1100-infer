@@ -80,7 +80,8 @@ GpuVision::Lin GpuVision::load(const TensorInfo *w, const TensorInfo *b, uint32_
 
 GpuVision::GpuVision(Device &dev, const GGUF &g, const VisionDesc &d, int max_tokens) : dev_(dev), d_(d), max_tokens_(max_tokens) {
     if (!dev.caps().coop_matrix || !dev.caps().fp16 || !dev.caps().storage16)
-        throw std::runtime_error("the vision tower needs a device with matrix instructions (cooperative matrices) and half precision");
+        throw std::runtime_error(
+            "the vision tower needs a device with matrix instructions (cooperative matrices) and half precision (--vision-cpu runs it on the CPU)");
     if (max_tokens <= 0 || max_tokens > k_media_max_tokens) throw std::runtime_error("vision: tokens per image out of range");
     // The products write whole tiles of 64 rows into rows as wide as the tower: its widths must be
     // multiples of 64 (Qwen 4's are: 1,152 and 2,048).

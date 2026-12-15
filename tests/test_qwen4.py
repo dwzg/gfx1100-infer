@@ -892,6 +892,9 @@ def check_gpu(gfxi, work):
     for what, cmd in runs.items():
         cmd, env = cmd if isinstance(cmd, tuple) else (cmd, {})
         r = subprocess.run([gfxi] + cmd, capture_output=True, text=True, env={**os.environ, **env})
+        if cmd[0] == "test-vision" and "needs a device with matrix instructions" in r.stderr:
+            print(f"skip {what}: the device has no cooperative matrices (the CI runners' Mesa CPU driver, for one)")
+            continue
         ok = r.returncode == 0
         failed += not ok
         print(f"{'ok  ' if ok else 'FAIL'} {what}: {(r.stdout.strip().splitlines() or [r.stderr.strip()])[-1]}")
