@@ -100,7 +100,7 @@ except anthropic.BadRequestError as e:
 
 # 9. What the server cannot give the model. A request that offers nothing but a tool Anthropic's
 # servers run is refused (answered here, the model would write search results from memory); beside
-# other tools such a tool is left out. A picture is accepted, and a note stands in for it.
+# other tools such a tool is left out. A picture is accepted, and without a vision tower a note stands in for it.
 SEARCH = {'type': 'web_search_20250305', 'name': 'web_search', 'max_uses': 1}
 ask = [{'role': 'user', 'content': 'What is in notes.txt?'}]
 try:
@@ -113,7 +113,10 @@ check('a search tool beside others is left out', client.messages.count_tokens(mo
 PIXEL = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=='
 shown = client.messages.count_tokens(model=model, tools=TOOLS, messages=[{'role': 'user', 'content': [
     {'type': 'image', 'source': {'type': 'base64', 'media_type': 'image/png', 'data': PIXEL}}, {'type': 'text', 'text': ask[0]['content']}]}]).input_tokens
-check('a picture becomes a note that it cannot be seen', plain + 15 < shown < plain + 60, f'{shown - plain} tokens more')
+# With a vision tower (Qwen 4, --mmproj) the picture is seen: one pixel is enlarged to the smallest image, 8 x 8 tokens,
+# between its two marks.
+check('a picture becomes a note that it cannot be seen, or 66 tokens with a vision tower', plain + 15 < shown < plain + 60 or shown == plain + 66,
+      f'{shown - plain} tokens more')
 
 # 10. A request that forbids tool calls gets none, with its tools still in it: Claude Code asks for
 # its summary that way when it compacts a conversation.

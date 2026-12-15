@@ -68,6 +68,11 @@ struct RenderOptions {
     // Keep the reasoning of every earlier assistant message in the prompt. This keeps the prompt
     // of a growing conversation append-only, which is what lets processed context be reused.
     bool keep_thinking = true;
+    // The model sees images (Qwen 4 with its vision tower): an image block becomes
+    // <|vision_start|><|image_pad|><|vision_end|> where it is, and the block goes into its piece's
+    // `images`; the server puts the image's tokens in place of the pad. Otherwise it is a note that
+    // says the image cannot be seen.
+    bool images = false;
 };
 
 struct Prompt {
@@ -77,6 +82,7 @@ struct Prompt {
     struct Piece {
         MarkedText text;
         bool body = false;
+        std::vector<const Json *> images;   // its image blocks in order, one per <|image_pad|> (they point into the request)
     };
     std::vector<Piece> pieces;
     bool has_system = false;        // pieces[0] is the system message

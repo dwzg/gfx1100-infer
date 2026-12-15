@@ -23,6 +23,25 @@ build/gfxi test-matvec 12 model.gguf        # the matrix kernels of a weight for
 build/gfxi kernels matvec_q4_k --code       # the machine code the driver generated for a kernel
 ```
 
+```sh
+build/gfxi run   qwen4.gguf --mmproj mmproj-F16.gguf --image photo.jpg --chat -p "What is this?" -n 200
+build/gfxi serve qwen4.gguf --mmproj mmproj-F16.gguf       # requests with images (PNG, JPEG)
+```
+
+Images, for Qwen 4: `--mmproj` names the vision tower's file, as llama.cpp's converter writes it
+(`mmproj-*.gguf` beside the model, projector type `qwen3vl_merger`). `run --image FILE` (several
+allowed) puts the pictures before the prompt's text, or where the prompt writes
+`<|vision_start|><|image_pad|><|vision_end|>`. An image is resized as the model's processor does:
+sides a multiple of 32 pixels, at least 64 and at most `--image-tokens` tokens (default 2,048; a
+token covers 32 x 32 pixels). The tower runs on the card (1.06 GiB, loaded before the model, so
+the context is sized without it); `--vision-cpu` runs it on the CPU instead, which suits small
+pictures only (6.5 s for 300 tokens). The server takes image blocks (base64, `image/png` or
+`image/jpeg`) in user messages and in tool results, which is how Claude Code's Read shows a
+picture; other formats and images by URL get the note that the model cannot see them, and a
+file that does not decode is a 400 error. A conversation's images come again with each request:
+they are recognised and their tokens reused, but a context with an image is never written to the
+prompt cache on disk.
+
 `run` defaults to greedy decoding; add `--temp 0.7 --top-k 20 --top-p 0.8` to sample.
 `--device cpu` uses the slow scalar reference path. `GFX_DEVICE=<index|name>` picks a Vulkan device.
 
@@ -149,11 +168,11 @@ Limits to know about:
   system prompt, the end of each request); a request that diverges from a conversation elsewhere
   reprocesses from the nearest earlier copy. For Qwen 3.8 27B a copy is about 150 MiB of main
   memory, and up to 8 conversations x 5 copies are kept (`--conversations`, `--checkpoints`).
-- Not implemented: images and documents, structured-output schemas (not enforced), tools that
-  Anthropic's servers run (web search, web fetch, code execution), and `tool_choice` beyond forcing
-  a call. The server says so where silence would mislead. In place of a picture or a document the
-  model reads a note that it cannot see it (given a bare placeholder, Qwen 4 described a picture
-  it had never seen). A server-run tool beside other tools is left out; a request that offers
+- Not implemented: documents, images other than Qwen 4's with `--mmproj` (above), structured-output
+  schemas (not enforced), tools that Anthropic's servers run (web search, web fetch, code
+  execution), and `tool_choice` beyond forcing a call. The server says so where silence would
+  mislead. In place of a picture it cannot show or a document the model reads a note that it
+  cannot see it (given a bare placeholder, Qwen 4 described a picture it had never seen). A server-run tool beside other tools is left out; a request that offers
   nothing else is refused, because the model would write the search results from memory. Claude
   Code's WebSearch is such a request: it now reports the server's error, and the model goes on
   with WebFetch, which fetches the page itself and works.

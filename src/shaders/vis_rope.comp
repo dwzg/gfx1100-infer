@@ -1,0 +1,36 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+// The vision tower's queries, keys and values, from the product that makes them (QKV: per token the
+// queries of all heads, then the keys, then the values, single precision) to what vis_attn.comp
+// reads: per head, token after token, half precision. Queries and keys are turned by the patch's
+// position: pairs (i, i + HD / 2) of a head by the angles in ROT (per token HD / 2 pairs of cosine
+// and sine). A workgroup per token.
+#include "common.glsl"
+layout(local_size_x = 64) in;
+layout(binding = 0) readonly buffer BQKV { float qkv[]; };
+layout(binding = 1) readonly buffer BR { vec2 rot[]; };
+layout(binding = 2) writeonly buffer BQ { float16_t q[]; };
+layout(binding = 3) writeonly buffer BK { float16_t k[]; };
+layout(binding = 4) writeonly buffer BV { float16_t v[]; };
+layout(push_constant) uniform PC { uint heads; uint hd; uint stride; } pc;   // stride: tokens per head in Q, K and V
+
+void main() {
+    const uint t = gl_WorkGroupID.x, n = pc.heads * pc.hd, half_ = pc.hd / 2u;
+    const uint base = t * 3u * n;
+    for (uint j = gl_LocalInvocationID.x; j < pc.heads * half_; j += 64u) {
+        const uint h = j / half_, i = j % half_;
+        const vec2 cs = rot[t * half_ + i];
+        const uint a = h * pc.hd + i, b = a + half_, o = (h * pc.stride + t) * pc.hd + i;
+        float x0 = qkv[base + a], x1 = qkv[base + b];
+        q[o] = float16_t(x0 * cs.x - x1 * cs.y);
+        q[o + half_] = float16_t(x1 * cs.x + x0 * cs.y);
+        x0 = qkv[base + n + a];
+        x1 = qkv[base + n + b];
+        k[o] = float16_t(x0 * cs.x - x1 * cs.y);
+        k[o + half_] = float16_t(x1 * cs.x + x0 * cs.y);
+    }
+    for (uint j = gl_LocalInvocationID.x; j < n; j += 64u) {
+        const uint h = j / pc.hd, i = j % pc.hd;
+        v[(h * pc.stride + t) * pc.hd + i] = float16_t(qkv[base + 2u * n + j]);
+    }
+}

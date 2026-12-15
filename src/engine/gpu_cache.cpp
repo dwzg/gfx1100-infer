@@ -37,6 +37,7 @@ void GpuModel::skip_to(int n) {
     if (n > 0) take_pages(0, (uint32_t)n);
     seqs_[active_].len = n;
     if (q4_) seqs_[active_].toks.assign(n, -1);   // unknown tokens: the n-gram window is cut there
+    seqs_[active_].rpos.clear();
 }
 
 // ---- Sequences and cache pages ----
@@ -82,6 +83,7 @@ int GpuModel::seq_fork(int src, int n) {
     for (uint32_t pg : s.pages) page_ref_[pg]++;
     s.len = n;
     s.toks.assign(from.toks.begin(), from.toks.begin() + std::min<size_t>(n, from.toks.size()));
+    s.rpos.assign(from.rpos.begin(), from.rpos.begin() + std::min<size_t>(n, from.rpos.size()));
     return id;
 }
 
@@ -152,6 +154,8 @@ void GpuModel::seq_truncate(int n) {
     release_pages(s, ((size_t)n + page_ - 1) / page_);
     s.len = n;
     if (s.toks.size() > (size_t)n) s.toks.resize(n);
+    if (s.rpos.size() > (size_t)n) s.rpos.resize(n);
+    if (n == 0) s.rpos.clear();
 }
 
 int GpuModel::pages_needed(int id, int upto) const {
@@ -355,6 +359,8 @@ struct File {
 }  // namespace
 
 void GpuModel::save_state(const std::string &path, const std::vector<int32_t> &tokens) {
+    for (int32_t t : tokens)
+        if (is_media(t)) throw std::runtime_error("a context with images cannot be saved (their numbers mean nothing to another process)");
     File f(path, "wb");
     const Seq &sq = seqs_[active_];
     StateHeader h{};
@@ -426,6 +432,9 @@ std::vector<int32_t> GpuModel::load_state(const std::string &path) {
     if ((int)h.n_past >= n_ctx_) throw std::runtime_error("the saved context (" + std::to_string(h.n_past) + " tokens) does not fit the current context size");
     std::vector<int32_t> tokens(h.n_tokens);
     f.read(tokens.data(), tokens.size() * 4);
+    // Image tokens name images by numbers this process gave them; another process's mean nothing.
+    for (int32_t t : tokens)
+        if (is_media(t)) throw std::runtime_error("the saved context holds images, which are not kept across processes");
     f.read(logits_.data(), logits_.size() * 4);
     logits_stale_ = false;
     seq_truncate(0);

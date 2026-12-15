@@ -39,6 +39,7 @@ const Command k_commands[] = {
     {"test-wmma-zero", cmd_test_wmma_zero},
     {"test-mtp", cmd_test_mtp},
     {"test-repeat", cmd_test_repeat},
+    {"test-vision", cmd_test_vision},
 };
 
 // A GFX_* variable that no switch has is most likely a typo, and would otherwise be ignored silently.
@@ -83,6 +84,7 @@ int main(int argc, char **argv) {
                 "  test-mtp <model.gguf> -p <text> Qwen 4's multi-token-prediction block: how often its guess is what the trunk says\n"
                 "  test-repeat <model.gguf>        the same batch several times: the state and logits must come out bit-identical (--batch N, --tokens "
                 "N, --runs K)\n"
+                "  test-vision <vision.gguf> --image F  Qwen 4's vision tower on the device against the CPU reference (--ref: embeddings to compare with)\n"
                 "  kernels [name] [--code]         compile every kernel on the device; --code prints the machine code\n"
                 "  tokenize <model.gguf> <text|@file>  print token ids\n"
                 "  switches                        the GFX_* environment switches (fallbacks, tuning and debugging aids)\n");

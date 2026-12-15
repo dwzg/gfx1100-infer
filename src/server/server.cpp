@@ -25,6 +25,8 @@
 #include "core/chat.h"
 #include "core/lookup.h"
 #include "core/tokenizer.h"
+#include "core/image.h"
+#include "core/vision.h"
 #include "engine/gpu_model.h"
 #include "reply.h"
 
@@ -259,6 +261,7 @@ class Service {
         if (!tmpl.body_end.empty()) body_end_ids_ = tok.encode(tmpl.body_end, false, true);
         if (tmpl.reasoning && tmpl.family != ChatTemplate::Family::Inkling) think_close_ids_ = tok.encode("</think>", false, true);
         if (const auto ids = tok.encode("<tool_call>", false, true); ids.size() == 1 && tmpl.family != ChatTemplate::Family::Inkling) call_open_id_ = ids[0];
+        if (opt.images && tmpl.family == ChatTemplate::Family::Qwen4) image_pad_ = tok.find("<|image_pad|>");
     }
 
     void handle(Conn &c, const HttpRequest &req) {
@@ -336,6 +339,7 @@ class Service {
         const std::string &effort = body["output_config"]["effort"].str();
         ro.effort = !opt_.effort.empty() ? opt_.effort : effort == "low" || effort == "medium" ? effort : "high";
         ro.keep_thinking = opt_.keep_thinking;
+        ro.images = image_pad_ >= 0;
         try {
             b.prompt = render_prompt(tmpl_, body, ro);
         } catch (const std::exception &e) { throw HttpError{400, "invalid_request_error", e.what()}; }
@@ -351,7 +355,14 @@ class Service {
                     continue;
                 }
             }
-            const std::vector<int32_t> ids = encode(piece.text);
+            std::vector<int32_t> ids = encode(piece.text);
+            if (!piece.images.empty()) {
+                std::vector<int> slots;
+                for (const Json *img : piece.images) slots.push_back(image_slot(*img));
+                try {
+                    expand_media(ids, image_pad_, slots, *opt_.images);
+                } catch (const std::exception &e) { throw HttpError{400, "invalid_request_error", std::string("images: ") + e.what()}; }
+            }
             if (i == 0 && b.prompt.has_system) {
                 // Worth a checkpoint each: the end of the tool list (shared by conversations whose
                 // instructions differ) and the end of the system message.
@@ -371,6 +382,23 @@ class Service {
         b.prefix = encode(b.prompt.reply_prefix);
         b.ids.insert(b.ids.end(), b.prefix.begin(), b.prefix.end());
         return b;
+    }
+
+    // The store's slot of an image block (base64 PNG or JPEG). A conversation sends its images
+    // again with every request: they are known by their text, and decoded only the first time.
+    int image_slot(const Json &block) {
+        const std::string &data = block["source"]["data"].str();
+        uint64_t key = 0xcbf29ce484222325ull ^ (uint64_t)data.size() * 0x9e3779b97f4a7c15ull;
+        for (unsigned char ch : data) key = (key ^ ch) * 0x100000001b3ull;
+        if (auto it = image_slots_.find(key); it != image_slots_.end() && opt_.images->kept(it->second)) return it->second;
+        int slot;
+        try {
+            const std::vector<uint8_t> bytes = base64_decode(data);
+            slot = opt_.images->add(bytes.data(), bytes.size());
+        } catch (const std::exception &e) { throw HttpError{400, "invalid_request_error", std::string("image: ") + e.what()}; }
+        if (image_slots_.size() > 65536) image_slots_.clear();
+        image_slots_[key] = slot;
+        return slot;
     }
 
     void remember(const Json &blocks, std::vector<int32_t> tokens) {
@@ -725,6 +753,8 @@ class Service {
     std::vector<int32_t> body_end_ids_;
     std::vector<int32_t> think_close_ids_;   // "</think>" where the format ends reasoning with it
     int32_t call_open_id_ = -1;   // "<tool_call>" where it is one token
+    int32_t image_pad_ = -1;   // "<|image_pad|>" where the model sees images
+    std::unordered_map<uint64_t, int> image_slots_;   // image blocks by their text (under tok_mu_)
 };
 
 void serve_connection(Service &svc, int fd) {

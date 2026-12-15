@@ -14,6 +14,7 @@
 #include "core/model.h"
 #include "core/qwen4.h"
 #include "core/sampler.h"
+#include "core/vision.h"
 #include "vk/vk.h"
 
 namespace gfx {
@@ -109,6 +110,11 @@ class GpuModel {
     int card_ctx() const { return (int)std::min<uint64_t>((uint64_t)card_pages_ * page_, (uint64_t)n_ctx_); }
     // Process tokens at the next positions. Returns the logits for the last one.
     const std::vector<float> &eval(const int32_t *tokens, int n);
+    // Images (Qwen 4): image tokens (core/vision.h, media_token) are looked up here, their
+    // embeddings in place of a token's, and their positions make the rotations three-dimensional
+    // (M-RoPE). Without a source an image token is an error. The source must outlive the engine's use of it.
+    void set_media(MediaSource *m) { media_ = m; }
+    bool takes_media() const { return q4_ != nullptr; }
     // The logits' way to the host in parts. With top_blocks(k), k > 0, a pass sends, instead of
     // each position's logits (a megabyte across the bus, 52 us, and as much again for the host to
     // read), the k blocks of 64 logits that hold its largest (LogitView), chosen on the card: for
@@ -398,7 +404,18 @@ class GpuModel {
         int len = 0;
         std::vector<uint32_t> pages;
         std::vector<int32_t> toks;   // Qwen 4: the tokens, for the n-gram embedding
+        std::vector<RopePos> rpos;   // Qwen 4 with images: every position's rotary position; empty while that is the index
     };
+    MediaSource *media_ = nullptr;
+    std::vector<RopePos> batch_pos_;   // the batch prep_batch prepared, when its positions are not the indices
+    // The rotary positions of n tokens after the selected sequence into batch_pos_; false (and
+    // batch_pos_ empty) when they are the indices, as for text that no image came before.
+    bool batch_rope(const int32_t *tokens, int n);
+    const int *q4_sections() const;
+    RopePos rope_at(int i) const {
+        const Seq &s = seqs_[active_];
+        return s.rpos.empty() ? RopePos{i, i, i} : s.rpos[i];
+    }
     void take_pages(uint32_t pos0, uint32_t n);
     void release_pages(Seq &s, size_t keep);
     void copy_page(uint32_t from, uint32_t to);

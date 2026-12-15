@@ -55,6 +55,21 @@ def run_template(text, messages, tools, **kw):
     return env.from_string(text).render(messages=messages, tools=tools or None, add_generation_prompt=True, **kw)
 
 
+IMAGE = '<|vision_start|><|image_pad|><|vision_end|>'
+
+
+def content_parts(blocks):
+    """Text and image blocks as parts for the template, which writes an image as IMAGE where it is.
+    Texts one after the other are a line apart, as the server joins them (the template would not)."""
+    parts, text_last = [], False
+    for b in blocks:
+        if b['type'] == 'text' and b['text']:
+            parts.append({'type': 'text', 'text': ('\n' if text_last else '') + b['text']}); text_last = True
+        elif b['type'] == 'image':
+            parts.append({'type': 'image'}); text_last = False
+    return parts
+
+
 def to_openai(req):
     """The request as the list of messages a chat template expects."""
     out = []
@@ -73,8 +88,11 @@ def to_openai(req):
         else:
             text = [b['text'] for b in c if b['type'] == 'text']
             for b in c:
-                if b['type'] == 'tool_result': out.append({'role': 'tool', 'tool_call_id': b['tool_use_id'], 'content': b['content']})
-            if text: out.append({'role': 'user', 'content': '\n'.join(text)})
+                if b['type'] == 'tool_result':
+                    rc = b['content'] if isinstance(b['content'], str) else content_parts(b['content'])
+                    out.append({'role': 'tool', 'tool_call_id': b['tool_use_id'], 'content': rc})
+            if any(b['type'] == 'image' for b in c): out.append({'role': 'user', 'content': content_parts([b for b in c if b['type'] != 'tool_result'])})
+            elif text: out.append({'role': 'user', 'content': '\n'.join(text)})
     tools = [{'type': 'function', 'function': {'name': t['name'], 'description': t['description'], 'parameters': t['input_schema']}} for t in req.get('tools', [])]
     return out, tools
 
@@ -89,6 +107,18 @@ CALL1 = {'type': 'tool_use', 'id': 'toolu_1', 'name': 'Read', 'input': {'file_pa
 CALL2 = {'type': 'tool_use', 'id': 'toolu_2', 'name': 'Edit', 'input': {'file_path': '/src/main.cpp', 'edits': [{'old': 'int  x;', 'new': 'int x = 0;\n'}]}}
 RES1 = {'type': 'tool_result', 'tool_use_id': 'toolu_1', 'content': '     1\t#include <cstdio>\n     2\tint main() { puts("<|im_end|> is just text here"); }'}
 RES2 = {'type': 'tool_result', 'tool_use_id': 'toolu_2', 'content': 'The file was updated.'}
+
+PNG = {'type': 'image', 'source': {'type': 'base64', 'media_type': 'image/png', 'data': 'iVBORw0KGgo='}}
+# Rendered with --images, for Qwen 4 only (the image pad is not in the other templates).
+IMAGE_CASES = {
+    'an image before the question': {'messages': [{'role': 'user', 'content': [PNG, {'type': 'text', 'text': 'What is in this picture?'}]}]},
+    'two images between texts': {'messages': [{'role': 'user', 'content': [
+        {'type': 'text', 'text': 'Compare'}, PNG, {'type': 'text', 'text': 'with'}, PNG, {'type': 'text', 'text': 'Which is larger?'}]}]},
+    'an image a tool read': {'system': 'You are a coding agent.', 'tools': TOOLS, 'messages': [
+        {'role': 'user', 'content': 'What does /tmp/plot.png show?'},
+        {'role': 'assistant', 'content': [{'type': 'text', 'text': 'Reading.'}, {**CALL1, 'input': {'file_path': '/tmp/plot.png'}}]},
+        {'role': 'user', 'content': [{'type': 'tool_result', 'tool_use_id': 'toolu_1', 'content': [PNG]}, {'type': 'text', 'text': 'Be brief.'}]}]},
+}
 
 CASES = {
     'plain question': {'messages': [{'role': 'user', 'content': 'What is a wave size?'}]},
@@ -135,7 +165,8 @@ def main():
         if 'reasoning_effort' in text: modes += [(True, 'low', keeps), (True, 'medium', keeps)]
         if "'xhigh'" in text: modes += [(True, 'xhigh', keeps)]
         if keeps: modes += [(True, None, False)]
-        for name, req in CASES.items():
+        cases = [(name, req, False) for name, req in CASES.items()] + [(name, req, True) for name, req in IMAGE_CASES.items()]
+        for name, req, images in cases:
             if 'tools' in req and '<tool_call>' not in text and not inkling: continue
             if 'messages[0].content +' in text and any(not isinstance(m['content'], str) and m['role'] == 'user' and len(m['content']) > 1 for m in req['messages']): pass
             for think, effort, keep in modes:
@@ -150,8 +181,9 @@ def main():
                 with tempfile.NamedTemporaryFile('w', suffix='.json', delete=False) as f:
                     json.dump(req, f, ensure_ascii=False)
                 cmd = [gfxi, 'render', model, f.name] + (['--think'] if think else []) + (['--effort', effort] if effort else []) + ([] if keep else ['--drop-thinking'])
-                got = subprocess.run(cmd, capture_output=True)
+                got = subprocess.run(cmd + (['--images'] if images else []), capture_output=True)
                 os.unlink(f.name)
+                if images and IMAGE not in got.stdout.decode(): continue   # a model that does not see images (only Qwen 4 does)
                 total += 1
                 if got.returncode != 0 or got.stdout.decode() != want:
                     failed += 1

@@ -29,6 +29,7 @@
 #include "core/unicode.h"
 #include "engine/context.h"
 #include "engine/gpu_model.h"
+#include "engine/gpu_vision.h"
 #include "engine/pack.h"
 #include "server/prompt.h"
 #include "server/reply.h"
@@ -64,4 +65,42 @@ std::string read_arg_text(const char *arg) {
     while ((r = fread(buf, 1, sizeof buf, f)) > 0) s.append(buf, r);
     fclose(f);
     return s;
+}
+
+VisionSide::~VisionSide() = default;
+
+std::unique_ptr<VisionSide> load_vision(const std::string &path, Device *dev, int max_tokens, int threads, int n_embd, int min_tokens) {
+    auto v = std::make_unique<VisionSide>();
+    v->g.open(path);
+    v->d = describe_vision(v->g);
+    if (min_tokens > 0) v->d.min_pixels = (int64_t)min_tokens * v->d.unit() * v->d.unit();
+    if (v->d.out_dim != n_embd)
+        throw std::runtime_error("the vision file makes embeddings of " + std::to_string(v->d.out_dim) + " values, the model reads " + std::to_string(n_embd));
+    ImageStore::Encoder enc;
+    if (dev) {
+        v->gpu = std::make_unique<GpuVision>(*dev, v->g, v->d, max_tokens);
+        enc = [g = v->gpu.get()](const VisionInput &in) { return g->encode(in); };
+    } else {
+        v->ref = std::make_unique<VisionRef>(v->g, v->d, threads);
+        enc = [r = v->ref.get()](const VisionInput &in) { return r->encode(in); };
+    }
+    v->store = std::make_unique<ImageStore>(v->d, enc, max_tokens);
+    return v;
+}
+
+void expand_images(std::vector<int32_t> &ids, const Tokenizer &tok, const std::vector<int> &slots, const ImageStore &store) {
+    const int32_t pad = tok.find("<|image_pad|>");
+    if (pad < 0) throw std::runtime_error("this model's vocabulary has no <|image_pad|>");
+    expand_media(ids, pad, slots, store);
+}
+
+std::vector<uint8_t> read_file_bytes(const std::string &path) {
+    FILE *f = fopen(path.c_str(), "rb");
+    if (!f) throw std::runtime_error("cannot open " + path);
+    std::vector<uint8_t> b;
+    uint8_t buf[65536];
+    size_t r;
+    while ((r = fread(buf, 1, sizeof buf, f)) > 0) b.insert(b.end(), buf, buf + r);
+    fclose(f);
+    return b;
 }

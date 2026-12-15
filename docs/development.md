@@ -5,7 +5,8 @@
 ```
 src/core/      no GPU needed: GGUF reader, weight decoders, tokenizer, JSON, model descriptions,
                the CPU references (ref.cpp, inkling.cpp, qwen4.cpp), sampler, lookup of guesses,
-               env.h (the table of GFX_* switches)
+               image.cpp (PNG and JPEG), vision.cpp (images as tokens, the vision tower's CPU
+               reference), env.h (the table of GFX_* switches)
 src/vk/        Vulkan: device, memory, pipelines, recorded programs
 src/engine/    the GPU engine
                  pack.cpp          weight layouts on the card
@@ -17,10 +18,11 @@ src/engine/    the GPU engine
                  gpu_qwen4.cpp     the Qwen 4 engine: streams, n-gram embedding, indexer, experts
                  gpu_cache.cpp     sequences, cache pages, saved state
                  context.cpp       conversations sharing the cache (the server's)
+                 gpu_vision.cpp    Qwen 4's vision tower on the card
 src/shaders/   the compute kernels (GLSL); CMakeLists.txt lists the variants built from each
 src/server/    Messages API server: prompt formatting, reply parsing, HTTP
 src/tools/     gfxi: main.cpp is the command table, the commands are in inspect.cpp,
-               generate.cpp, verify.cpp and bench.cpp
+               generate.cpp, verify.cpp, bench.cpp and vision.cpp
 tests/         unit.cpp (CTest), the Python tests, fuzz targets, the sample generator;
                llamacpp/llama_logits.cpp (built against llama.cpp) for compare_llamacpp.py
 ```
@@ -43,7 +45,7 @@ ctest --test-dir build                 # the unit tests
 | `-DGFX_NATIVE=OFF` | do not optimise the CPU code for this machine (portable binaries, CI) |
 | `-DGFX_WERROR=ON` | warnings are errors, as in CI; the code builds without warnings with GCC and Clang |
 | `-DGFX_SANITIZE=address,undefined` | build with sanitizers |
-| `-DGFX_FUZZ=ON` | build `fuzz_json` and `fuzz_gguf` (Clang; `build/fuzz_gguf -max_total_time=60`) |
+| `-DGFX_FUZZ=ON` | build `fuzz_json`, `fuzz_gguf` and `fuzz_image` (Clang; `build/fuzz_gguf -max_total_time=60`) |
 
 `scripts/format.sh` formats the C++ sources as `.clang-format` says, and `scripts/format.sh
 --check` is what CI runs, with clang-format 23.1.5 (`pip install clang-format==23.1.5`; other

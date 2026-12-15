@@ -12,6 +12,7 @@ namespace gfx {
 
 class GpuModel;
 class Tokenizer;
+class ImageStore;
 
 struct ServerOptions {
     std::string host = "127.0.0.1";
@@ -36,6 +37,7 @@ struct ServerOptions {
     // told so in a note after the last tool result; at repeat_stop times the server answers in its place. 0: not.
     int repeat_note = 3, repeat_stop = 10;
     int idle_exit = 0;   // seconds without a connection after which the server exits, giving the card back (0: never)
+    ImageStore *images = nullptr;   // the model sees images (Qwen 4 with its vision tower)
 };
 
 // Serves until interrupted (SIGINT / SIGTERM) or idle for opt.idle_exit seconds. Returns a process exit code.

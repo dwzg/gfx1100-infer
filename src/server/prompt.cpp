@@ -125,19 +125,52 @@ std::string tool_definition(const Json &tool) {
     return Json::object().set("type", "function").set("function", std::move(fn)).dump(true);
 }
 
+const char *k_image_markup = "<|vision_start|><|image_pad|><|vision_end|>";
+
+// Content blocks as the model reads them: text blocks a line apart, as quoted text, and with
+// `images` an image where it is (the official encoding puts it between the texts as it is,
+// without a line break); without, a note that it cannot be seen.
+struct ContentWriter {
+    MarkedText out;
+    std::vector<const Json *> *images;
+    bool text_last = false;
+    void text(std::string_view t) {
+        if (text_last) out.quote("\n");
+        out.quote(t);
+        text_last = text_last || !t.empty();   // a line between texts, not after an empty first one
+    }
+    void block(const Json &b) {
+        const std::string &type = b["type"].str();
+        if (type == "text") text(b["text"].str());
+        else if (type == "image" && images) {
+            // PNG and JPEG as base64; for the rest a note that it cannot be seen (a URL is not fetched).
+            const Json &src = b["source"];
+            const std::string &mt = src["media_type"].str();
+            if (src["type"].str() == "base64" && (mt == "image/png" || mt == "image/jpeg" || mt == "image/jpg")) {
+                out.markup(k_image_markup);
+                images->push_back(&b);
+                text_last = false;
+            } else
+                text("[An image is attached here " +
+                     (src["type"].str() == "base64" ? "in a format this server cannot read (" + (mt.empty() ? std::string("unnamed") : mt) + ")"
+                                                    : std::string("by URL, which this server does not fetch")) +
+                     ", so what it shows is unknown: say that, and do not describe or guess it.]");
+        } else if (type == "image" || type == "document") text(unseen(type));
+    }
+};
+
 // Text of a tool result. A result can name tools whose definitions were held back until now
 // (deferred loading); their definitions are written out, since this is where the model learns them.
-std::string result_text(const Json &content, const Json &tools) {
-    if (content.is_string()) return content.str();
-    std::string out;
-    auto add = [&](std::string_view t) {
-        if (!out.empty()) out += "\n";
-        out += t;
-    };
+MarkedText result_marked(const Json &content, const Json &tools, std::vector<const Json *> *images) {
+    ContentWriter w{MarkedText(), images};
+    if (content.is_string()) {
+        w.out.quote(content.str());
+        return w.out;
+    }
+    auto add = [&](std::string_view t) { w.text(t); };
     for (const Json &b : content.items()) {
         const std::string &type = b["type"].str();
-        if (type == "text") add(b["text"].str());
-        else if (type == "image" || type == "document") add(unseen(type));
+        if (type == "text" || type == "image" || type == "document") w.block(b);
         else if (type == "tool_reference") {
             bool found = false;
             for (const Json &tool : tools.items())
@@ -149,8 +182,10 @@ std::string result_text(const Json &content, const Json &tools) {
             if (!found) add("(no function named " + b["tool_name"].str() + " is available)");
         }
     }
-    return out;
+    return w.out;
 }
+
+std::string result_text(const Json &content, const Json &tools) { return result_marked(content, tools, nullptr).s; }
 
 struct Parts {
     std::string reasoning, text;
@@ -536,7 +571,8 @@ static Prompt render_qwen4(const ChatTemplate &t, const Json &req, const RenderO
             // answer (as the template orders them when every id is known), then the rest as one turn.
             std::vector<std::pair<size_t, const Json *>> results;
             bool known = true;
-            std::string rest;
+            std::vector<const Json *> rest_images;
+            ContentWriter rest{MarkedText(), o.images ? &rest_images : nullptr};
             for (const Json &b : content.items()) {
                 const std::string &type = b["type"].str();
                 if (type == "tool_result") {
@@ -550,19 +586,22 @@ static Prompt render_qwen4(const ChatTemplate &t, const Json &req, const RenderO
                         }
                     known &= found;
                     results.emplace_back(at, &b);
-                } else {
-                    std::string piece = type == "text" ? b["text"].str() : unseen(type);
-                    if (piece.empty()) continue;
-                    if (!rest.empty()) rest += "\n";
-                    rest += piece;
+                } else if (type == "text" || type == "image" || type == "document") {
+                    if (type == "text" && b["text"].str().empty()) continue;
+                    rest.block(b);
                 }
             }
             if (known) std::stable_sort(results.begin(), results.end(), [](const auto &a, const auto &b) { return a.first < b.first; });
-            for (const auto &r : results)
+            for (const auto &r : results) {
+                Prompt::Piece piece;
+                piece.text.markup("<|im_start|>tool\n")
+                    .append(result_marked((*r.second)["content"], req["tools"], o.images ? &piece.images : nullptr))
+                    .markup("\n<|im_end|>\n");
+                out.pieces.push_back(std::move(piece));
+            }
+            if (!rest.out.s.empty() || results.empty())
                 out.pieces.push_back(
-                    {MarkedText().markup("<|im_start|>tool\n").quote(result_text((*r.second)["content"], req["tools"])).markup("\n<|im_end|>\n"), false});
-            if (!rest.empty() || results.empty())
-                out.pieces.push_back({MarkedText().markup("<|im_start|>" + role + "\n").quote(rest).markup("<|im_end|>\n"), false});
+                    {MarkedText().markup("<|im_start|>" + role + "\n").append(rest.out).markup("<|im_end|>\n"), false, std::move(rest_images)});
         } else throw std::runtime_error("messages." + std::to_string(i) + ".role: expected \"user\" or \"assistant\"");
     }
 

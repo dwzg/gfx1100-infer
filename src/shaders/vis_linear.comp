@@ -1,0 +1,88 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+// The linear layers of the vision tower (Qwen 4's images), on the matrix instructions: a product of a
+// half-precision matrix with the patches, plus the bias, and what follows it in the same step. The
+// loop is vid_linear.comp's: one wave computes 4 x 4 tiles of 16 tokens x 16 rows, kept in registers
+// (single precision) while it walks the columns.
+//   W  packed (GpuVision): for a tile of 16 rows, then of 16 columns, 256 values, row by row
+//   X  tokens x columns, half precision, `xs` elements from one token to the next
+//   B  the bias, each tile of 16 rows written out as 16 equal lines of 16
+// What is done with the result (OUT):
+//   0  half precision into Y16 (ACT 1: GELU with tanh, 2: GELU with erf, first)
+//   1  single precision into Y32
+//   2  added to Y32 (the residual stream)
+// Tokens are rounded up to 64 and rows to 64; the buffers hold that many.
+#extension GL_EXT_control_flow_attributes : require
+#include "common.glsl"
+#include "coopmat.glsl"
+layout(local_size_x = 32) in;
+#ifndef OUT
+#define OUT 0
+#endif
+#ifndef ACT
+#define ACT 0
+#endif
+#define NT 4
+#define NR 4
+#define CMH coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>
+layout(binding = 0) readonly buffer BW { float16_t w[]; };
+layout(binding = 1) readonly buffer BX { float16_t x[]; };
+layout(binding = 2) buffer BY16 { float16_t y16[]; };
+layout(binding = 3) readonly buffer BB { float bias[]; };
+layout(binding = 4) buffer BY32 { float y32[]; };
+layout(push_constant) uniform PC { uint col_tiles; uint xs; uint ys; } pc;
+
+float act(float v) {
+#if ACT == 1
+    // clamped: a driver may compute tanh as a ratio of exponentials, which overflows
+    const float u = clamp(0.7978845608028654 * (v + 0.044715 * v * v * v), -15.0, 15.0);
+    return 0.5 * v * (1.0 + tanh(u));
+#elif ACT == 2
+    // GLSL has no erf: erfc by the Chebyshev fit of Numerical Recipes (erfcc), relative error under 1.2e-7.
+    const float z = abs(v) * 0.7071067811865476;
+    const float t = 1.0 / (1.0 + 0.5 * z);
+    const float r = t * exp(-z * z - 1.26551223 + t * (1.00002368 + t * (0.37409196 + t * (0.09678418 + t * (-0.18628806 + t * (0.27886807 +
+                            t * (-1.13520398 + t * (1.48851587 + t * (-0.82215223 + t * 0.17087277)))))))));
+    const float e = v >= 0.0 ? 1.0 - r : r - 1.0;
+    return 0.5 * v * (1.0 + e);
+#else
+    return v;
+#endif
+}
+
+void main() {
+    // The tiles are a subgroup's; where a subgroup is narrower than the workgroup (Mesa's CPU driver:
+    // 8 lanes), the others would add the result to the residual again.
+    if (gl_SubgroupID != 0u) return;
+    const uint r0 = gl_WorkGroupID.x * NR, t0 = gl_WorkGroupID.y * NT;
+    CMACC acc[NT * NR];
+    [[unroll]] for (uint i = 0; i < NT * NR; i++) acc[i] = CMACC(0.0);
+    for (uint c = 0u; c < pc.col_tiles; c++) {
+        CM(gl_MatrixUseA) a[NT];
+        CM(gl_MatrixUseB) b[NR];
+        [[unroll]] for (uint t = 0; t < NT; t++) coopMatLoad(a[t], x, (t0 + t) * 16u * pc.xs + c * 16u, pc.xs, gl_CooperativeMatrixLayoutRowMajor);
+        [[unroll]] for (uint r = 0; r < NR; r++) coopMatLoad(b[r], w, ((r0 + r) * pc.col_tiles + c) * 256u, 16u, gl_CooperativeMatrixLayoutColumnMajor);
+        [[unroll]] for (uint t = 0; t < NT; t++)
+            [[unroll]] for (uint r = 0; r < NR; r++) acc[t * NR + r] = coopMatMulAdd(a[t], b[r], acc[t * NR + r]);
+    }
+    [[unroll]] for (uint r = 0; r < NR; r++) {
+        CMACC bt;
+        coopMatLoad(bt, bias, (r0 + r) * 256u, 16u, gl_CooperativeMatrixLayoutRowMajor);
+        [[unroll]] for (uint t = 0; t < NT; t++) {
+            CMACC v = acc[t * NR + r] + bt;
+            const uint at = (t0 + t) * 16u * pc.ys + (r0 + r) * 16u;
+#if OUT == 0
+#if ACT != 0
+            for (int i = 0; i < v.length(); i++) v[i] = act(v[i]);
+#endif
+            coopMatStore(CMH(v), y16, at, pc.ys, gl_CooperativeMatrixLayoutRowMajor);
+#elif OUT == 1
+            coopMatStore(v, y32, at, pc.ys, gl_CooperativeMatrixLayoutRowMajor);
+#else
+            CMACC old;
+            coopMatLoad(old, y32, at, pc.ys, gl_CooperativeMatrixLayoutRowMajor);
+            coopMatStore(old + v, y32, at, pc.ys, gl_CooperativeMatrixLayoutRowMajor);
+#endif
+        }
+    }
+}

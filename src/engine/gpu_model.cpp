@@ -322,8 +322,14 @@ void GpuModel::eval_batch(const int32_t *tokens, int n, bool all_logits, bool no
         fflush(stderr);
     }
     program(n, all_logits, attn_subs, no_logits, q4_ && q4_dense(pos0, n), q4_ && q4_wide(pos0, n), q4_ ? q4_far(pos0, n) : 0).run();
-    seqs_[active_].len += n;
-    if (q4_) seqs_[active_].toks.insert(seqs_[active_].toks.end(), tokens, tokens + n);
+    Seq &s = seqs_[active_];
+    if (!batch_pos_.empty()) {
+        if (s.rpos.empty())
+            for (int i = 0; i < s.len; i++) s.rpos.push_back({i, i, i});
+        s.rpos.insert(s.rpos.end(), batch_pos_.begin(), batch_pos_.end());
+    }
+    s.len += n;
+    if (q4_) s.toks.insert(s.toks.end(), tokens, tokens + n);
 }
 
 // What a pass reads from the host for n tokens at position pos0: the embeddings, the rotations,
@@ -333,18 +339,27 @@ uint32_t GpuModel::prep_batch(const int32_t *tokens, int n, uint32_t pos0) {
     // also the output projection.
     const TypeInfo *ti = type_info(d_.tok_embd->type);
     const uint64_t row_bytes = (uint64_t)(d_.n_embd / ti->block_elems) * ti->block_bytes;
+    const bool mrope = batch_rope(tokens, n);
     if (q4_) q4_fill(tokens, n, pos0);
     memcpy(ctl_.mapped, &pos0, 4);
     float *rot = (float *)((char *)ctl_.mapped + k_ctl_header);
     for (int t = 0; t < n; t++) {
-        if (tokens[t] < 0 || tokens[t] >= d_.n_vocab) throw std::runtime_error("token id out of range");
-        if (!dequantize(d_.tok_embd->type, d_.tok_embd->data + (uint64_t)tokens[t] * row_bytes, (float *)embd_.mapped + (size_t)t * d_.n_embd, d_.n_embd))
-            throw std::runtime_error("no decoder for the embedding table");
+        float *row = (float *)embd_.mapped + (size_t)t * d_.n_embd;
+        if (is_media(tokens[t]) && q4_) {
+            // An image token: its row of the image's embeddings (batch_rope has checked the slot).
+            memcpy(row, media_->rows(media_slot(tokens[t])) + (size_t)media_index(tokens[t]) * d_.n_embd, 4ull * d_.n_embd);
+        } else {
+            if (tokens[t] < 0 || tokens[t] >= d_.n_vocab) throw std::runtime_error("token id out of range");
+            if (!dequantize(d_.tok_embd->type, d_.tok_embd->data + (uint64_t)tokens[t] * row_bytes, row, d_.n_embd))
+                throw std::runtime_error("no decoder for the embedding table");
+        }
         // Inkling has no rotation; its queries are scaled by a slowly growing function of the position.
         if (ink_) rot[(size_t)t * 2] = 1.0f + ink_tau_alpha_ * std::log(std::max(1.0f, (float)(pos0 + t + 1) / ink_tau_floor_));
         // Rotation table for this token's position, computed in double precision.
+        const RopePos rp = mrope ? batch_pos_[t] : RopePos{(int32_t)(pos0 + t), (int32_t)(pos0 + t), (int32_t)(pos0 + t)};
+        const int32_t rp3[3] = {rp.t, rp.h, rp.w};
         for (int i = 0; i < d_.rope_dim / 2; i++) {
-            double theta = (double)(pos0 + t) * std::pow((double)d_.rope_base, -2.0 * i / d_.rope_dim);
+            double theta = (double)rp3[mrope ? rope_component(q4_sections(), i) : 0] * std::pow((double)d_.rope_base, -2.0 * i / d_.rope_dim);
             rot[(size_t)t * d_.rope_dim + 2 * i] = (float)std::cos(theta);
             rot[(size_t)t * d_.rope_dim + 2 * i + 1] = (float)std::sin(theta);
         }
