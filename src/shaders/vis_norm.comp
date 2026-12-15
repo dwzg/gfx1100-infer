@@ -1,0 +1,50 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+// Layer norm of the vision tower: each token's row of X (single precision) to mean 0 and variance 1,
+// times a weight plus a bias per channel, into Y in half precision (the input of the next product).
+// A workgroup per token; `n` at most 64 * 32 channels.
+#extension GL_EXT_control_flow_attributes : require
+#include "common.glsl"
+layout(local_size_x = 64) in;
+layout(binding = 0) readonly buffer BX { float x[]; };
+layout(binding = 1) readonly buffer BW { float wt[]; };
+layout(binding = 2) readonly buffer BB { float bs[]; };
+layout(binding = 3) writeonly buffer BY { float16_t y[]; };
+layout(push_constant) uniform PC { uint n; uint xs; uint ys; float eps; } pc;
+shared float part[64];
+
+float total(float v) {
+    const uint l = gl_LocalInvocationID.x;
+    part[l] = v;
+    barrier();
+    for (uint s = 32u; s > 0u; s >>= 1) {
+        if (l < s) part[l] += part[l + s];
+        barrier();
+    }
+    const float r = part[0];
+    barrier();
+    return r;
+}
+
+void main() {
+    const uint t = gl_WorkGroupID.x, l = gl_LocalInvocationID.x;
+    float v[32];
+    float s = 0.0;
+    [[unroll]] for (uint k = 0; k < 32u; k++) {
+        const uint i = l + 64u * k;
+        v[k] = i < pc.n ? x[t * pc.xs + i] : 0.0;
+        s += v[k];
+    }
+    const float mean = total(s) / float(pc.n);
+    float q = 0.0;
+    [[unroll]] for (uint k = 0; k < 32u; k++) {
+        const uint i = l + 64u * k;
+        const float d = i < pc.n ? v[k] - mean : 0.0;
+        q += d * d;
+    }
+    const float inv = inversesqrt(total(q) / float(pc.n) + pc.eps);
+    [[unroll]] for (uint k = 0; k < 32u; k++) {
+        const uint i = l + 64u * k;
+        if (i < pc.n) y[t * pc.ys + i] = float16_t((v[k] - mean) * inv * wt[i] + bs[i]);
+    }
+}

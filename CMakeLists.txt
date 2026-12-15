@@ -27,6 +27,7 @@ find_package(Threads REQUIRED)
 add_library(gfxcore STATIC
   src/core/chat.cpp
   src/core/gguf.cpp
+  src/core/image.cpp
   src/core/inkling.cpp
   src/core/json.cpp
   src/core/model.cpp
@@ -37,7 +38,8 @@ add_library(gfxcore STATIC
   src/core/safetensors.cpp
   src/core/sampler.cpp
   src/core/tokenizer.cpp
-  src/core/unicode.cpp)
+  src/core/unicode.cpp
+  src/core/vision.cpp)
 target_include_directories(gfxcore PUBLIC src)
 target_link_libraries(gfxcore PUBLIC Threads::Threads)
 
@@ -254,6 +256,15 @@ gfx_shader(rife_res_first rife_res.comp FIRST)
 foreach(k norm rms heads soft patch)
   gfx_shader(wan_${k} wan_${k}.comp)
 endforeach()
+# Qwen 4's vision tower (engine/gpu_vision.cpp)
+gfx_shader(vis_linear vis_linear.comp)
+gfx_shader(vis_linear_gelu vis_linear.comp ACT=1)
+gfx_shader(vis_linear_gelu_erf vis_linear.comp ACT=2)
+gfx_shader(vis_linear_f32 vis_linear.comp OUT=1)
+gfx_shader(vis_linear_add vis_linear.comp OUT=2)
+foreach(k norm rope attn)
+  gfx_shader(vis_${k} vis_${k}.comp)
+endforeach()
 gfx_shader(vid_peak_f16 vid_peak.comp ELEM=float16_t SUM=float)
 gfx_shader(vid_peak_f16h vid_peak.comp ELEM=float16_t SUM=float16_t)
 # A measurement only (gfxv bench). The glslang of Ubuntu 24.04 does not know the type yet.
@@ -273,8 +284,8 @@ gfx_shaders_finish()
 
 add_library(gfxgpu STATIC
   src/engine/gpu_model.cpp src/engine/gpu_cache.cpp src/engine/gpu_weights.cpp src/engine/gpu_matmul.cpp
-  src/engine/gpu_program.cpp src/engine/gpu_inkling.cpp src/engine/gpu_qwen4.cpp src/engine/context.cpp
-  src/engine/pack.cpp
+  src/engine/gpu_program.cpp src/engine/gpu_inkling.cpp src/engine/gpu_qwen4.cpp src/engine/gpu_vision.cpp
+  src/engine/context.cpp src/engine/pack.cpp
   src/vk/vk.cpp
   src/vk/shaders.cpp)
 target_link_libraries(gfxgpu PUBLIC gfxcore gfxshaders Vulkan::Vulkan)
@@ -292,6 +303,7 @@ add_executable(gfxi
   src/tools/inspect.cpp
   src/tools/generate.cpp
   src/tools/verify.cpp
+  src/tools/vision.cpp
   src/tools/bench.cpp)
 target_link_libraries(gfxi PRIVATE gfxserver)
 
@@ -311,8 +323,8 @@ endif()
 # build/fuzz_json -max_total_time=60).
 option(GFX_FUZZ "Build the fuzz targets (needs Clang)" OFF)
 if(GFX_FUZZ)
-  foreach(target json gguf)
-    add_executable(fuzz_${target} tests/fuzz/fuzz_${target}.cpp src/core/json.cpp src/core/gguf.cpp)
+  foreach(target json gguf image)
+    add_executable(fuzz_${target} tests/fuzz/fuzz_${target}.cpp src/core/json.cpp src/core/gguf.cpp src/core/image.cpp)
     target_include_directories(fuzz_${target} PRIVATE src)
     target_compile_options(fuzz_${target} PRIVATE -g -O1 -fsanitize=fuzzer,address,undefined -fno-sanitize-recover=undefined)
     target_link_options(fuzz_${target} PRIVATE -fsanitize=fuzzer,address,undefined)

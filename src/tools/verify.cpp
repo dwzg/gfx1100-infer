@@ -44,7 +44,7 @@ using namespace gfx;
 int cmd_compare(int argc, char **argv) {
     if (argc < 1) {
         fprintf(stderr, "usage: gfxi compare <model.gguf> [-p prompt] [-n extra tokens] [--device name] [--tol T] [--kv8] [--skip N] [--batch N] "
-                        "[--all-experts] [--follow [--guess]] [--limit N] [--ctx N]\n");
+                        "[--all-experts] [--follow [--guess]] [--limit N] [--ctx N] [--mmproj vision.gguf --image FILE ...]\n");
         return 2;
     }
     std::string prompt = "The quick brown fox jumps over the lazy dog. In 1969, humans first", device;
@@ -52,6 +52,8 @@ int cmd_compare(int argc, char **argv) {
     double tol = 0.05;
     bool fp16 = false, kv8 = false, all_experts = false, follow = false, guess = false;
     int skip = 0, limit = 0, ctx = 0, batch = GpuModel::k_default_batch;
+    std::string mmproj;
+    std::vector<std::string> images;
     for (int i = 1; i < argc; i++) {
         std::string a = argv[i];
         auto next = [&]() -> const char * {
@@ -71,6 +73,8 @@ int cmd_compare(int argc, char **argv) {
         else if (a == "--all-experts") all_experts = true;   // Inkling: upload every expert, not only those the reference picked
         else if (a == "--follow") follow = true;             // Inkling, Qwen 4: the reference takes the experts the device chose
         else if (a == "--guess") guess = true;               // with --follow: the prompt goes in as guesses (eval_guess), every other one wrong somewhere
+        else if (a == "--mmproj") mmproj = next();            // Qwen 4: images, encoded on the CPU for both
+        else if (a == "--image") images.push_back(next());
         else throw std::runtime_error("unknown option " + a);
     }
     GGUF g;
@@ -248,7 +252,23 @@ int cmd_compare(int argc, char **argv) {
         desc.name = qdesc.name;
     } else desc = describe_model(g);
     Tokenizer tok(g);
+    if (!images.empty() && (!qwen4 || mmproj.empty())) throw std::runtime_error("--image needs a Qwen 4 model and --mmproj");
+    if (!images.empty() && guess) throw std::runtime_error("--guess does not take images (guesses are sampled tokens, never an image's)");
+    if (!images.empty() && prompt.find("<|image_pad|>") == std::string::npos)
+        for (size_t i = 0; i < images.size(); i++) prompt = "<|vision_start|><|image_pad|><|vision_end|>" + prompt;
     std::vector<int32_t> ids = tok.encode(prompt, true, true);
+    // The images' embeddings from the CPU reference of the tower, the same for both: what is
+    // compared is the language model.
+    std::unique_ptr<VisionSide> vis;
+    if (!mmproj.empty()) {
+        vis = load_vision(mmproj, nullptr, k_default_image_tokens, (int)std::thread::hardware_concurrency(), qdesc.n_embd);
+        std::vector<int> slots;
+        for (const std::string &f : images) {
+            const std::vector<uint8_t> b = read_file_bytes(f);
+            slots.push_back(vis->store->add(b.data(), b.size()));
+        }
+        expand_images(ids, tok, slots, *vis->store);
+    }
     if (limit > 0 && ids.size() > (size_t)limit) ids.resize(limit);
     int n_ctx = std::max(ctx, skip + (int)ids.size() + n_extra + 1);
     Device dev(device);
@@ -260,7 +280,10 @@ int cmd_compare(int argc, char **argv) {
     std::unique_ptr<RefModel> ref;
     std::unique_ptr<Qwen4Ref> qref;
     if (qwen4) qref = std::make_unique<Qwen4Ref>(g, qdesc, n_ctx, (int)std::thread::hardware_concurrency());
-    else ref = std::make_unique<RefModel>(g, desc, n_ctx, (int)std::thread::hardware_concurrency());
+    if (vis) {
+        qref->set_media(vis->store.get());
+        gpu.set_media(vis->store.get());
+    } else ref = std::make_unique<RefModel>(g, desc, n_ctx, (int)std::thread::hardware_concurrency());
     if (skip > 0) {
         gpu.skip_to(skip);
         ref->skip_to(skip);

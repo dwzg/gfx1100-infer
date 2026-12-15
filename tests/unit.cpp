@@ -1,5 +1,5 @@
 // Unit tests of the parts that need neither a model nor a GPU: the JSON value, the lookup of
-// guesses, and the weight decoders' block sizes. Run by CTest (`ctest --test-dir build`).
+// guesses, the weight decoders' block sizes and the image decoders. Run by CTest (`ctest --test-dir build`).
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -15,6 +15,8 @@
 #include "core/lookup.h"
 #include "core/sampler.h"
 #include "core/gguf.h"
+#include "core/image.h"
+#include "core/vision.h"
 #include "core/safetensors.h"
 
 using namespace gfx;
@@ -323,7 +325,278 @@ void test_safetensors() {
     CHECK(fails(file(R"({"h":{"dtype":"I64","shape":[1],"data_offsets":[0,8]}})", 8)));
 }
 
+// The image decoders. The files are small ones made with cjpeg (JPEG) and Python's zlib (PNG); the
+// expected pixels are what `djpeg -dct int` and ImageMagick (alpha over white) make of them,
+// hashed with FNV-1a.
+const char *const kPngDynamic = // 6x5 RGBA, all five filters, a dynamic Huffman block
+    "iVBORw0KGgoAAAANSUhEUgAAAAYAAAAFCAYAAABmWJ3mAAAAe0lEQVR42g3KvQqFIACG4c4PONV0XESnEBt0EHQyFKEWQWhpyDm6/zv4ju/6vMPQG8cRjDEopVbnHHLOeBFCQCnFPM+LtRYpJdRa"
+    "7/c0TRBC/LTWCCGglHJc14VPvwcpJbz32Pd97YDWGr6ccxhjEGNctm3DeZ54nuf+A62hJ2HLqy3wAAAAAElFTkSuQmCC";
+const char *const kPngInterlaced = // 9x7 RGB, Adam7
+    "iVBORw0KGgoAAAANSUhEUgAAAAkAAAAHCAIAAAEi/sChAAAAsklEQVR42hWOIW4DQQxFPy0JCI00ClhgErqkI4UELHSpT1CwB7AKSkODBls5QYBpuPGgpbmBD1DQCXjggSc9AMiBDmBQu6UdUQEf"
+    "Xm1x2wBG5Ul5cV6Tb++g5qq5eV4yHyiAAA3ooym8F54bS+dfFJvE1mbe7Q8lZ8l7y13PH4BQ6KPSXuigNDU6Oc2dzknLe6booeos+qW6Nr263rs+U8dLoMSphkhcNbzFy2PX4zPj+x+ZkE2liX30"
+    "ywAAAABJRU5ErkJggg==";
+const char *const kPngPalette = // 5x3, two-bit palette indices, tRNS
+    "iVBORw0KGgoAAAANSUhEUgAAAAUAAAADAgMAAAAmWC1rAAAADFBMVEX/AAAA/wAAAP8KFB4iiCkEAAAAA3RSTlMAgP/s97MYAAAAEUlEQVR42mOQdmB40sAQzwAACdMCH7sTaZAAAAAASUVORK5C"
+    "YII=";
+const char *const kJpegBaseline = // 13x11, 2x2 chroma subsampling
+    "/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAA0JCgsKCA0LCgsODg0PEyAVExISEyccHhcgLikxMC4pLSwzOko+MzZGNywtQFdBRkxOUlNSMj5aYVpQYEpRUk//2wBDAQ4ODhMREyYVFSZPNS01T09P"
+    "T09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT0//wAARCAALAA0DASIAAhEBAxEB/8QAFgABAQEAAAAAAAAAAAAAAAAAAwQF/8QAHxAAAgEEAgMAAAAAAAAAAAAA"
+    "AQIEAAMRIRIiM0HB/8QAFAEBAAAAAAAAAAAAAAAAAAAABf/EAB0RAAEEAgMAAAAAAAAAAAAAAAEAAgMEERITInH/2gAMAwEAAhEDEQA/AAlyIMvy45DR67NHGjc1Y2irLnXrFZ0tFtyUKDBz9q+M"
+    "SqddZAJoqSy9oBjOETJtRPGO3q//2Q==";
+const char *const kJpegProgressive = // 13x11, 2x1 chroma subsampling, ten scans
+    "/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAA0JCgsKCA0LCgsODg0PEyAVExISEyccHhcgLikxMC4pLSwzOko+MzZGNywtQFdBRkxOUlNSMj5aYVpQYEpRUk//2wBDAQ4ODhMREyYVFSZPNS01T09P"
+    "T09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT0//wgARCAALAA0DASEAAhEBAxEB/8QAFgABAQEAAAAAAAAAAAAAAAAAAwIE/8QAFgEBAQEAAAAAAAAAAAAAAAAA"
+    "BAAD/9oADAMBAAIQAxAAAAE5wJnc9//EABYQAQEBAAAAAAAAAAAAAAAAAAIAIf/aAAgBAQABBQJIKJliN//EABoRAAICAwAAAAAAAAAAAAAAAAABAhEDBBL/2gAIAQMBAT8BwulUzaS7P//EABkR"
+    "AAMAAwAAAAAAAAAAAAAAAAABAwIhMf/aAAgBAgEBPwF1c+GW0f/EABYQAQEBAAAAAAAAAAAAAAAAACEAEP/aAAgBAQAGPwJjf//EABkQAQADAQEAAAAAAAAAAAAAAAEAESFhcf/aAAgBAQABPyHt"
+    "vJYOEhAqYMn/2gAMAwEAAgADAAAAEOf/xAAXEQEBAQEAAAAAAAAAAAAAAAABABFB/9oACAEDAQE/ED50bAX/xAAXEQEBAQEAAAAAAAAAAAAAAAABABEx/9oACAECAQE/EDRXJobf/8QAGRABAAMB"
+    "AQAAAAAAAAAAAAAAAQARQSHB/9oACAEBAAE/EMnTjpl8djmVHM037G4rBZ//2Q==";
+const char *const kJpegGrayRestart = // 13x11 grayscale, a restart marker after every block
+    "/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAA0JCgsKCA0LCgsODg0PEyAVExISEyccHhcgLikxMC4pLSwzOko+MzZGNywtQFdBRkxOUlNSMj5aYVpQYEpRUk//wAALCAALAA0BAREA/8QAFgABAQEA"
+    "AAAAAAAAAAAAAAAAAwQF/8QAHxAAAgEEAgMAAAAAAAAAAAAAAQIEAAMRIRIiM0HB/90ABAAC/9oACAEBAAA/AAlyIMvy45DR67NHGjc1Y2irLnXrFf/Qw5aLbkoUGDn7V8YlU66yATX/2Q==";
+
+static uint64_t fnv1a(const std::vector<uint8_t> &b) {
+    uint64_t h = 0xcbf29ce484222325ull;
+    for (const uint8_t x : b) h = (h ^ x) * 0x100000001b3ull;
+    return h;
+}
+
+// The decoder's message, or "" when it decodes.
+static std::string image_error(const std::vector<uint8_t> &f, uint64_t max_pixels = 64ull << 20) {
+    try {
+        decode_image(f.data(), f.size(), max_pixels);
+    } catch (const std::runtime_error &e) { return e.what(); }
+    return "";
+}
+
+static bool base64_fails(std::string_view s) {
+    try {
+        base64_decode(s);
+    } catch (const std::runtime_error &) { return true; }
+    return false;
+}
+
+// A PNG from unfiltered rows (filter byte included), in one stored deflate block. CRCs and the
+// Adler sum are left zero: the decoder does not check them.
+static std::vector<uint8_t> png_file(uint32_t w, uint32_t h, int ctype, int depth, const std::vector<uint8_t> &rows) {
+    std::vector<uint8_t> f = {0x89, 'P', 'N', 'G', '\r', '\n', 0x1A, '\n'};
+    const auto u32 = [&](uint32_t v) {
+        for (int s = 24; s >= 0; s -= 8) f.push_back((uint8_t)(v >> s));
+    };
+    const auto chunk = [&](const char *type, const std::vector<uint8_t> &d) {
+        u32((uint32_t)d.size());
+        f.insert(f.end(), type, type + 4);
+        f.insert(f.end(), d.begin(), d.end());
+        u32(0);
+    };
+    std::vector<uint8_t> ihdr = {(uint8_t)(w >> 24),
+                                 (uint8_t)(w >> 16),
+                                 (uint8_t)(w >> 8),
+                                 (uint8_t)w,
+                                 (uint8_t)(h >> 24),
+                                 (uint8_t)(h >> 16),
+                                 (uint8_t)(h >> 8),
+                                 (uint8_t)h,
+                                 (uint8_t)depth,
+                                 (uint8_t)ctype,
+                                 0,
+                                 0,
+                                 0};
+    chunk("IHDR", ihdr);
+    const uint16_t n = (uint16_t)rows.size();
+    std::vector<uint8_t> z = {0x78, 0x01, 0x01, (uint8_t)n, (uint8_t)(n >> 8), (uint8_t)~n, (uint8_t)(~n >> 8)};
+    z.insert(z.end(), rows.begin(), rows.end());
+    z.insert(z.end(), 4, 0);
+    chunk("IDAT", z);
+    chunk("IEND", {});
+    return f;
+}
+
+void test_image() {
+    struct Case {
+        const char *b64, *format;
+        int w, h;
+        uint64_t hash;
+        int x, y;
+        uint8_t r, g, b;
+        int tail;   // how many of the last bytes may be missing
+    };
+    const Case cases[] = {
+        {kPngDynamic, "png", 6, 5, 0x43cc55f555afbbf2ull, 2, 1, 226, 226, 226, 16},
+        {kPngInterlaced, "png", 9, 7, 0x12e94c06b3ee684full, 2, 1, 60, 40, 18, 16},
+        {kPngPalette, "png", 5, 3, 0xd5a852a675eaa902ull, 2, 1, 127, 255, 127, 16},   // green at half alpha over white
+        {kJpegBaseline, "jpeg", 13, 11, 0x7a1b8b1abda6592eull, 2, 1, 65, 213, 117, 2},
+        {kJpegProgressive, "jpeg", 13, 11, 0xd37b2067dadb6008ull, 2, 1, 53, 220, 114, 0},
+        {kJpegGrayRestart, "jpeg", 13, 11, 0xd41d1fe22db5eb6dull, 2, 1, 158, 158, 158, 2},
+    };
+    for (const Case &c : cases) {
+        const std::vector<uint8_t> f = base64_decode(c.b64);
+        CHECK(image_format(f.data(), f.size()) == c.format);
+        Image im;
+        try {
+            im = decode_image(f.data(), f.size());
+        } catch (const std::runtime_error &e) { fprintf(stderr, "%s: %s\n", c.format, e.what()); }
+        CHECK(im.w == c.w && im.h == c.h && im.rgb.size() == (size_t)c.w * c.h * 3);
+        CHECK(fnv1a(im.rgb) == c.hash);
+        const size_t p = ((size_t)c.y * c.w + c.x) * 3;
+        CHECK(im.rgb.size() > p + 2 && im.rgb[p] == c.r && im.rgb[p + 1] == c.g && im.rgb[p + 2] == c.b);
+        // Any prefix either decodes or is refused. Only the end may be missing: the last CRC and
+        // IEND of a PNG, the end marker of a sequential JPEG (a progressive one may lack scans).
+        int refused = 0;
+        for (size_t n = 0; n < f.size(); n++) refused += !image_error(std::vector<uint8_t>(f.begin(), f.begin() + n)).empty();
+        CHECK(refused == (int)f.size() - c.tail);
+    }
+    CHECK(image_error(base64_decode(kPngPalette), 14).find("too large") != std::string::npos);   // 15 pixels
+
+    // EXIF orientation 6 (turned a quarter to the left): the picture comes out turned back.
+    {
+        const std::vector<uint8_t> plain = base64_decode(kJpegBaseline);
+        const uint8_t app1[] = {0xFF, 0xE1, 0, 34,   'E', 'x', 'i', 'f', 0, 0, 'M', 'M', 0, 42, 0, 0, 0, 8,
+                                0,    1,    1, 0x12, 0,   3,   0,   0,   0, 1, 0,   6,   0, 0,  0, 0, 0, 0};
+        std::vector<uint8_t> turned = plain;
+        turned.insert(turned.begin() + 2, app1, app1 + sizeof(app1));
+        const Image a = decode_image(plain.data(), plain.size()), b = decode_image(turned.data(), turned.size());
+        bool same = b.w == a.h && b.h == a.w;
+        for (int y = 0; same && y < b.h; y++)
+            for (int x = 0; x < b.w; x++) same = same && memcmp(&b.rgb[((size_t)y * b.w + x) * 3], &a.rgb[((size_t)(a.h - 1 - x) * a.w + y) * 3], 3) == 0;
+        CHECK(same);
+    }
+
+    // PNGs built here: a stored block, 16-bit samples reduced to their high byte, gray with alpha.
+    {
+        const std::vector<uint8_t> f = png_file(2, 1, 2, 16, {0, 0x12, 0x34, 0x56, 0x78, 0x9A, 0xBC, 0xFF, 0xFF, 0, 0, 0x80, 0x01});
+        const Image im = decode_image(f.data(), f.size());
+        CHECK(im.w == 2 && im.h == 1 && im.rgb == std::vector<uint8_t>({0x12, 0x56, 0x9A, 0xFF, 0x00, 0x80}));
+        const std::vector<uint8_t> ga = png_file(3, 1, 4, 8, {0, 10, 255, 10, 0, 10, 128});
+        CHECK(decode_image(ga.data(), ga.size()).rgb == std::vector<uint8_t>({10, 10, 10, 255, 255, 255, 132, 132, 132}));
+    }
+    CHECK(image_error(png_file(1, 1, 2, 8, {5, 1, 2, 3})).find("filter") != std::string::npos);
+    CHECK(image_error(png_file(1, 2, 2, 8, {0, 1, 2, 3})).find("truncated") != std::string::npos);
+    CHECK(!image_error(png_file(1, 1, 2, 3, {0, 1})).empty());                              // bit depth 3
+    CHECK(!image_error(png_file(0, 1, 2, 8, {0})).empty());                                  // no width
+    CHECK(image_error(png_file(100000, 100000, 2, 8, {0})).find("too large") != std::string::npos);
+    {
+        std::vector<uint8_t> f = png_file(1, 1, 2, 8, {0, 1, 2, 3});
+        f[41] = 0x00;   // the zlib header: not deflate
+        CHECK(image_error(f).find("zlib") != std::string::npos);
+    }
+
+    // What is refused, and says why.
+    {
+        std::vector<uint8_t> f = base64_decode(kJpegBaseline);
+        size_t sof = 2;
+        while (sof + 1 < f.size() && !(f[sof] == 0xFF && f[sof + 1] == 0xC0)) sof++;
+        std::vector<uint8_t> g = f;
+        g[sof + 1] = 0xC9;
+        CHECK(image_error(g).find("arithmetic") != std::string::npos);
+        g = f, g[sof + 4] = 12;
+        CHECK(image_error(g).find("12-bit") != std::string::npos);
+        g = f, g[sof + 9] = 4;
+        CHECK(image_error(g).find("CMYK") != std::string::npos);
+        g = f, g[sof + 5] = g[sof + 6] = 0;   // height 0: a DNL marker would give it
+        CHECK(image_error(g).find("DNL") != std::string::npos);
+        g.assign(f.begin(), f.end() - 40);
+        CHECK(image_error(g).find("truncated") != std::string::npos);
+    }
+    const char gif[] = "GIF89a\x01\x00\x01\x00", webp[] = "RIFF\x10\x00\x00\x00WEBPVP8 ";
+    CHECK(image_error(std::vector<uint8_t>(gif, gif + sizeof(gif) - 1)) == "GIF images are not supported");
+    CHECK(image_error(std::vector<uint8_t>(webp, webp + sizeof(webp) - 1)) == "WebP images are not supported");
+    CHECK(!image_error({'B', 'M', 0, 0}).empty() && !image_error({}).empty() && image_format(nullptr, 0).empty());
+
+    // base64
+    const auto text = [](std::string_view s) {
+        const std::vector<uint8_t> v = base64_decode(s);
+        return std::string(v.begin(), v.end());
+    };
+    CHECK(text("TWFu") == "Man" && text("TWE=") == "Ma" && text("TWE") == "Ma" && text("TQ==") == "M" && text("TQ") == "M" && text("").empty());
+    CHECK(text(" TW\r\nFu\tYQ== ") == "Mana" && text("+/+/") == "\xFB\xFF\xBF");
+    for (const char *bad : {"TWF*", "T", "TQ=a", "TQ===", "TWFuT", "TW-u", "TW_u", "TWFu\x80"}) CHECK(base64_fails(bad));
+}
+
+// Images as tokens (core/vision.h): the ids, the rotary positions Hugging Face's get_rope_index
+// gives, the sizes smart_resize picks, and the store's reuse and letting go.
+void test_vision() {
+    for (int slot : {0, 1, 77, k_media_max_slots - 1})
+        for (int index : {0, 1, 300, k_media_max_tokens - 1}) {
+            const int32_t t = media_token(slot, index);
+            CHECK(is_media(t) && t <= -2 && media_slot(t) == slot && media_index(t) == index);
+        }
+    CHECK(!is_media(0) && !is_media(-1) && !is_media(248056));
+
+    VisionDesc d;
+    d.patch = 16;
+    d.merge = 2;
+    d.out_dim = 4;
+    int w, h;
+    vision_size(d, 256, 192, 2048, w, h);   // 49,152 pixels: enlarged to at least 65,536, each side rounded up (smart_resize)
+    CHECK(w == 320 && h == 224);
+    vision_size(d, 4000, 3000, 300, w, h);   // at most 300 tokens
+    CHECK(w % 32 == 0 && h % 32 == 0 && (w / 32) * (h / 32) <= 300 && (w / 32) * (h / 32) > 250);
+    vision_size(d, 640, 480, 2048, w, h);   // a multiple of 32 within the limits stays
+    CHECK(w == 640 && h == 480);
+
+    int encoded = 0;
+    auto fake = [&](const VisionInput &in) {
+        encoded++;
+        std::vector<float> e((size_t)in.n_tokens() * 4);
+        for (size_t i = 0; i < e.size(); i++) e[i] = (float)(i / 4) + 0.5f;   // a token's rows hold its index
+        return e;
+    };
+    ImageStore store(d, fake, 2048, 1);   // keeps the embeddings of one image at most
+    Image a{64, 32, std::vector<uint8_t>(64 * 32 * 3, 200)}, b{32, 96, std::vector<uint8_t>(32 * 96 * 3, 10)};
+    const int sa = store.add(a), sb = store.add(b);
+    int gw, gh;
+    CHECK(sa != sb && store.grid(sa, gw, gh) && gw * gh >= 64 && gw == 2 * gh);
+    CHECK(store.tokens(sb).size() == (size_t)[&] {
+        store.grid(sb, gw, gh);
+        return gw * gh;
+    }());
+    CHECK(encoded == 0);   // on first use only
+    CHECK(store.rows(sa)[4 * 5] == 5.5f && encoded == 1);
+    store.rows(sa);
+    CHECK(encoded == 1);
+    store.rows(sb);   // a's embeddings go
+    CHECK(encoded == 2 && store.kept(sa));
+    store.rows(sa);
+    CHECK(encoded == 3);
+    CHECK(!store.grid(99, gw, gh) && !store.kept(99));
+
+    // Positions: text, then image a (gw x gh), then text again after its larger side.
+    store.grid(sa, gw, gh);
+    std::vector<int32_t> ids = {11, 12, 248056, 13};
+    expand_media(ids, 248056, {sa}, store);
+    CHECK((int)ids.size() == 3 + gw * gh && ids[2] == media_token(sa, 0) && ids.back() == 13);
+    std::vector<RopePos> pos;
+    for (size_t i = 0; i < ids.size(); i++) pos.push_back(rope_next(&store, i > 0, i ? ids[i - 1] : 0, i ? pos.back() : RopePos{}, ids[i]));
+    CHECK(pos[0] == (RopePos{0, 0, 0}) && pos[1] == (RopePos{1, 1, 1}));
+    CHECK(pos[2] == (RopePos{2, 2, 2}) && pos[3] == (RopePos{2, 2, 3}));
+    CHECK(pos[2 + gw] == (RopePos{2, 3, 2}) && pos[1 + gw * gh] == (RopePos{2, 2 + gh - 1, 2 + gw - 1}));
+    CHECK(pos.back() == (RopePos{2 + std::max(gw, gh), 2 + std::max(gw, gh), 2 + std::max(gw, gh)}));
+    bool threw = false;
+    try {
+        rope_next(&store, true, 12, pos[1], media_token(sa, 1));   // an image entered past its first token
+    } catch (const std::exception &) { threw = true; }
+    CHECK(threw);
+    threw = false;
+    try {
+        std::vector<int32_t> two = {248056, 248056};
+        expand_media(two, 248056, {sa}, store);
+    } catch (const std::exception &) { threw = true; }
+    CHECK(threw);
+    // Which rotary pairs take which position: [11, 11, 10] sections, interleaved t h w.
+    const int sec[3] = {11, 11, 10};
+    CHECK(rope_component(sec, 0) == 0 && rope_component(sec, 1) == 1 && rope_component(sec, 2) == 2 && rope_component(sec, 30) == 0);
+    CHECK(rope_component(sec, 29) == 2 && rope_component(sec, 31) == 1 && rope_component(sec, 32) == 0);
+
+    // Lookup never guesses an image's token.
+    Lookup lk(2);
+    for (int32_t t : {5, 6, media_token(0, 0), 7, 5}) lk.push(t);
+    int32_t out[8];
+    CHECK(lk.guess(6, out, 8) == 0);
+}
+
 int main() {
+    test_vision();
+    test_image();
     test_safetensors();
     test_sampler();
     test_chat_format();

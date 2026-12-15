@@ -270,7 +270,9 @@ ContextCache::Result ContextCache::prepare(const std::vector<int32_t> &prompt, c
         done = upto;
         if (next_mark < stops.size() && stops[next_mark] == done) {
             if (recurrent_) checkpoint(*cur_, true);
-            if (!o_.store_dir.empty() && done - last_stored >= o_.store_min_tokens) {
+            // Images are tokens of this process only (core/vision.h): nothing with one goes to disk.
+            if (!o_.store_dir.empty() && done - last_stored >= o_.store_min_tokens &&
+                std::none_of(prompt.begin(), prompt.begin() + done, [](int32_t t) { return t < 0; })) {
                 // Worth keeping on disk: the next start, or a new conversation, begins here.
                 const std::string path = store_path(prompt, done);
                 std::error_code ec;

@@ -1,0 +1,68 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+// Attention of the vision tower: every patch of an image attends to every patch, per head. A
+// workgroup takes 64 queries of one head (a lane each, its query and its running sum in registers)
+// and walks the keys in chunks of 64, which it reads into shared memory together; the softmax is
+// kept running, rescaled every 16 keys. Q, K, V per head, `stride` tokens of HD values each, half
+// precision (vis_rope.comp); O per token, the heads side by side. Groups: x 64 queries, y heads.
+// Keys past `n` (the padding of the last chunk) are skipped, not weighted by zero: what the
+// padding rows hold is never used.
+#extension GL_EXT_control_flow_attributes : require
+#include "common.glsl"
+layout(local_size_x = 64) in;
+#ifndef HD
+#define HD 72
+#endif
+#define H4 (HD / 4)
+layout(binding = 0) readonly buffer BQ { f16vec4 q[]; };
+layout(binding = 1) readonly buffer BK { f16vec4 k[]; };
+layout(binding = 2) readonly buffer BV { f16vec4 v[]; };
+layout(binding = 3) writeonly buffer BO { f16vec4 o[]; };
+layout(push_constant) uniform PC { uint n; uint stride; uint heads; float scale; } pc;
+shared f16vec4 ks[64 * H4], vs[64 * H4];
+
+void main() {
+    const uint h = gl_WorkGroupID.y, l = gl_LocalInvocationID.x, qi = gl_WorkGroupID.x * 64u + l;
+    const uint hb = h * pc.stride * H4;   // the head's first token, in vec4
+    vec4 qv[H4], acc[H4];
+    [[unroll]] for (uint e = 0; e < H4; e++) {
+        qv[e] = vec4(q[hb + qi * H4 + e]) * pc.scale;
+        acc[e] = vec4(0.0);
+    }
+    float m = -1e30, sum = 0.0;
+    for (uint k0 = 0u; k0 < pc.n; k0 += 64u) {
+        barrier();
+        // The chunk's 64 rows are consecutive: one block of 64 * H4 vectors, read lane by lane.
+        [[unroll]] for (uint e = 0; e < H4; e++) {
+            ks[e * 64u + l] = k[hb + k0 * H4 + e * 64u + l];
+            vs[e * 64u + l] = v[hb + k0 * H4 + e * 64u + l];
+        }
+        barrier();
+        const uint kn = min(64u, pc.n - k0);
+        for (uint j0 = 0u; j0 < kn; j0 += 16u) {
+            float s[16];
+            float mx = m;
+            [[unroll]] for (uint j = 0; j < 16u; j++) {
+                float d = 0.0;
+                [[unroll]] for (uint e = 0; e < H4; e++) d += dot(qv[e], vec4(ks[(j0 + j) * H4 + e]));
+                s[j] = d;
+                if (j0 + j < kn) mx = max(mx, d);
+            }
+            const float c = exp(m - mx);
+            sum *= c;
+            [[unroll]] for (uint e = 0; e < H4; e++) acc[e] *= c;
+            m = mx;
+            [[unroll]] for (uint j = 0; j < 16u; j++) {
+                if (j0 + j < kn) {   // the same for every lane
+                    const float p = exp(s[j] - mx);
+                    sum += p;
+                    [[unroll]] for (uint e = 0; e < H4; e++) acc[e] += p * vec4(vs[(j0 + j) * H4 + e]);
+                }
+            }
+        }
+    }
+    if (qi < pc.n) {
+        const float inv = 1.0 / sum;
+        [[unroll]] for (uint e = 0; e < H4; e++) o[qi * pc.heads * H4 + h * H4 + e] = f16vec4(acc[e] * inv);
+    }
+}

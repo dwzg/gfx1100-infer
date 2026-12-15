@@ -17,7 +17,7 @@ concurrency:
 # against the gguf package and the kernels against the scalar decoder on generated blocks (on
 # Mesa's CPU Vulkan driver), Qwen 4's CPU reference against a NumPy forward pass of a tiny
 # random model and its GPU engine against that reference (on the CPU driver), the same under
-# sanitizers, and a short fuzzing of the two parsers that read untrusted input. The comparisons
+# sanitizers, and a short fuzzing of the parsers that read untrusted input (JSON, GGUF, images). The comparisons
 # of whole models against the CPU reference and the speeds are measured on the card
 # (docs/verification.md).
 
@@ -113,8 +113,10 @@ jobs:
       - name: Build the fuzz targets
         run: |
           cmake -S . -B build -G Ninja -DCMAKE_CXX_COMPILER=clang++ -DGFX_NATIVE=OFF -DGFX_FUZZ=ON
-          cmake --build build --target fuzz_json fuzz_gguf
+          cmake --build build --target fuzz_json fuzz_gguf fuzz_image
       - name: The JSON parser, one minute
         run: build/fuzz_json -max_total_time=60 -max_len=4096
       - name: The GGUF reader, one minute
         run: build/fuzz_gguf -max_total_time=60 -max_len=8192
+      - name: The PNG and JPEG decoders, one minute
+        run: build/fuzz_image -max_total_time=60 -max_len=16384

@@ -21,7 +21,8 @@
 // left behind at the token before, and predicts the token after the next. It is a guess, checked
 // by the trunk (speculative decoding); see Qwen4Ref::draft.
 //
-// What this does not cover: images.
+// Images: the vision tower is core/vision.h; here an image token takes its embedding from there
+// and the rotations their three positions (Qwen4Ref::set_media).
 #pragma once
 #include <cstdint>
 #include <memory>
@@ -30,6 +31,7 @@
 #include <vector>
 
 #include "gguf.h"
+#include "vision.h"
 
 namespace gfx {
 
@@ -72,6 +74,10 @@ struct Qwen4Desc {
     float norm_eps = 1e-6f;
     int rope_dim = 0;            // leading dimensions of a head that are rotated, pairs (i, i + rope_dim/2)
     float rope_base = 10000.0f;
+    // M-RoPE: pairs of rotary dimensions that take an image token's row and column, interleaved
+    // (core/vision.h, rope_component); text has the same position in all three.
+    int rope_sections[3] = {0, 0, 0};
+    int32_t image_token = -1;    // <|image_pad|>: what an image token is to the n-gram embedding
     // gated delta-net
     int dn_head_dim = 0, dn_k_heads = 0, dn_v_heads = 0, dn_conv = 0;
     int dn_key_dim() const { return dn_head_dim * dn_k_heads; }
@@ -127,6 +133,8 @@ class Qwen4Ref {
     int n_past() const { return n_past_; }
     int n_ctx() const { return n_ctx_; }
     const std::vector<float> &eval(const int32_t *tokens, int n);
+    // Where image tokens are looked up (as GpuModel::set_media).
+    void set_media(MediaSource *m) { media_ = m; }
     // The multi-token-prediction block. After set_mtp(true) (before the first token) it is run
     // for every position, which its attention needs. draft(next): `next` is the token that
     // follows what has been evaluated (and must be evaluated next); returns the block's logits
@@ -169,7 +177,9 @@ class Qwen4Ref {
     const float *full(const TensorInfo *t);
     void matvec(const TensorInfo *w, const float *x, float *y, uint64_t row0 = 0, uint64_t rows = 0);
     void rms_norm(const float *x, const float *w, float *y, int n, int groups);
-    void rope(float *x, int n_heads, int stride, int pos) const;
+    void rope(float *x, int n_heads, int stride, RopePos pos) const;
+    RopePos pos_of_next(int32_t token) const;   // the rotary position of `token` after what has been evaluated
+    void embed(int32_t token, float *out) const;
     Vec mix(const Vec &res, const Qwen4Mixer &m, Vec *inject);
     void ngram(int il, Vec &res, int32_t token);
     void attention(int il, int slot, const float *h, float *out);
@@ -193,6 +203,9 @@ class Qwen4Ref {
     std::vector<Vec> dn_state_, dn_conv_;                   // per recurrent layer
     Vec ple_hist_;                                          // [(ple_conv - 1) * ple_ngram][n_embd * n_stream], oldest first
     std::vector<int32_t> tokens_;                           // the text so far
+    std::vector<RopePos> rpos_;                             // its rotary positions
+    RopePos cur_pos_;                                       // of the token being evaluated
+    MediaSource *media_ = nullptr;
     std::vector<std::vector<int>> experts_, forced_;
     std::vector<std::vector<int>> forced_blocks_;
     float block_gap_ = 1e30f;

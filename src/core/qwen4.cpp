@@ -105,6 +105,11 @@ Qwen4Desc describe_qwen4(const GGUF &g) {
     d.norm_eps = (float)g.get_float(key("attention.layer_norm_rms_epsilon"), 1e-6);
     d.rope_base = (float)g.get_float(key("rope.freq_base"), 10000.0);
     d.rope_dim = (int)g.get_int(key("rope.dimension_count"), d.head_dim);
+    if (const MetaValue *v = g.find(key("rope.dimension_sections")); v && v->type == M_ARR && v->count >= 3)
+        for (int i = 0; i < 3; i++) d.rope_sections[i] = (int)v->arr_int(i);
+    if (d.rope_sections[0] < 0 || d.rope_sections[1] < 0 || d.rope_sections[2] < 0 ||
+        d.rope_sections[0] + d.rope_sections[1] + d.rope_sections[2] > d.rope_dim / 2)
+        throw std::runtime_error("rotary sections larger than the rotated dimensions");
     if (g.get_float(key("rope.scaling.factor"), 1.0) != 1.0 && g.get_str(key("rope.scaling.type")) == "yarn")
         throw std::runtime_error("YaRN-scaled position encoding is not supported yet");
 
@@ -153,6 +158,8 @@ Qwen4Desc describe_qwen4(const GGUF &g) {
         d.ple_per_ngram = (int)need("ple.heads_per_ngram");
         d.ple_conv = (int)need("ple.conv_kernel");
         d.ple_eos = (int32_t)need("ple.eos_token_id");
+        // llama.cpp's converter writes the id an image token is hashed as; without it, end of text (as llama.cpp does)
+        d.image_token = (int32_t)g.get_int(key("ple.image_token_id"), d.ple_eos);
         d.ple_head_dim = (int)need("embedding_length_per_layer_input");
         if (d.ple_ngram < 2 || d.ple_ngram > 8 || d.ple_per_ngram <= 0 || d.ple_conv <= 0 || d.ple_head_dim <= 0)
             throw std::runtime_error("the n-gram embedding metadata is out of range");
@@ -396,6 +403,7 @@ void Qwen4Ref::reset() {
     n_past_ = 0;
     mtp_past_ = 0;
     tokens_.clear();
+    rpos_.clear();
     for (Vec &s : dn_state_) std::fill(s.begin(), s.end(), 0.0f);
     for (Vec &s : dn_conv_) std::fill(s.begin(), s.end(), 0.0f);
     std::fill(ple_hist_.begin(), ple_hist_.end(), 0.0f);
@@ -442,12 +450,14 @@ void Qwen4Ref::rms_norm(const float *x, const float *w, float *y, int n, int gro
 }
 
 // Rotary position encoding of the leading rope_dim dimensions of each head, pairs (i, i + half).
-// For text the multimodal (interleaved M-RoPE) encoding of the model reduces to this.
-void Qwen4Ref::rope(float *x, int n_heads, int stride, int pos) const {
+// The model's encoding is multimodal (interleaved M-RoPE): a pair takes the time, the row or the
+// column of the position (rope_component), which for text are the same number.
+void Qwen4Ref::rope(float *x, int n_heads, int stride, RopePos pos) const {
     const int nd = d_.rope_dim, half = nd / 2;
+    const int32_t p3[3] = {pos.t, pos.h, pos.w};
     for (int h = 0; h < n_heads; h++, x += stride)
         for (int i = 0; i < half; i++) {
-            const double theta = (double)pos * std::pow((double)d_.rope_base, -2.0 * i / nd);
+            const double theta = (double)p3[rope_component(d_.rope_sections, i)] * std::pow((double)d_.rope_base, -2.0 * i / nd);
             const float c = (float)std::cos(theta), s = (float)std::sin(theta);
             const float x0 = x[i], x1 = x[i + half];
             x[i] = x0 * c - x1 * s;
@@ -486,9 +496,11 @@ void Qwen4Ref::ngram(int il, Vec &res, int32_t token) {
     const size_t hc_dim = (size_t)n * hc;
     int32_t prev[8];
     const int n_prev = std::min(d_.ple_ngram - 1, (int)tokens_.size());
-    for (int s = 0; s < n_prev; s++) prev[s] = tokens_[tokens_.size() - 1 - s];
+    // an image token is hashed as <|image_pad|>
+    auto id = [&](int32_t t) { return is_media(t) ? d_.image_token : t; };
+    for (int s = 0; s < n_prev; s++) prev[s] = id(tokens_[tokens_.size() - 1 - s]);
     std::vector<uint32_t> rows(nh);
-    qwen4_ngram_rows(d_, token, prev, n_prev, rows.data());
+    qwen4_ngram_rows(d_, id(token), prev, n_prev, rows.data());
 
     const TypeInfo *ti = type_info(d_.ple_table->type);
     const size_t row_bytes = (size_t)hd / ti->block_elems * ti->block_bytes;
@@ -545,8 +557,8 @@ void Qwen4Ref::attention(int il, int slot, const float *h, float *out) {
     float *k = qkv.data() + q_out, *v = k + kv_out;
     for (int i = 0; i < nh; i++) rms_norm(&q[(size_t)i * hd], full(l.q_norm), &q[(size_t)i * hd], hd, 1);
     for (int i = 0; i < nkv; i++) rms_norm(k + (size_t)i * hd, full(l.k_norm), k + (size_t)i * hd, hd, 1);
-    rope(q.data(), nh, hd, pos);
-    rope(k, nkv, hd, pos);
+    rope(q.data(), nh, hd, cur_pos_);
+    rope(k, nkv, hd, cur_pos_);
     float *K = k_cache_[slot].data(), *V = v_cache_[slot].data();
     memcpy(K + (size_t)pos * kv_out, k, kv_out * 4);
     memcpy(V + (size_t)pos * kv_out, v, kv_out * 4);
@@ -568,13 +580,13 @@ void Qwen4Ref::attention(int il, int slot, const float *h, float *out) {
                 for (int i = 0; i < id; i++) pk[i] += raw[(size_t)(b * kp + m) * id + i];
             for (int i = 0; i < id; i++) pk[i] /= (float)kp;
             rms_norm(pk, full(l.idx_k_norm), pk, id, 1);
-            rope(pk, 1, id, b * kp);
+            rope(pk, 1, id, b * kp < n_past_ ? rpos_[b * kp] : cur_pos_);
         }
         if (n_visible > n_top) {
             Vec qi((size_t)ih * id);
             matvec(l.idx_q, h, qi.data());
             for (int i = 0; i < ih; i++) rms_norm(&qi[(size_t)i * id], full(l.idx_q_norm), &qi[(size_t)i * id], id, 1);
-            rope(qi.data(), ih, id, pos);
+            rope(qi.data(), ih, id, cur_pos_);
             Vec score(n_visible);
             const float scale = 1.0f / std::sqrt((float)id);
             pool_->run(n_visible, [&](size_t b) {
@@ -741,16 +753,33 @@ void Qwen4Ref::feed_forward(int il, const float *h, float *out) {
     }
 }
 
-void Qwen4Ref::eval_one(int32_t token) {
+RopePos Qwen4Ref::pos_of_next(int32_t token) const {
+    return rope_next(media_, n_past_ > 0, tokens_.empty() ? -1 : tokens_.back(), rpos_.empty() ? RopePos{} : rpos_.back(), token);
+}
+
+// A token's embedding: its row of the table, or an image token's row of its image.
+void Qwen4Ref::embed(int32_t token, float *out) const {
+    const int n = d_.n_embd;
+    if (is_media(token)) {
+        if (!media_) throw std::runtime_error("an image token, and no vision model to read it");
+        memcpy(out, media_->rows(media_slot(token)) + (size_t)media_index(token) * n, 4ull * n);
+        return;
+    }
     if (token < 0 || token >= d_.n_vocab) throw std::runtime_error("token id out of range");
+    const TypeInfo *ti = type_info(d_.tok_embd->type);
+    if ((size_t)n % ti->block_elems) throw std::runtime_error("embedding rows are not block aligned");
+    if (!dequantize(d_.tok_embd->type, d_.tok_embd->data + (size_t)token * (n / ti->block_elems) * ti->block_bytes, out, n))
+        throw std::runtime_error("no decoder for the embedding table");
+}
+
+void Qwen4Ref::eval_one(int32_t token) {
+    if ((token < 0 && !is_media(token)) || token >= d_.n_vocab) throw std::runtime_error("token id out of range");
     if (n_past_ >= n_ctx_) throw std::runtime_error("context is full");
+    cur_pos_ = pos_of_next(token);
     if (mtp_ && mtp_past_ == n_past_) mtp_step(token);   // the prediction block sees every position, before the streams move on
     const int n = d_.n_embd, hc = d_.n_stream;
     {   // every stream starts as the token's embedding
-        const TypeInfo *ti = type_info(d_.tok_embd->type);
-        if ((size_t)n % ti->block_elems) throw std::runtime_error("embedding rows are not block aligned");
-        if (!dequantize(d_.tok_embd->type, d_.tok_embd->data + (size_t)token * (n / ti->block_elems) * ti->block_bytes, res_.data(), n))
-            throw std::runtime_error("no decoder for the embedding table");
+        embed(token, res_.data());
         for (int s = 1; s < hc; s++) std::copy(res_.begin(), res_.begin() + n, res_.begin() + (size_t)s * n);
     }
     Vec inject, out(n);
@@ -770,6 +799,7 @@ void Qwen4Ref::eval_one(int32_t token) {
         add_back();
     }
     tokens_.push_back(token);
+    rpos_.push_back(cur_pos_);
     n_past_++;
     forced_.clear();
     forced_blocks_.clear();
@@ -794,12 +824,9 @@ void Qwen4Ref::set_mtp(bool on) {
 // each stream becomes a projection of the token's embedding and of that stream as the trunk left
 // it (nothing, at the start of a text), both normalised; then the block's layer.
 void Qwen4Ref::mtp_step(int32_t token) {
-    if (token < 0 || token >= d_.n_vocab) throw std::runtime_error("token id out of range");
     const int n = d_.n_embd, hc = d_.n_stream, il = d_.n_layer;
     Vec e(n), in(2 * (size_t)n), hn((size_t)hc * n, 0.0f);
-    const TypeInfo *ti = type_info(d_.tok_embd->type);
-    if (!dequantize(d_.tok_embd->type, d_.tok_embd->data + (size_t)token * (n / ti->block_elems) * ti->block_bytes, e.data(), n))
-        throw std::runtime_error("no decoder for the embedding table");
+    embed(token, e.data());
     rms_norm(e.data(), full(d_.mtp_enorm), in.data(), n, 1);
     if (n_past_ > 0) rms_norm(res_.data(), full(d_.mtp_hnorm), hn.data(), n, hc);
     mtp_res_.resize((size_t)hc * n);
@@ -826,6 +853,7 @@ void Qwen4Ref::mtp_step(int32_t token) {
 const std::vector<float> &Qwen4Ref::draft(int32_t next) {
     if (!mtp_) throw std::runtime_error("the prediction block is off");
     if (mtp_past_ != n_past_) throw std::runtime_error("the prediction block has seen this position already");
+    cur_pos_ = pos_of_next(next);
     mtp_step(next);
     const Vec h = mix(mtp_res_, d_.mtp_head_mix, nullptr);
     mtp_logits_.resize(d_.n_vocab);

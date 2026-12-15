@@ -74,7 +74,7 @@ class Lookup {
         }
         int k = 0;
         if (from != k_none)
-            for (size_t i = from; i < n && k < max; i++) out[k++] = toks_[i];
+            for (size_t i = from; i < n && k < max && toks_[i] >= 0; i++) out[k++] = toks_[i];   // never an image's token (core/vision.h)
         if (k == 0) {
             fresh_ = false;
             if (cur_ != k_none && --patience_ <= 0) cur_ = k_none;

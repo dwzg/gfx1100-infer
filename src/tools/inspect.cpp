@@ -360,7 +360,7 @@ int cmd_tokenize(int argc, char **argv) {
 // Print the prompt a Messages API request turns into (for checking the chat formatting).
 int cmd_render(int argc, char **argv) {
     if (argc < 2) {
-        fprintf(stderr, "usage: gfxi render <model.gguf> <request.json> [--think] [--effort E] [--drop-thinking] [--tokens]\n");
+        fprintf(stderr, "usage: gfxi render <model.gguf> <request.json> [--think] [--effort E] [--drop-thinking] [--images] [--tokens]\n");
         return 2;
     }
     RenderOptions ro;
@@ -370,6 +370,7 @@ int cmd_render(int argc, char **argv) {
         if (a == "--think") ro.thinking = true;
         else if (a == "--effort" && i + 1 < argc) ro.effort = argv[++i];
         else if (a == "--drop-thinking") ro.keep_thinking = false;
+        else if (a == "--images") ro.images = true;   // as with a vision tower: the image pad where an image is
         else if (a == "--tokens") tokens = true;
         else throw std::runtime_error("unknown option " + a);
     }

@@ -873,6 +873,26 @@ int GpuModel::q4_far(uint32_t pos0, int n) const {
 
 // The host's part of a batch: the n-gram rows of each token, decoded, and the rotations from
 // kp positions before the batch (the indexer's block keys are rotated to their first position).
+const int *GpuModel::q4_sections() const { return q4_->d.rope_sections; }
+
+bool GpuModel::batch_rope(const int32_t *tokens, int n) {
+    batch_pos_.clear();
+    const Seq &s = seqs_[active_];
+    bool media = !s.rpos.empty();
+    for (int t = 0; t < n && !media; t++) media = is_media(tokens[t]);
+    if (!media || !q4_) return false;
+    if (!media_) throw std::runtime_error("an image token, and no vision model to read it");
+    batch_pos_.resize(n);
+    const std::vector<int32_t> &prev = s.toks;
+    for (int t = 0; t < n; t++) {
+        const bool has_prev = t > 0 || s.len > 0;
+        const int32_t pt = t > 0 ? tokens[t - 1] : has_prev && (size_t)s.len <= prev.size() ? prev[s.len - 1] : -1;
+        const RopePos pp = t > 0 ? batch_pos_[t - 1] : has_prev ? rope_at(s.len - 1) : RopePos{};
+        batch_pos_[t] = rope_next(media_, has_prev, pt, pp, tokens[t]);   // (checks the image tokens)
+    }
+    return true;
+}
+
 void GpuModel::q4_fill(const int32_t *tokens, int n, uint32_t pos0) {
     Q4 &q = *q4_;
     const Qwen4Desc &D = q.d;
@@ -883,11 +903,17 @@ void GpuModel::q4_fill(const int32_t *tokens, int n, uint32_t pos0) {
     }
     const int kp = (int)std::max<uint32_t>(q.kp, 1), rd = D.rope_dim;
     float *rot = (float *)q.rot.mapped;
+    const bool mrope = !batch_pos_.empty();
     for (int t = -kp; t < n; t++) {
         const int64_t p = (int64_t)pos0 + t;
         float *row = rot + (size_t)(t + kp) * std::max(2, rd);
+        // With images, the token's three positions (M-RoPE); a position before the first is the first's.
+        RopePos rp{};
+        if (mrope && p >= 0) rp = t >= 0 ? batch_pos_[t] : rope_at((int)p);
+        const int32_t rp3[3] = {rp.t, rp.h, rp.w};
         for (int i = 0; i < rd / 2; i++) {
-            const double theta = (double)std::max<int64_t>(p, 0) * std::pow((double)D.rope_base, -2.0 * i / rd);
+            const double theta =
+                (mrope ? (double)rp3[rope_component(D.rope_sections, i)] : (double)std::max<int64_t>(p, 0)) * std::pow((double)D.rope_base, -2.0 * i / rd);
             row[2 * i] = (float)std::cos(theta);
             row[2 * i + 1] = (float)std::sin(theta);
         }
@@ -899,7 +925,9 @@ void GpuModel::q4_fill(const int32_t *tokens, int n, uint32_t pos0) {
     const size_t row_bytes = (size_t)hd / ti->block_elems * ti->block_bytes;
     float *out = (float *)q.emb_host.mapped;
     for (int t = 0; t < n; t++)
-        if (tokens[t] < 0 || tokens[t] >= D.n_vocab) throw std::runtime_error("token id out of range");
+        if ((tokens[t] < 0 && !is_media(tokens[t])) || tokens[t] >= D.n_vocab) throw std::runtime_error("token id out of range");
+    // The n-gram embedding hashes an image token as <|image_pad|>.
+    auto id = [&](int32_t t) { return is_media(t) ? D.image_token : t; };
     // Every row is somewhere else in a table of 10 GiB, so each is a page fault: 8,000 of them for
     // 512 tokens, 2 us each when the file is in the page cache and a read from the disk when it
     // is not. A batch's rows are fetched by several threads: a tenth of a prompt batch on one.
@@ -910,12 +938,12 @@ void GpuModel::q4_fill(const int32_t *tokens, int n, uint32_t pos0) {
             int n_prev = 0;
             for (int s = 1; s < D.ple_ngram && s <= 8; s++, n_prev++) {
                 const int64_t j = (int64_t)t - s;
-                if (j >= 0) before[s - 1] = tokens[j];
-                else if ((int64_t)prev.size() + j >= 0) before[s - 1] = prev[prev.size() + j];
+                if (j >= 0) before[s - 1] = id(tokens[j]);
+                else if ((int64_t)prev.size() + j >= 0) before[s - 1] = id(prev[prev.size() + j]);
                 else break;
             }
             uint32_t rows[64];
-            qwen4_ngram_rows(D, tokens[t], before, n_prev, rows);
+            qwen4_ngram_rows(D, id(tokens[t]), before, n_prev, rows);
             float *e = out + (size_t)t * nh * hd;
             for (int h = 0; h < nh; h++)
                 if (!dequantize(D.ple_table->type, D.ple_table->data + rows[h] * row_bytes, e + (size_t)h * hd, hd)) undecoded = true;

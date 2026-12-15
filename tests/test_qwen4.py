@@ -21,7 +21,7 @@ delta-net heads of 128, widths that are multiples of 64, Q8_0 experts and attent
 against the C++ reference on it with `gfxi compare` (on any Vulkan device; GFX_DEVICE picks one),
 in batches, one token at a time and with the 8-bit cache.
 """
-import os, struct, subprocess, sys, tempfile
+import math, os, struct, subprocess, sys, tempfile
 import numpy as np
 
 # ---------------------------------------------------------------- a GGUF writer (numpy only)
@@ -155,8 +155,14 @@ N_VOCAB = len(VOCAB)
 EOS = VOCAB.index("<|endoftext|>")
 
 
-def make_model(seed=20261204, mtp=False):
-    """mtp: with a multi-token-prediction block, one more (attention) layer and its own tensors, after the trunk's."""
+VISION_SPECIALS = ["<|vision_start|>", "<|vision_end|>", "<|image_pad|>"]
+SECTIONS = [2, 1, 1]   # rotary pairs by time, row and column (rope.dimension_sections), interleaved t h w t ...
+
+
+def make_model(seed=20261204, mtp=False, vision=False):
+    """mtp: with a multi-token-prediction block, one more (attention) layer and its own tensors, after the trunk's.
+    vision: with the image tokens in the vocabulary (after the others) and the n-gram id of an image."""
+    vocab = VOCAB + (VISION_SPECIALS if vision else [])
     rng = np.random.default_rng(seed)
     W = {}   # name -> (array, type); arrays shaped as numpy sees them (outermost first)
 
@@ -178,8 +184,8 @@ def make_model(seed=20261204, mtp=False):
         W[name] = ((base + scale * rng.standard_normal(n)).astype(np.float32), T_F32)
 
     hc_dim = HC * N_EMBD
-    W["token_embd.weight"] = (rng.standard_normal((N_VOCAB, N_EMBD)).astype(np.float16).astype(np.float32), T_F16)
-    mat("output.weight", N_VOCAB, N_EMBD)
+    W["token_embd.weight"] = (rng.standard_normal((len(vocab), N_EMBD)).astype(np.float16).astype(np.float32), T_F16)
+    mat("output.weight", len(vocab), N_EMBD)
     if mtp and N_EMBD % 256 == 0:
         # Q6_K, as the real file's: the engine then takes the block's guess through a coarse projection
         W["output.weight"] = (q6_k(W["output.weight"][0]), T_Q6_K)
@@ -274,7 +280,7 @@ def make_model(seed=20261204, mtp=False):
         (f"{ARCH}.attention.layer_norm_rms_epsilon", F32, EPS),
         (f"{ARCH}.rope.freq_base", F32, ROPE_BASE),
         (f"{ARCH}.rope.dimension_count", U32, ROPE_DIM),
-        (f"{ARCH}.rope.dimension_sections", ARR, (I32, [2, 1, 1, 0])),
+        (f"{ARCH}.rope.dimension_sections", ARR, (I32, SECTIONS + [0])),
         (f"{ARCH}.full_attention_interval", U32, 4),
         (f"{ARCH}.ssm.conv_kernel", U32, DN_CONV),
         (f"{ARCH}.ssm.state_size", U32, DN_S),
@@ -302,11 +308,13 @@ def make_model(seed=20261204, mtp=False):
         (f"{ARCH}.embedding_length_per_layer_input", U32, PLE_HD),
         ("tokenizer.ggml.model", STR, "gpt2"),
         ("tokenizer.ggml.pre", STR, "qwen4"),
-        ("tokenizer.ggml.tokens", ARR, (STR, VOCAB)),
-        ("tokenizer.ggml.token_type", ARR, (I32, [1] * 256 + [3] * len(SPECIALS))),
+        ("tokenizer.ggml.tokens", ARR, (STR, vocab)),
+        ("tokenizer.ggml.token_type", ARR, (I32, [1] * 256 + [3] * (len(vocab) - 256))),
         ("tokenizer.ggml.merges", ARR, (STR, [])),
         ("tokenizer.ggml.eos_token_id", U32, VOCAB.index("<|im_end|>")),
     ]
+    if vision:
+        kv.append((f"{ARCH}.ple.image_token_id", U32, vocab.index("<|image_pad|>")))
     return W, kv, mult
 
 
@@ -339,9 +347,18 @@ sigm = lambda x: 1 / (1 + np.exp(-x))
 
 
 def rope(x, pos):
-    """x [..., T, heads, dim] with pos [T]: neox pairs (i, i + ROPE_DIM/2) of the leading ROPE_DIM dimensions."""
+    """x [..., T, heads, dim] with pos [T]: neox pairs (i, i + ROPE_DIM/2) of the leading ROPE_DIM dimensions.
+    With pos [T, 3] (time, row, column: an image's tokens), pair i turns by the one Hugging Face's
+    apply_interleaved_mrope gives it: the row for i = 1, 4, ... below 3 SECTIONS[1], the column for
+    i = 2, 5, ... below 3 SECTIONS[2], else the time."""
     half = ROPE_DIM // 2
-    theta = np.asarray(pos, dtype=np.float64)[:, None] * ROPE_BASE ** (-2.0 * np.arange(half) / ROPE_DIM)
+    pos = np.asarray(pos, dtype=np.float64)
+    if pos.ndim == 2:
+        which = [1 if i % 3 == 1 and i < 3 * SECTIONS[1] else 2 if i % 3 == 2 and i < 3 * SECTIONS[2] else 0 for i in range(half)]
+        pos = pos[:, which]
+    else:
+        pos = pos[:, None]
+    theta = pos * ROPE_BASE ** (-2.0 * np.arange(half) / ROPE_DIM)
     c, s = np.cos(theta)[:, None, :], np.sin(theta)[:, None, :]
     y = x.copy()
     x0, x1 = x[..., :half], x[..., half:ROPE_DIM]
@@ -456,11 +473,11 @@ def delta_net(W, h, il):
     return out.reshape(T, vdim) @ get(W, p + "ssm_out.weight").T
 
 
-def qsa_mask(W, h, il):
+def qsa_mask(W, h, il, pos=None):
     """The positions each query attends to: llama.cpp's build_qsa_sel with the cache's block layout."""
     p = f"blk.{il}."
     T = h.shape[0]
-    pos = np.arange(T)
+    pos = np.arange(T) if pos is None else pos
     k_raw = h @ get(W, p + "indexer.k_proj.weight").T
     n_pool = T // KPOOL
     pooled = rms(k_raw[: n_pool * KPOOL].reshape(n_pool, KPOOL, IDX_D).mean(axis=1), get(W, p + "indexer.k_norm.weight"))
@@ -481,10 +498,10 @@ def qsa_mask(W, h, il):
     return mask
 
 
-def attention(W, h, il):
+def attention(W, h, il, pos=None):
     p = f"blk.{il}."
     T = h.shape[0]
-    pos = np.arange(T)
+    pos = np.arange(T) if pos is None else pos
     q_out, kv_out = N_HEAD * HEAD_DIM * 2, N_HEAD_KV * HEAD_DIM
     if p + "attn_qkv.weight" in W:
         qkv = h @ get(W, p + "attn_qkv.weight").T
@@ -496,7 +513,7 @@ def attention(W, h, il):
     q = rope(rms(q, get(W, p + "attn_q_norm.weight")), pos)
     k = rope(rms(k.reshape(T, N_HEAD_KV, HEAD_DIM), get(W, p + "attn_k_norm.weight")), pos)
     v = v.reshape(T, N_HEAD_KV, HEAD_DIM)
-    mask = qsa_mask(W, h, il)
+    mask = qsa_mask(W, h, il, pos)
     out = np.zeros((T, N_HEAD, HEAD_DIM))
     for hh in range(N_HEAD):
         kv = hh // (N_HEAD // N_HEAD_KV)
@@ -529,14 +546,21 @@ def moe(W, h, il):
     return out + shared * sigm(h @ get(W, p + "ffn_gate_inp_shexp.weight"))[:, None]
 
 
-def forward(W, tokens, mult, streams=False):
+def forward(W, tokens, mult, streams=False, images=None):
+    """images: (rows, pos) for a prompt with images: an embedding row where an image's token is (None
+    elsewhere; tokens holds <|image_pad|> there, which the n-gram embedding reads) and the positions [T, 3]."""
     T = len(tokens)
-    res = np.repeat(get(W, "token_embd.weight")[tokens][:, None, :], HC, axis=1)
+    emb = get(W, "token_embd.weight")[tokens]
+    pos = None
+    if images:
+        rows, pos = images
+        emb = np.array([r if r is not None else e for r, e in zip(rows, emb)])
+    res = np.repeat(emb[:, None, :], HC, axis=1)
     for il in range(N_LAYER):
         if il == PLE_LAYER:
             res = ple(W, res, tokens, mult, il)
         h, inj = hc_mix(W, res, f"blk.{il}.hc_attn")
-        res = hc_combine(res, delta_net(W, h, il) if RECURRENT[il] else attention(W, h, il), inj)
+        res = hc_combine(res, delta_net(W, h, il) if RECURRENT[il] else attention(W, h, il, pos), inj)
         h, inj = hc_mix(W, res, f"blk.{il}.hc_ffn")
         res = hc_combine(res, moe(W, h, il), inj)
     if streams:
@@ -561,6 +585,230 @@ def mtp_logits(W, tokens, mult):
     return h @ get(W, "output.weight").T
 
 
+# ---------------------------------------------------------------- images: a tiny vision tower and where its tokens sit
+
+# Qwen 4's tower is Qwen3-VL's (llama.cpp's mmproj "qwen3vl_merger"); this one is small, with the same parts.
+# Its card kernels take heads of 72 (as the real one's) and widths that are multiples of 64 only, so the GPU
+# check has a tower of eight such heads.
+V_LAYERS, V_PATCH, V_SIDE, V_EPS = 2, 4, 4, 1e-6
+V_UNIT = 2 * V_PATCH   # the side of a token's square of pixels (2 x 2 patches merged)
+V_SIZES = {False: (32, 2, 48), True: (576, 8, 96)}   # card kernels -> (width, heads, feed-forward width)
+
+
+def make_vision(out_dim, card=False, seed=20261215):
+    """The tower's weights in the mmproj's layout and names, and its metadata."""
+    V_EMBD, V_HEADS, V_FF = V_SIZES[card]
+    rng = np.random.default_rng(seed)
+    V = {}
+
+    def t(name, shape, scale, kind=T_F16, base=0.0):
+        a = (base + scale * rng.standard_normal(shape)).astype(np.float32)
+        V[name] = (a.astype(np.float16).astype(np.float32) if kind == T_F16 else a, kind)
+
+    n, P = V_EMBD, V_PATCH
+    t("v.patch_embd.weight", (n, 3, P, P), 0.2)
+    t("v.patch_embd.weight.1", (n, 3, P, P), 0.2)
+    t("v.patch_embd.bias", (n,), 0.1, T_F32)
+    t("v.position_embd.weight", (V_SIDE * V_SIDE, n), 0.5)
+    for il in range(V_LAYERS):
+        p = f"v.blk.{il}."
+        for norm in ("ln1", "ln2"):
+            t(p + norm + ".weight", (n,), 0.1, T_F32, 1.0)
+            t(p + norm + ".bias", (n,), 0.1, T_F32)
+        t(p + "attn_qkv.weight", (3 * n, n), 1 / np.sqrt(n))
+        t(p + "attn_qkv.bias", (3 * n,), 0.1, T_F32)
+        t(p + "attn_out.weight", (n, n), 1 / np.sqrt(n))
+        t(p + "attn_out.bias", (n,), 0.1, T_F32)
+        t(p + "ffn_up.weight", (V_FF, n), 1 / np.sqrt(n))
+        t(p + "ffn_up.bias", (V_FF,), 0.1, T_F32)
+        t(p + "ffn_down.weight", (n, V_FF), 1 / np.sqrt(V_FF))
+        t(p + "ffn_down.bias", (n,), 0.1, T_F32)
+    t("v.post_ln.weight", (n,), 0.1, T_F32, 1.0)
+    t("v.post_ln.bias", (n,), 0.1, T_F32)
+    t("mm.0.weight", (4 * n, 4 * n), 1 / np.sqrt(4 * n))
+    t("mm.0.bias", (4 * n,), 0.1, T_F32)
+    t("mm.2.weight", (out_dim, 4 * n), 1 / np.sqrt(4 * n))
+    t("mm.2.bias", (out_dim,), 0.1, T_F32)
+    kv = [
+        ("general.architecture", STR, "clip"),
+        ("general.name", STR, "tiny-qwen4-vision-test"),
+        ("general.alignment", U32, 32),
+        ("clip.has_vision_encoder", BOOL, True),
+        ("clip.projector_type", STR, "qwen3vl_merger"),
+        ("clip.vision.embedding_length", U32, n),
+        ("clip.vision.attention.head_count", U32, V_HEADS),
+        ("clip.vision.feed_forward_length", U32, V_FF),
+        ("clip.vision.block_count", U32, V_LAYERS),
+        ("clip.vision.patch_size", U32, P),
+        ("clip.vision.spatial_merge_size", U32, 2),
+        ("clip.vision.projection_dim", U32, out_dim),
+        ("clip.vision.attention.layer_norm_epsilon", F32, V_EPS),
+        ("clip.vision.image_min_pixels", U32, V_UNIT * V_UNIT),   # small images stay as they are
+        ("clip.vision.image_mean", ARR, (F32, [0.5, 0.5, 0.5])),
+        ("clip.vision.image_std", ARR, (F32, [0.5, 0.5, 0.5])),
+    ]
+    return V, kv
+
+
+def layer_norm(x, w, b):
+    m = x.mean(-1, keepdims=True)
+    return (x - m) / np.sqrt(((x - m) ** 2).mean(-1, keepdims=True) + V_EPS) * w + b
+
+
+def vision_forward(V, img, heads=2):
+    """img [H, W, 3] uint8, of a size the tower takes as it is: its embeddings [gh * gw, out], row by row.
+    After Hugging Face transformers (Qwen2VLImageProcessor, Qwen3VLVisionModel), written from there."""
+    g = lambda name: get(V, name)
+    H, Wd = img.shape[:2]
+    n = V["v.post_ln.weight"][0].shape[0]
+    P, M, hd, V_HEADS = V_PATCH, 2, n // heads, heads
+    gh, gw = H // P, Wd // P   # in patches
+    # The processor: rescale and normalise, a still image is two frames, then cut as its reshape and transpose do.
+    x = ((img.astype(np.float64) / 255) - 0.5) / 0.5
+    frames = np.repeat(x.transpose(2, 0, 1)[None], 2, axis=0)   # [temporal 2, C, H, W]
+    p = frames.reshape(1, 2, 3, gh // M, M, P, gw // M, M, P).transpose(0, 3, 6, 4, 7, 2, 1, 5, 8).reshape(gh * gw, 3 * 2 * P * P)
+    # The patch embedding: a convolution over (C, T, P, P), its two temporal kernels stored apart.
+    conv = np.stack([g("v.patch_embd.weight"), g("v.patch_embd.weight.1")], axis=2)   # [n, C, T, P, P]
+    h = p @ conv.reshape(n, -1).T + g("v.patch_embd.bias")
+    # The learned positions, resampled (fast_pos_embed_interpolate), in the merged order.
+    hi, wi = np.linspace(0, V_SIDE - 1, gh), np.linspace(0, V_SIDE - 1, gw)
+    hf, wf = hi.astype(int), wi.astype(int)
+    hc_, wc = np.minimum(hf + 1, V_SIDE - 1), np.minimum(wf + 1, V_SIDE - 1)
+    dh, dw = hi - hf, wi - wf
+    table = g("v.position_embd.weight")
+    pe = sum(table[(a[:, None] * V_SIDE + b[None, :]).ravel()] * (wa[:, None] * wb[None, :]).ravel()[:, None]
+             for a, wa in ((hf, 1 - dh), (hc_, dh)) for b, wb in ((wf, 1 - dw), (wc, dw)))
+    h = h + pe.reshape(gh // M, M, gw // M, M, n).transpose(0, 2, 1, 3, 4).reshape(-1, n)
+    # 2-D rotary embedding (rot_pos_emb): the first quarter of a head's pairs turn by the row, the next by the column.
+    rows = np.arange(gh)[:, None].repeat(gw, 1).reshape(gh // M, M, gw // M, M).transpose(0, 2, 1, 3).ravel()
+    cols = np.arange(gw)[None, :].repeat(gh, 0).reshape(gh // M, M, gw // M, M).transpose(0, 2, 1, 3).ravel()
+    inv = 1.0 / 10000 ** (np.arange(0, hd // 2, 2) / (hd // 2))
+    ang = np.concatenate([rows[:, None] * inv, cols[:, None] * inv], axis=1)
+    ang = np.concatenate([ang, ang], axis=1)   # [patches, hd]
+    cos, sin = np.cos(ang)[:, None, :], np.sin(ang)[:, None, :]
+    rot = lambda q: q * cos + np.concatenate([-q[..., hd // 2:], q[..., : hd // 2]], axis=-1) * sin
+    gelu_tanh = lambda u: 0.5 * u * (1 + np.tanh(np.sqrt(2 / np.pi) * (u + 0.044715 * u ** 3)))
+    T = h.shape[0]
+    for il in range(V_LAYERS):
+        b = f"v.blk.{il}."
+        qkv = (layer_norm(h, g(b + "ln1.weight"), g(b + "ln1.bias")) @ g(b + "attn_qkv.weight").T + g(b + "attn_qkv.bias")).reshape(T, 3, V_HEADS, hd)
+        q, k, v = rot(qkv[:, 0]), rot(qkv[:, 1]), qkv[:, 2]
+        a = np.einsum("thd,shd->hts", q, k) / np.sqrt(hd)
+        a = np.exp(a - a.max(-1, keepdims=True))
+        o = np.einsum("hts,shd->thd", a / a.sum(-1, keepdims=True), v).reshape(T, n)
+        h = h + o @ g(b + "attn_out.weight").T + g(b + "attn_out.bias")
+        u = gelu_tanh(layer_norm(h, g(b + "ln2.weight"), g(b + "ln2.bias")) @ g(b + "ffn_up.weight").T + g(b + "ffn_up.bias"))
+        h = h + u @ g(b + "ffn_down.weight").T + g(b + "ffn_down.bias")
+    # The merger: a norm per patch, four patches side by side, two maps with the exact GELU between them.
+    m = layer_norm(h, g("v.post_ln.weight"), g("v.post_ln.bias")).reshape(-1, 4 * n) @ g("mm.0.weight").T + g("mm.0.bias")
+    m = 0.5 * m * (1 + np.vectorize(math.erf)(m / np.sqrt(2)))
+    return m @ g("mm.2.weight").T + g("mm.2.bias")
+
+
+def write_png(path, img):
+    """8-bit RGB, unfiltered."""
+    import zlib
+    H, Wd = img.shape[:2]
+    chunk = lambda kind, data: struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data) & 0xFFFFFFFF)
+    raw = b"".join(b"\0" + img[y].tobytes() for y in range(H))
+    with open(path, "wb") as f:
+        f.write(b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", Wd, H, 8, 2, 0, 0, 0)) + chunk(b"IDAT", zlib.compress(raw)) + chunk(b"IEND", b""))
+
+
+def with_images(ids, pad, grids, embeds):
+    """Each <|image_pad|> of ids becomes its image's tokens (as many as its grid has): the token
+    list (the pad again there, which the n-gram embedding reads), the embedding rows and the
+    positions of Hugging Face's get_rope_index. An image's tokens are at (start, start + row,
+    start + column); the text after it goes on at start + its larger side."""
+    tokens, rows, pos, nxt, k = [], [], [], 0, 0
+    for t in ids:
+        if t != pad:
+            tokens.append(t), rows.append(None), pos.append((nxt, nxt, nxt))
+            nxt += 1
+            continue
+        (gw, gh), e = grids[k], embeds[k]
+        k += 1
+        for r in range(gh):
+            for c in range(gw):
+                tokens.append(pad), rows.append(e[r * gw + c]), pos.append((nxt, nxt + r, nxt + c))
+        nxt += max(gw, gh)
+    return tokens, (rows, np.array(pos))
+
+
+IMAGES = {"wide": (16, 24), "tall": (32, 16)}   # (height, width) in pixels: 3 x 2 and 2 x 4 tokens
+BIG = {"big": (80, 96)}   # 12 x 10 tokens, 480 patches: the card's attention in several chunks of 64
+
+
+def make_images(work, seed=7, sizes=IMAGES):
+    rng = np.random.default_rng(seed)
+    out = {}
+    for name, (h, w) in sizes.items():
+        img = rng.integers(0, 256, (h, w, 3), dtype=np.uint8)
+        path = os.path.join(work, f"{name}.png")
+        write_png(path, img)
+        out[name] = (path, img)
+    return out
+
+
+def check_images(gfxi, work):
+    """The tower on the CPU against vision_forward, and the C++ reference's logits for a prompt with
+    two images against forward() with the positions of with_images."""
+    failed = 0
+    W, kv, mult = make_model(vision=True)
+    model = save(W, kv, os.path.join(work, "tiny-qwen4-vision.gguf"))
+    V, vkv = make_vision(N_EMBD)
+    mmproj = os.path.join(work, "tiny-mmproj.gguf")
+    write_gguf(mmproj, vkv, [(k, a, t) for k, (a, t) in V.items()])
+    imgs = make_images(work)
+    embeds, grids = [], []
+    for name, (path, img) in imgs.items():
+        out = os.path.join(work, f"{name}.embd")
+        subprocess.run([gfxi, "test-vision", mmproj, "--image", path, "--no-gpu", "--threads", "2", "--save", out], check=True, capture_output=True)
+        got, want = np.fromfile(out, dtype=np.float32).reshape(-1, N_EMBD), vision_forward(V, img)
+        err = np.abs(got - want).max() / np.abs(want).max()
+        ok = got.shape == want.shape and err < 1e-4
+        failed += not ok
+        print(f"{'ok  ' if ok else 'FAIL'} the vision tower, image {img.shape[1]} x {img.shape[0]}: {len(want)} tokens, relative error {err:.2e}")
+        embeds.append(want)
+        grids.append((img.shape[1] // V_UNIT, img.shape[0] // V_UNIT))
+    # The tower of the card's sizes, on an image of several attention chunks (the GPU check runs it on the device).
+    Vc, vkvc = make_vision(N_EMBD, card=True)
+    mmproj_card = os.path.join(work, "tiny-mmproj-card.gguf")
+    write_gguf(mmproj_card, vkvc, [(k, a, t) for k, (a, t) in Vc.items()])
+    path, img = make_images(work, sizes=BIG)["big"]
+    out = os.path.join(work, "big.embd")
+    subprocess.run([gfxi, "test-vision", mmproj_card, "--image", path, "--no-gpu", "--threads", "2", "--save", out], check=True, capture_output=True)
+    got, want = np.fromfile(out, dtype=np.float32).reshape(-1, N_EMBD), vision_forward(Vc, img, heads=V_SIZES[True][1])
+    err = np.abs(got - want).max() / np.abs(want).max()
+    ok = got.shape == want.shape and err < 1e-4
+    failed += not ok
+    print(f"{'ok  ' if ok else 'FAIL'} the vision tower with heads of 72, image {img.shape[1]} x {img.shape[0]}: {len(want)} tokens, relative error {err:.2e}")
+    text = "<|im_start|>user\nLook:<|vision_start|><|image_pad|><|vision_end|> and<|vision_start|><|image_pad|><|vision_end|>, then say.<|im_end|>"
+    path = os.path.join(work, "prompt.txt")
+    with open(path, "w") as f:
+        f.write(text)
+    ids = [int(x) for x in subprocess.run([gfxi, "tokenize", model, "@" + path], check=True, capture_output=True, text=True).stdout.split()]
+    pad = len(VOCAB) + VISION_SPECIALS.index("<|image_pad|>")
+    tokens, images = with_images(ids, pad, grids, embeds)
+    out = os.path.join(work, "logits.bin")
+    cmd = [gfxi, "run", model, "--device", "cpu", "-p", "@" + path, "-n", "1", "--temp", "0", "--logits", out, "--threads", "2", "--mmproj", mmproj]
+    for name in IMAGES:
+        cmd += ["--image", imgs[name][0]]
+    subprocess.run(cmd, check=True, capture_output=True)
+    got, want = np.fromfile(out, dtype=np.float32), forward(W, tokens, mult, images=images)[-1]
+    err = np.abs(got - want).max() / np.abs(want).max()
+    ok = err < 2e-4 and np.argmax(got) == np.argmax(want)
+    failed += not ok
+    print(f"{'ok  ' if ok else 'FAIL'} a prompt with two images: {len(tokens)} tokens, relative logit error {err:.2e}")
+    # Without the positions by row and column (every token one on): must be told apart.
+    flat = forward(W, tokens, mult, images=(images[0], np.repeat(np.arange(len(tokens))[:, None], 3, 1)))[-1]
+    apart = np.abs(flat - want).max() / np.abs(want).max()
+    ok = apart > 100 * max(err, 1e-6)
+    failed += not ok
+    print(f"{'ok  ' if ok else 'FAIL'} the same with positions one after another differs: by {apart:.2e}")
+    return failed
+
+
 # ---------------------------------------------------------------- the checks
 
 def gfxi_logits(gfxi, model, text, work):
@@ -583,8 +831,29 @@ def check_gpu(gfxi, work):
     Wm, kvm, _ = make_model(mtp=True)
     path_mtp = save(Wm, kvm, os.path.join(work, "tiny-qwen4-gpu-mtp.gguf"))
     text = "The quick brown fox jumps over the lazy dog; it then naps in the warm sun<|endoftext|>and wakes up."
+    # A prompt with two images (their embeddings from the tower's CPU reference, the same for both sides).
+    Wv, kvv, _ = make_model(vision=True)
+    path_v = save(Wv, kvv, os.path.join(work, "tiny-qwen4-gpu-vision.gguf"))
+    V, vkv = make_vision(N_EMBD)
+    mmproj = os.path.join(work, "tiny-mmproj-gpu.gguf")
+    write_gguf(mmproj, vkv, [(k, a, t) for k, (a, t) in V.items()])
+    imgs = make_images(work)
+    Vc, vkvc = make_vision(N_EMBD, card=True)
+    mmproj_card = os.path.join(work, "tiny-mmproj-card.gguf")
+    write_gguf(mmproj_card, vkvc, [(k, a, t) for k, (a, t) in Vc.items()])
+    big = make_images(work, sizes=BIG)["big"][0]
+    text_v = "Look:<|vision_start|><|image_pad|><|vision_end|> and<|vision_start|><|image_pad|><|vision_end|>; the quick brown fox jumps over the lazy dog."
+    with_imgs = ["--mmproj", mmproj] + [a for name in IMAGES for a in ("--image", imgs[name][0])]
     failed = 0
     runs = {
+        # the vision tower's kernels against its CPU reference, on an image of several of their tiles
+        "the vision tower on the device against its CPU reference": ["test-vision", mmproj_card, "--image", big, "--tol", "1e-3", "--threads", "4"],
+        # images: the rotary positions by row and column, the embedding rows in place of tokens, the n-gram id, and the
+        # attention blocks' keys turned to their first token's positions
+        "GPU engine against the reference, a prompt with images, in batches": ["compare", path_v, "-p", text_v, "-n", "4", "--tol", "1e-3", "--batch", "16", "--follow"] + with_imgs,
+        "GPU engine against the reference, a prompt with images, one token at a time": ["compare", path_v, "-p", text_v, "-n", "2", "--tol", "1e-3", "--batch", "1", "--follow"] + with_imgs,
+        # (2e-3: a text prompt of this length is at 9e-4 in one batch, as the matrix instructions round)
+        "GPU engine against the reference, a prompt with images, one large batch": ["compare", path_v, "-p", text_v, "-n", "4", "--tol", "2e-3", "--batch", "128", "--follow"] + with_imgs,
         # --follow: the reference takes the device's choices of experts and of attention blocks. The
         # random weights leave some of them near a tie (a block chosen by a margin of 2e-4), and
         # which way such a tie falls depends on the kernels' rounding.
@@ -718,6 +987,7 @@ def main():
         ok = err < 2e-4 and np.argmax(got) == np.argmax(want)
         failed += not ok
         print(f"{'ok  ' if ok else 'FAIL'} prediction block, {what}: {len(ids)} tokens, relative logit error {err:.2e}")
+    failed += check_images(gfxi, work)
     if gpu:
         failed += check_gpu(gfxi, work)
     print("all passed" if not failed else f"{failed} failed")
