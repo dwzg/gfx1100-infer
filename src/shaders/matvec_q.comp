@@ -325,7 +325,7 @@ uint g_base;                       // index of word 0 of the current super-block
 #define CODE_BIAS 127.0
 #elif defined(FMT_Q6_K)
 #define CODE_BIAS 32.0
-#elif defined(FMT_NVFP4)
+#elif defined(FMT_NVFP4) || defined(FMT_MXFP4)
 #define CODE_BIAS 12.0
 #elif defined(FMT_Q4_0)
 #define CODE_BIAS 8.0

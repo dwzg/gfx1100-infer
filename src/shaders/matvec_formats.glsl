@@ -344,6 +344,40 @@ void superblock(uint xb, uint p_lo, uint p_hi) {
         acc_end(g_tot, f, a); acc_bias(g_tot, f, sx + s);
     }
 }
+#elif defined(FMT_MXFP4)
+#define SB 64u
+#define NW 9u
+// words: 0 = the two blocks' E8M0 scales (byte 0, byte 1), 1..4 = nibbles of block 0, 5..8 = of
+// block 1 (as Q4_0: byte j holds weights j and j + 16). The codes are NVFP4's (e2m1x4).
+// 2^(e - 127), halved for the doubled codes; e = 0 and 1 are below the normal range.
+float e8m0_half(uint e) { return e < 2u ? uintBitsToFloat(0x00400000u >> (1u - e)) : uintBitsToFloat((e - 1u) << 23); }
+uint e2m1x4(uint x) {
+    const uint one = 0x01010101u;
+    uint b = x & one, e1 = (x >> 1) & one, ge2 = (x >> 2) & one, sg = (x >> 3) & one;
+    uint nz = (e1 | ge2) * 255u, t = 0x02020202u | b;
+    uint m = (t & nz) | (b & ~nz);
+    m += m & (ge2 * 255u);
+    m += m & ((e1 & ge2) * 255u);
+    return 0x0C0C0C0Cu + m - 2u * (m & (sg * 255u));
+}
+void superblock(uint xb, uint p_lo, uint p_hi) {
+    uint w0 = LW(0u), sx = xb >> 4;
+    for (uint blk = 0u; blk < 2u; blk++) {
+        float f = e8m0_half(BYTE(w0, blk));
+        ACC a = acc_begin(f, 0.0);
+#ifdef TOK16
+        uint v0 = LW(1u + 4u * blk), v1 = LW(2u + 4u * blk), v2 = LW(3u + 4u * blk), v3 = LW(4u + 4u * blk);
+        acc_dot16(a, e2m1x4(v0 & M4), e2m1x4(v1 & M4), e2m1x4(v2 & M4), e2m1x4(v3 & M4), xb + 32u * blk);
+        acc_dot16(a, e2m1x4((v0 >> 4) & M4), e2m1x4((v1 >> 4) & M4), e2m1x4((v2 >> 4) & M4), e2m1x4((v3 >> 4) & M4), xb + 32u * blk + 16u);
+#else
+        for (uint k = 0u; k < 4u; k++) {
+            uint v = LW(1u + 4u * blk + k), c = xb + 32u * blk + 4u * k;
+            acc_dot4(a, e2m1x4(v & M4), c); acc_dot4(a, e2m1x4((v >> 4) & M4), c + 16u);
+        }
+#endif
+        acc_end(g_tot, f, a); acc_bias32(g_tot, f, sx + 2u * blk);
+    }
+}
 #elif defined(FMT_IQ3_S) || defined(FMT_IQ3_XXS) || defined(FMT_IQ2_S) || defined(FMT_IQ2_XS) || defined(FMT_IQ2_XXS)
 // Codebook formats: an index selects a group of unsigned magnitudes from a table, with a separate
 // sign bit per weight.   weight = d * block_scale * (+-magnitude)

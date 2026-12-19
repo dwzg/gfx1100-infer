@@ -11,11 +11,11 @@ namespace gfx {
 
 namespace {
 const PackFormat k_formats[] = {
-    {T_Q4_K, "matvec_q4_k", 256, 36, 1, false},    {T_Q5_K, "matvec_q5_k", 256, 44, 1, false},      {T_Q6_K, "matvec_q6_k", 256, 53, 1, false},
-    {T_Q3_K, "matvec_q3_k", 256, 28, 1, false},    {T_IQ4_XS, "matvec_iq4_xs", 256, 34, 1, false},  {T_IQ4_NL, "matvec_iq4_nl", 64, 9, 2, false},
-    {T_Q4_0, "matvec_q4_0", 64, 9, 2, false},      {T_Q8_0, "matvec_q8_0", 64, 17, 2, false},       {T_NVFP4, "matvec_nvfp4", 64, 9, 1, false},
-    {T_IQ3_S, "matvec_iq3_s", 256, 28, 1, true},   {T_IQ3_XXS, "matvec_iq3_xxs", 256, 25, 1, true}, {T_IQ2_S, "matvec_iq2_s", 256, 21, 1, true},
-    {T_IQ2_XS, "matvec_iq2_xs", 256, 19, 1, true}, {T_IQ2_XXS, "matvec_iq2_xxs", 256, 17, 1, true},
+    {T_Q4_K, "matvec_q4_k", 256, 36, 1, false},  {T_Q5_K, "matvec_q5_k", 256, 44, 1, false},     {T_Q6_K, "matvec_q6_k", 256, 53, 1, false},
+    {T_Q3_K, "matvec_q3_k", 256, 28, 1, false},  {T_IQ4_XS, "matvec_iq4_xs", 256, 34, 1, false}, {T_IQ4_NL, "matvec_iq4_nl", 64, 9, 2, false},
+    {T_Q4_0, "matvec_q4_0", 64, 9, 2, false},    {T_Q8_0, "matvec_q8_0", 64, 17, 2, false},      {T_NVFP4, "matvec_nvfp4", 64, 9, 1, false},
+    {T_MXFP4, "matvec_mxfp4", 64, 9, 2, false},  {T_IQ3_S, "matvec_iq3_s", 256, 28, 1, true},    {T_IQ3_XXS, "matvec_iq3_xxs", 256, 25, 1, true},
+    {T_IQ2_S, "matvec_iq2_s", 256, 21, 1, true}, {T_IQ2_XS, "matvec_iq2_xs", 256, 19, 1, true},  {T_IQ2_XXS, "matvec_iq2_xxs", 256, 17, 1, true},
 };
 
 // Half-precision matrices as a format of this family: 64 columns per super-block, two weights to a
@@ -56,6 +56,12 @@ void pack_superblock(const PackFormat &f, const uint8_t *b, uint32_t *w) {
             w[0] = (uint32_t)d0 | ((uint32_t)d1 << 16);
             memcpy(w + 1, b + 2, 16);
             memcpy(w + 5, b + 20, 16);
+            break;
+        }
+        case T_MXFP4: {  // two blocks of (e, qs[16]) -> e0 | e1<<8, qs0[16], qs1[16]
+            w[0] = (uint32_t)b[0] | ((uint32_t)b[17] << 8);
+            memcpy(w + 1, b + 1, 16);
+            memcpy(w + 5, b + 18, 16);
             break;
         }
         case T_IQ3_S: {  // d | qs[64] | qh[8] | signs[32] | scales[4]  ->  d, scales, qh[2 words], qs[16 words], signs[8 words]
