@@ -114,6 +114,42 @@ GpuModel::Matrix GpuModel::load_matrix(const TensorInfo *w, const TensorInfo *bi
     return m;
 }
 
+void GpuModel::plan_expert_offload(uint64_t experts, uint64_t other) {
+    exp_total_ = experts;
+    exp_seen_ = exp_host_done_ = exp_host_total_ = 0;
+    if (!experts) return;
+    const char *e = env(Env::EXPERTS_HOST);
+    if (e && *e) {   // testing aid: "all", or a fraction of the experts' bytes
+        const double f = strcmp(e, "all") == 0 ? 1.0 : std::clamp(atof(e), 0.0, 1.0);
+        exp_host_total_ = (uint64_t)(f * (double)experts);
+    } else {
+        const uint64_t freeb = dev_.vram_free(), need = experts + other + k_offload_margin;
+        if (need > freeb) exp_host_total_ = std::min(experts, need - freeb);
+    }
+    if (exp_host_total_ && !dev_.caps().sparse_align)
+        throw std::runtime_error("the weights do not fit on the card, and this device cannot put part of a buffer in system memory (no sparse binding)");
+}
+
+// A layer's experts: the share of exp_host_total_ that falls on its bytes at the end of the buffer,
+// in system memory, rounded to the sparse binding's granularity.
+Buffer GpuModel::alloc_experts(uint64_t bytes) {
+    if (!exp_host_total_) {
+        Buffer b = dev_.alloc(bytes);
+        weight_bytes_ += b.size;
+        return b;
+    }
+    const uint64_t al = dev_.caps().sparse_align, size = (bytes + al - 1) / al * al;
+    exp_seen_ += bytes;
+    const uint64_t due = (uint64_t)((double)exp_host_total_ * std::min(1.0, (double)exp_seen_ / (double)exp_total_));
+    uint64_t host = due > exp_host_done_ ? (due - exp_host_done_ + al - 1) / al * al : 0;
+    host = std::min(host, size);
+    exp_host_done_ += host;
+    Buffer b = dev_.alloc_split(size, host ? std::vector<std::pair<uint64_t, uint64_t>>{{size - host, host}} : std::vector<std::pair<uint64_t, uint64_t>>{});
+    weight_bytes_ += size - host;
+    b.size = bytes;
+    return b;
+}
+
 GpuModel::Vec GpuModel::scratch_vec(uint64_t n) {
     Vec v{scratch(n), scratch((n + 15) / 16), Buffer{}, 0};
     if (wmma_) {

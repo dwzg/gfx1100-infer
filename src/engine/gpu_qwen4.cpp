@@ -372,7 +372,7 @@ GpuModel::GpuModel(Device &dev, const GGUF &g, const Qwen4Desc &desc, int n_ctx,
         const uint32_t stride = (n_out + 63) / 64 * 64;
         const uint64_t words = (uint64_t)(n_in / fmt->sb_cols) * fmt->sb_words * stride;
         if (words * 4 * ne > dev_.caps().max_storage_range) throw std::runtime_error("tensor " + a->name + " is too large for one buffer on this device");
-        Buffer buf = dev_.alloc(words * 4 * ne);
+        Buffer buf = alloc_experts(words * 4 * ne);
         uint32_t *stg = (uint32_t *)dev_.stage(words * 4 * ne), sum = 0;
         const TypeInfo *ti = type_info(a->type);
         const uint64_t row_bytes = (uint64_t)n_in / ti->block_elems * ti->block_bytes;
@@ -392,7 +392,6 @@ GpuModel::GpuModel(Device &dev, const GGUF &g, const Qwen4Desc &desc, int n_ctx,
             } else sum += pack_rows(*fmt, a->data, n_in, (uint64_t)e * n_out, n_out, stride, dst);
         }
         dev_.upload_staged(buf, words * 4 * ne, sum);
-        weight_bytes_ += buf.size;
         return buf;
     };
     // A feed-forward of gate, up and down matrices into the shared layer, as the other
@@ -514,6 +513,12 @@ GpuModel::GpuModel(Device &dev, const GGUF &g, const Qwen4Desc &desc, int n_ctx,
             }
         } else load_swiglu(l, ld.ffn_gate, ld.ffn_up, ld.ffn_down);
     };
+    if (env(Env::EXPERTS_HOST)) {   // Qwen 4 fits on 24 GB: in system memory only when asked (testing the offload)
+        uint64_t experts = 0;
+        for (const Qwen4Layer &ld : D.layers)
+            for (const TensorInfo *t : {ld.gate_exps, ld.up_exps, ld.gate_up_exps, ld.down_exps}) experts += planned(t, nullptr);
+        plan_expert_offload(experts, 0);
+    }
     for (int il = 0; il < D.n_layer; il++) load_layer(il);
     q.head = load_mixer(D.head_mix, false);
     output_ = load_matrix(D.output);

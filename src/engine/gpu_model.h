@@ -155,6 +155,7 @@ class GpuModel {
     // (the block is 0.55 GiB and one more cache; it makes generation a third faster).
     enum { k_mtp_off = 0, k_mtp_on = 1, k_mtp_auto = 2 };
     static constexpr int k_mtp_min_ctx = 40960;
+    static constexpr uint64_t k_offload_margin = 512ull << 20;   // left free on the card when experts go to system memory
     // What k_mtp_auto decided, as a line for the user; empty when it was not asked or the file has no block.
     std::string draft_note() const;
     // Qwen 4: the bytes of the weights on the card, the trunk's or (block) what the prediction block adds.
@@ -179,7 +180,8 @@ class GpuModel {
     std::vector<int32_t> saved_tokens(const std::string &path) const;
     const std::vector<float> &logits();
 
-    uint64_t weight_bytes() const { return weight_bytes_; }
+    uint64_t weight_bytes() const { return weight_bytes_; }   // on the card
+    uint64_t expert_host_bytes() const { return exp_host_done_; }   // experts in system memory (see alloc_experts)
     uint64_t state_bytes() const { return state_bytes_; }
     size_t dispatches_per_token() const;
     size_t barriers_per_token() const;
@@ -486,6 +488,16 @@ class GpuModel {
     std::vector<float> logits_;
     uint64_t weight_bytes_ = 0, state_bytes_ = 0;
     uint64_t cache_bytes_ = 0;   // the paged caches, all layers
+    // Experts in system memory, for a model whose weights do not fit on the card. Every layer's
+    // expert buffer keeps its first experts on the card and the rest in system memory (one buffer,
+    // sparse binding), in proportion to its size, so that the kernels stay as they are and read
+    // what is in system memory over the bus when a token picks such an expert.
+    uint64_t exp_total_ = 0, exp_seen_ = 0;   // bytes of all expert buffers, and of those allocated so far
+    uint64_t exp_host_total_ = 0, exp_host_done_ = 0;   // of them to put, and put, in system memory
+    // Sets exp_host_total_ before the experts are loaded: `experts` is their size, `other` what
+    // else must be on the card (the rest of the weights, the context, the reserve).
+    void plan_expert_offload(uint64_t experts, uint64_t other);
+    Buffer alloc_experts(uint64_t bytes);
 };
 
 }   // namespace gfx

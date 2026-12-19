@@ -55,6 +55,7 @@ namespace gfx {
     X(NO_ZERO_AHEAD,     "fallback", "batches on the matrix instructions: the value rows from a batch's end to the next multiple of 16 positions are left as they are, not written as zeros") \
     X(TIER_NO_RETURN,    "fallback", "a context partly in system memory: a conversation that is returned to keeps its pages where they are") \
     X(NO_TIER,           "fallback", "a context that does not fit on the card is an error, not put partly in system memory") \
+    X(EXPERTS_HOST,      "testing",  "experts in system memory even where they fit: \"all\", or the fraction of their bytes (the rest of each layer's stay on the card)") \
     X(NO_VERIFY,         "testing",  "skip the check of uploaded weights and of the matrix-instruction kernels at start-up") \
     X(INK_NO_XW,         "fallback", "Inkling: expert products on the portable tile kernels") \
     X(INK_XW_MIN,        "tuning",   "Inkling, Qwen 4: tiles of 16 pairs from which an expert takes the matrix instructions (default 2, Qwen 4: 1)") \
