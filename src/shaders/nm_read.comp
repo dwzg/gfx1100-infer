@@ -1,0 +1,74 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_clustered : require
+// Mistral 5 Nano: a sublayer's input from the residual streams (NemoRef::read): their sum
+// weighted by w, RMS-normalised and times the norm's weights, with its 16-element block sums.
+// One workgroup per token; a lane takes every 256th element, so 16 neighbouring lanes hold a
+// block and add it up together. Also LAYER (nm_layernorm): a layer norm with a bias of one
+// vector instead (the indexer's query input).
+#include "common.glsl"
+layout(local_size_x = 256) in;
+layout(binding = 0) readonly buffer BR { float res[]; };   // [token][streams][n], LAYER: [token][n]
+layout(binding = 1) readonly buffer BW { float w[]; };     // [streams], LAYER: the bias [n]
+layout(binding = 2) readonly buffer BG { float g[]; };     // the norm's weights [n]
+layout(binding = 3) writeonly buffer BV { float v[]; };    // [token][n]
+layout(binding = 4) writeonly buffer BS { float s[]; };    // [token][n / 16]
+layout(push_constant) uniform PC { uint n; uint hc; float eps; } pc;
+shared float red[16];
+#define MAXE 16u   // elements per lane: n up to 4,096
+float total(float x) {
+    float t = subgroupAdd(x);
+    if (gl_SubgroupInvocationID == 0u) red[gl_SubgroupID] = t;
+    barrier();
+    float r = 0.0;
+    for (uint i = 0u; i < gl_NumSubgroups; i++) r += red[i];
+    barrier();
+    return r;
+}
+void main() {
+    uint t = gl_WorkGroupID.x, lid = gl_LocalInvocationID.x, n = pc.n;
+    float x[MAXE];
+    float ss = 0.0, sm = 0.0;
+    for (uint k = 0u; k < MAXE; k++) {
+        uint i = lid + 256u * k;
+        float a = 0.0;
+        if (i < n) {
+#ifdef LAYER
+            a = res[t * n + i];
+#else
+            for (uint st = 0u; st < pc.hc; st++) a += w[st] * res[(t * pc.hc + st) * n + i];
+#endif
+        }
+        x[k] = a;
+        ss += a * a;
+        sm += a;
+    }
+#ifdef LAYER
+    float mean = total(sm) / float(n);
+    ss = 0.0;
+    for (uint k = 0u; k < MAXE; k++) {
+        uint i = lid + 256u * k;
+        float d = i < n ? x[k] - mean : 0.0;
+        ss += d * d;
+    }
+    float scale = inversesqrt(total(ss) / float(n) + pc.eps);
+#else
+    float mean = 0.0, scale = inversesqrt(total(ss) / float(n) + pc.eps);
+#endif
+    for (uint k = 0u; k < MAXE; k++) {
+        uint i = lid + 256u * k;
+        float y = 0.0;
+        if (i < n) {
+#ifdef LAYER
+            y = (x[k] - mean) * scale * g[i] + w[i];
+#else
+            y = x[k] * scale * g[i];
+#endif
+            v[t * n + i] = y;
+        }
+        float bs = subgroupClusteredAdd(y, 16u);
+        if (i < n && (i & 15u) == 0u) s[t * (n / 16u) + (i >> 4)] = bs;
+    }
+}

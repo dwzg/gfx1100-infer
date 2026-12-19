@@ -27,6 +27,7 @@ namespace gfx {
     X(NO_SEG,            "fallback", "matrix products not split into column segments") \
     X(SEG_TARGET,        "tuning",   "workgroups a single-token product is split for (default 320; three times that for table formats)") \
     X(SEG_Q8,            "tuning",   "the same for Q8_0 matrices alone") \
+    X(NM_TOP_K,          "testing",  "Mistral 5 Nano: the indexer's budget of positions instead of the file's (2,048), for the sparse attention on short texts") \
     X(Q4_GATHER_SEGS,    "tuning",   "Qwen 4: the most segments a query's list of positions is cut into for the value sums (40; 32 is what it was)") \
     X(Q4_SCORE_PARTS,    "tuning",   "Qwen 4: the segments of a head's dimensions a single token's attention scores are computed in (4; 1: whole)") \
     X(Q4_QSPLIT,         "tuning",   "Qwen 4: the percent of a single token's attention query product recorded beside the indexer's query rotation (55)") \

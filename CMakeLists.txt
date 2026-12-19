@@ -33,6 +33,7 @@ add_library(gfxcore STATIC
   src/core/model.cpp
   src/core/quant.cpp
   src/core/qwen4.cpp
+  src/core/nemochonk.cpp
   src/core/ref.cpp
   src/core/regex.cpp
   src/core/safetensors.cpp
@@ -140,6 +141,18 @@ gfx_shader(q4_combine q4_combine.comp)
 gfx_shader(q4_resnorm q4_resnorm.comp)
 gfx_shader(q4_resnorm4 q4_resnorm.comp EL4)
 gfx_shader(q4_route q4_route.comp)
+gfx_shader(nm_read nm_read.comp)
+gfx_shader(nm_layernorm nm_read.comp LAYER)
+gfx_shader(nm_write nm_write.comp)
+gfx_shader(gdp_step gdp_step.comp)
+gfx_shader(gdp_norm gdp_norm.comp)
+gfx_shader(nm_idx_key nm_idx_key.comp)
+gfx_shader(nm_idx_w nm_idx_w.comp)
+gfx_shader(nm_idx_score nm_idx_score.comp)
+gfx_shader(nm_route nm_route.comp)
+gfx_shader(nm_route_pick nm_route_pick.comp)
+gfx_shader(nm_act nm_act.comp)
+gfx_shader(nm_moe_sum nm_moe_sum.comp)
 gfx_shader(q4_route_pick q4_route_pick.comp)
 gfx_shader(q4_route_pick8 q4_route_pick.comp TOP8)
 gfx_shader(q4_ple_gate q4_ple_gate.comp)
@@ -284,7 +297,7 @@ gfx_shaders_finish()
 
 add_library(gfxgpu STATIC
   src/engine/gpu_model.cpp src/engine/gpu_cache.cpp src/engine/gpu_weights.cpp src/engine/gpu_matmul.cpp
-  src/engine/gpu_program.cpp src/engine/gpu_inkling.cpp src/engine/gpu_qwen4.cpp src/engine/gpu_vision.cpp
+  src/engine/gpu_program.cpp src/engine/gpu_inkling.cpp src/engine/gpu_qwen4.cpp src/engine/gpu_nemochonk.cpp src/engine/gpu_vision.cpp
   src/engine/context.cpp src/engine/pack.cpp
   src/vk/vk.cpp
   src/vk/shaders.cpp)

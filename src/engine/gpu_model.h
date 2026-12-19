@@ -12,6 +12,7 @@
 #include "core/env.h"
 #include "core/inkling.h"
 #include "core/model.h"
+#include "core/nemochonk.h"
 #include "core/qwen4.h"
 #include "core/sampler.h"
 #include "core/vision.h"
@@ -40,6 +41,14 @@ class GpuModel {
     GpuModel(Device &dev, const GGUF &g, const Qwen4Desc &desc, int n_ctx, bool kv8 = false, uint64_t reserve_bytes = 256ull << 20, int batch = k_default_batch,
              bool allow_wmma = true, int mtp = k_mtp_off);
     static uint64_t bytes_per_token(const Qwen4Desc &d, bool kv8);
+    // Mistral 5 Nano (gpu_nemochonk.cpp): its experts in system memory as far as the card has no
+    // room for them; a context that would fill the card is k_nm_ctx tokens instead, or as much as
+    // fits beside all the experts if that is more.
+    GpuModel(Device &dev, const GGUF &g, const NemoDesc &desc, int n_ctx, bool kv8 = false, uint64_t reserve_bytes = 256ull << 20, int batch = k_default_batch,
+             bool allow_wmma = true);
+    static constexpr int k_nm_ctx = 32768;
+    // Where its experts went, as a line for the user; empty when they are all on the card.
+    std::string nm_note() const;
     // The experts the last token used, per cache slot (Inkling; for tests).
     std::vector<std::vector<int>> last_experts();
     // Inkling and Qwen 4, for tests: keep the experts every token of a batch is given in every
@@ -312,6 +321,8 @@ class GpuModel {
     std::shared_ptr<Ink> ink_;
     struct Q4;   // everything specific to Qwen 4 models (gpu_qwen4.cpp)
     std::shared_ptr<Q4> q4_;
+    struct Nm;   // everything specific to Mistral 5 Nano (gpu_nemochonk.cpp)
+    std::shared_ptr<Nm> nm_;
     struct Q4Mix;
     bool dn_sigmoid_ = false;   // the delta-net read-out's gate is a sigmoid (Qwen 4), not SiLU
     Buffer mask_sel_;   // the sparse attention's choice of blocks, per query (q4_idx_select.comp)
@@ -355,6 +366,12 @@ class GpuModel {
     void record_output(Pass &pass, bool no_logits);
     void record_inkling(Program &p, uint32_t N, bool all_logits, uint32_t attn_subs);
     void record_qwen4(Program &p, uint32_t N, bool all_logits, uint32_t attn_subs, bool no_logits, bool dense, bool wide, int far);
+    void record_nemo(Program &p, uint32_t N, bool all_logits, uint32_t attn_subs, bool no_logits, bool dense, int far);
+    void nm_layer(Pass &pass, int il);
+    void nm_trace_experts(bool on);
+    std::vector<std::vector<int>> nm_experts_of(int token);
+    bool nm_dense(uint32_t pos0, int n) const;   // whether no query of a Mistral 5 Nano batch sees more positions than the indexer's budget
+    int nm_far(uint32_t pos0, int n) const;   // as q4_far, for its positions
     // One layer of a Qwen 4 pass on the streams `res` (il = n_layer: the prediction block's).
     void q4_layer(Pass &pass, int il, const Buffer &res, bool &normed, const Q4Mix *after);
     void run_draft(int32_t next, int which);

@@ -1,0 +1,23 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+// Mistral 5 Nano: a sublayer's output into the residual streams (NemoRef::write): stream s
+// becomes sum_k mix[s][k] stream k plus the update times w[s]; the update is u, or u + u2 (flags
+// bit 0: the shared expert's and the routed experts' outputs of an expert block). A lane per element.
+#include "common.glsl"
+layout(local_size_x = 64) in;
+layout(binding = 0) buffer BR { float res[]; };            // [token][streams][n]
+layout(binding = 1) readonly buffer BU { float u[]; };     // [token][n]
+layout(binding = 2) readonly buffer BU2 { float u2[]; };
+layout(binding = 3) readonly buffer BM { float mix[]; };   // [streams][streams]
+layout(binding = 4) readonly buffer BW { float w[]; };     // [streams]
+layout(push_constant) uniform PC { uint n; uint total; uint flags; } pc;
+void main() {
+    uint e = gl_GlobalInvocationID.x;
+    if (e >= pc.total) return;
+    uint t = e / pc.n, i = e % pc.n, b = t * 3u * pc.n + i;
+    float up = u[e];
+    if ((pc.flags & 1u) != 0u) up += u2[e];
+    float x0 = res[b], x1 = res[b + pc.n], x2 = res[b + 2u * pc.n];
+    for (uint s = 0u; s < 3u; s++)
+        res[b + s * pc.n] = mix[3u * s] * x0 + mix[3u * s + 1u] * x1 + mix[3u * s + 2u] * x2 + w[s] * up;
+}

@@ -303,7 +303,7 @@ void GpuModel::finish_init() {
         snap_load_->finish();
     }
     reset();
-    program(1, false, 0, false, q4_ && q4_dense(0, 1));
+    program(1, false, 0, false, (q4_ && q4_dense(0, 1)) || (nm_ && nm_dense(0, 1)));
 }
 
 Buffer GpuModel::scratch(uint64_t n_floats) {
@@ -321,7 +321,11 @@ void GpuModel::eval_batch(const int32_t *tokens, int n, bool all_logits, bool no
         fprintf(stderr, "[batch of %d at position %u]\n", n, pos0);
         fflush(stderr);
     }
-    program(n, all_logits, attn_subs, no_logits, q4_ && q4_dense(pos0, n), q4_ && q4_wide(pos0, n), q4_ ? q4_far(pos0, n) : 0).run();
+    program(n, all_logits, attn_subs, no_logits, (q4_ && q4_dense(pos0, n)) || (nm_ && nm_dense(pos0, n)), q4_ && q4_wide(pos0, n),
+            q4_   ? q4_far(pos0, n)
+            : nm_ ? nm_far(pos0, n)
+                  : 0)
+        .run();
     Seq &s = seqs_[active_];
     if (!batch_pos_.empty()) {
         if (s.rpos.empty())
@@ -429,6 +433,9 @@ int GpuModel::batch_limit(int n_past) const {
                              : q4_ ? 0.6e-3 + (n_past + batch_) * 40e-9
                                    : 1.5e-3 + (n_past + batch_) * (attn_wmma_ ? 25e-9 : per_pos / 400e9);
     int limit = (int)std::min<double>(batch_, 0.6 / per_token), n = 1;
+    // Mistral 5 Nano: a layer per submission, and a token's ten experts read pair by pair, from
+    // system memory 1.3 ms a layer (see gpu_nemochonk.cpp): 64 tokens are 0.1 s.
+    if (nm_) limit = std::min(batch_, 64);
     if ((ink_ || q4_) && 4 * 0.6 / per_token > 128) limit = (int)std::min<double>(batch_, 4 * 0.6 / per_token);
     while (2 * n <= limit) n *= 2;      // few distinct sizes: each has its own recorded program
     return limit >= batch_ ? batch_ : n;
@@ -459,7 +466,10 @@ Program &GpuModel::guess_replay(int kept) {
 // (Qwen 4: its n-gram history is state like the linear attention's and is put back with it. The
 // sparse attention's caches need nothing: a raw key is written again with its position, and a
 // block's key by the token that completes the block, before any query reads either.)
-int GpuModel::guess_max() const { return std::min<int>({k_guess_max, batch_cap_, ink_ ? k_guess_max : (int)wmma_min_ - 1}); }
+int GpuModel::guess_max() const {
+    if (nm_) return 1;   // (no replay of the delta product's state yet)
+    return std::min<int>({k_guess_max, batch_cap_, ink_ ? k_guess_max : (int)wmma_min_ - 1});
+}
 
 // The logits' way to the host in parts (see the header). The card's three steps after the output
 // projection: the largest of every block of 64 logits, the k blocks with the largest of those,

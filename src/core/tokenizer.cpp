@@ -47,6 +47,13 @@ static const std::vector<PreRule> &pre_rules() {
     static std::string gpt4o = std::string("[^\\r\\n\\p{L}\\p{N}]?[\\p{Lu}\\p{Lt}\\p{Lm}\\p{Lo}\\p{M}]*[\\p{Ll}\\p{Lm}\\p{Lo}\\p{M}]+") + contractions +
                                "?|[^\\r\\n\\p{L}\\p{N}]?[\\p{Lu}\\p{Lt}\\p{Lm}\\p{Lo}\\p{M}]+[\\p{Ll}\\p{Lm}\\p{Lo}\\p{M}]*" + contractions +
                                "?|\\p{N}{1,3}| ?[\\p{P}\\p{S}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+";
+    // Mistral's Tekken (tokenizer v15, "tekken-num3"): GPT-4o's words without the contractions, a
+    // slash allowed after punctuation, and digits in groups of three counted from the right.
+    static std::string tekken_words = "[^\\r\\n\\p{L}\\p{N}]?[\\p{Lu}\\p{Lt}\\p{Lm}\\p{Lo}\\p{M}]*[\\p{Ll}\\p{Lm}\\p{Lo}\\p{M}]+|[^\\r\\n\\p{L}\\p{N}]?[\\p{Lu}"
+                                      "\\p{Lt}\\p{Lm}\\p{Lo}\\p{M}]+[\\p{Ll}\\p{Lm}\\p{Lo}\\p{M}]*";
+    static std::string tekken_tail = "| ?[^\\s\\p{L}\\p{N}]+[\\r\\n/]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+";
+    static std::string tekken = tekken_words + "|\\p{N}" + tekken_tail;
+    static std::string tekken_num3 = tekken_words + "|\\p{N}{1,3}(?=(?:\\p{N}{3})*(?!\\p{N}))|\\p{N}{1,2}" + tekken_tail;
     static const char *gpt2 = "'s|'t|'re|'ve|'m|'ll|'d| ?\\p{L}+| ?\\p{N}+| ?[^\\s\\p{L}\\p{N}]+|\\s+(?!\\S)";
     // Qwen 4 splits text as Qwen 3.5 does, and takes a piece whole when the vocabulary has it.
     static const std::vector<PreRule> rules = {
@@ -59,6 +66,8 @@ static const std::vector<PreRule> &pre_rules() {
         {"llama-v3", true, {llama3.c_str()}},
         {"inkling2", true, {gpt4o.c_str()}},
         {"gpt-4o", false, {gpt4o.c_str()}},
+        {"tekken", true, {tekken.c_str()}},
+        {"tekken-num3", true, {tekken_num3.c_str()}},
         {"smollm", false, {"\\p{N}", gpt2}},
         {"gpt-2", false, {gpt2}},
     };

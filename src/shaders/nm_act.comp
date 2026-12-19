@@ -1,0 +1,24 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_clustered : require
+// Mistral 5 Nano's activation, relu(c * tanh(x / c)) squared, for the dense feed-forwards, the
+// shared expert and the routed ones; with the 16-element block sums of the result. A lane per
+// element: 16 neighbouring lanes are a block.
+#include "common.glsl"
+layout(local_size_x = 64) in;
+layout(binding = 0) readonly buffer BX { float x[]; };
+layout(binding = 1) writeonly buffer BV { float v[]; };
+layout(binding = 2) writeonly buffer BS { float s[]; };
+layout(push_constant) uniform PC { uint total; float c; } pc;
+void main() {
+    uint e = gl_GlobalInvocationID.x;
+    float y = 0.0;
+    if (e < pc.total) {
+        float r = max(pc.c * tanh(x[e] / pc.c), 0.0);
+        y = r * r;
+        v[e] = y;
+    }
+    float bs = subgroupClusteredAdd(y, 16u);
+    if (e < pc.total && (e & 15u) == 0u) s[e >> 4] = bs;
+}

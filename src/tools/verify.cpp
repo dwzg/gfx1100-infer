@@ -23,6 +23,7 @@
 #include "core/model.h"
 #include "core/quant.h"
 #include "core/threads.h"
+#include "core/nemochonk.h"
 #include "core/qwen4.h"
 #include "core/ref.h"
 #include "core/sampler.h"
@@ -243,13 +244,18 @@ int cmd_compare(int argc, char **argv) {
         return ok ? 0 : 1;
     }
     // Qwen 4 has a CPU reference of its own (and no skip_to: its n-gram embedding needs the tokens).
-    const bool qwen4 = is_qwen4(g);
+    const bool qwen4 = is_qwen4(g), nemo = is_nemochonk(g);
     if (qwen4 && (skip > 0 || fp16)) throw std::runtime_error("--skip and --fp16 are not available for Qwen 4");
+    if (nemo && (skip > 0 || fp16 || guess || !mmproj.empty())) throw std::runtime_error("Mistral 5 Nano: none of --skip, --fp16, --guess, --mmproj yet");
     ModelDesc desc;
     Qwen4Desc qdesc;
+    NemoDesc ndesc;
     if (qwen4) {
         qdesc = describe_qwen4(g);
         desc.name = qdesc.name;
+    } else if (nemo) {
+        ndesc = describe_nemochonk(g);
+        desc.name = ndesc.name;
     } else desc = describe_model(g);
     Tokenizer tok(g);
     if (!images.empty() && (!qwen4 || mmproj.empty())) throw std::runtime_error("--image needs a Qwen 4 model and --mmproj");
@@ -272,18 +278,21 @@ int cmd_compare(int argc, char **argv) {
     if (limit > 0 && ids.size() > (size_t)limit) ids.resize(limit);
     int n_ctx = std::max(ctx, skip + (int)ids.size() + n_extra + 1);
     Device dev(device);
-    std::unique_ptr<GpuModel> gpu_ptr = qwen4 ? std::make_unique<GpuModel>(dev, g, qdesc, n_ctx, kv8, 256ull << 20, batch)
-                                              : std::make_unique<GpuModel>(dev, g, desc, n_ctx, fp16, kv8, 256ull << 20, batch);
+    std::unique_ptr<GpuModel> gpu_ptr = qwen4  ? std::make_unique<GpuModel>(dev, g, qdesc, n_ctx, kv8, 256ull << 20, batch)
+                                        : nemo ? std::make_unique<GpuModel>(dev, g, ndesc, n_ctx, kv8, 256ull << 20, batch)
+                                               : std::make_unique<GpuModel>(dev, g, desc, n_ctx, fp16, kv8, 256ull << 20, batch);
     GpuModel &gpu = *gpu_ptr;
     printf("weights on device: %.3f GiB\n", gpu.weight_bytes() / 1073741824.0);
     if (!gpu.wmma_report().empty()) printf("matrix-instruction kernels verified for: %s\n", gpu.wmma_report().c_str());
     std::unique_ptr<RefModel> ref;
     std::unique_ptr<Qwen4Ref> qref;
+    std::unique_ptr<NemoRef> nref;
     if (qwen4) qref = std::make_unique<Qwen4Ref>(g, qdesc, n_ctx, (int)std::thread::hardware_concurrency());
+    if (nemo) nref = std::make_unique<NemoRef>(g, ndesc, n_ctx, (int)std::thread::hardware_concurrency());
     if (vis) {
         qref->set_media(vis->store.get());
         gpu.set_media(vis->store.get());
-    } else ref = std::make_unique<RefModel>(g, desc, n_ctx, (int)std::thread::hardware_concurrency());
+    } else if (!nemo) ref = std::make_unique<RefModel>(g, desc, n_ctx, (int)std::thread::hardware_concurrency());
     if (skip > 0) {
         gpu.skip_to(skip);
         ref->skip_to(skip);
@@ -293,7 +302,7 @@ int cmd_compare(int argc, char **argv) {
     double worst = 0;
     int mismatches = 0, steps = 0;
     auto step = [&](const int32_t *t, int n) -> int32_t {
-        const std::vector<float> &lr = qwen4 ? qref->eval(t, n) : ref->eval(t, n), &lg = gpu.eval(t, n);
+        const std::vector<float> &lr = qwen4 ? qref->eval(t, n) : nemo ? nref->eval(t, n) : ref->eval(t, n), &lg = gpu.eval(t, n);
         double num = 0, den = 0, maxd = 0;
         for (size_t i = 0; i < lr.size(); i++) {
             double d = (double)lg[i] - lr[i];
@@ -310,7 +319,17 @@ int cmd_compare(int argc, char **argv) {
         return ar;
     };
     int32_t t;
-    if (qwen4 && follow) {
+    // --follow: the reference takes the device's choices of experts (and Qwen 4's of blocks) for token i of the last batch, then a step.
+    auto follow_eval = [&](const int32_t *t, int i) -> const std::vector<float> & {
+        if (nemo) {
+            nref->force_experts(gpu.experts_of(i));
+            return nref->eval(t, 1);
+        }
+        qref->force_experts(gpu.experts_of(i));
+        qref->force_blocks(gpu.blocks_of(i));
+        return qref->eval(t, 1);
+    };
+    if ((qwen4 || nemo) && follow) {
         // The device first, a batch at a time, then the reference with the experts the device gave
         // each token: where a choice is near a tie the two otherwise part ways, and what is
         // compared after that is two different computations.
@@ -327,7 +346,7 @@ int cmd_compare(int argc, char **argv) {
             int32_t ar = (int32_t)(std::max_element(lr.begin(), lr.end()) - lr.begin()), ag = (int32_t)(std::max_element(lg.begin(), lg.end()) - lg.begin());
             double rel = std::sqrt(num / std::max(den, 1e-30));
             int gl;
-            const float gp = qref->take_closest_gap(&gl), bg = qref->take_closest_block_gap();
+            const float gp = nemo ? nref->take_closest_gap(&gl) : qref->take_closest_gap(&gl), bg = nemo ? 1e30f : qref->take_closest_block_gap();
             if (!quiet || rel > worst || ar != ag) {
                 printf("  step %2d: relative error %.2e, max abs diff %.4f, top token %s; the reference's narrowest expert choice %.1e (layer %d)", steps, rel,
                        maxd, ar == ag ? "same" : "DIFFERENT", gp, gl);
@@ -363,11 +382,7 @@ int cmd_compare(int argc, char **argv) {
                     printf("FAIL: a guess of %d tokens wrong at %d kept %d\n", n, bad, kept);
                     return 1;
                 }
-                for (int i = 0; i < kept; i++) {
-                    qref->force_experts(gpu.experts_of(i));
-                    qref->force_blocks(gpu.blocks_of(i));
-                    lr = &qref->eval(&ids[done + i], 1);
-                }
+                for (int i = 0; i < kept; i++) { lr = &follow_eval(&ids[done + i], i); }
                 done += kept;
                 t = judge(*lr, gpu.logits(), done < ids.size());
             }
@@ -375,19 +390,13 @@ int cmd_compare(int argc, char **argv) {
         for (size_t done = guess ? ids.size() : 0; done < ids.size();) {
             const int take = (int)std::min<size_t>(gpu.batch_limit((int)done), ids.size() - done);
             const std::vector<float> lg = gpu.eval(ids.data() + done, take);
-            for (int i = 0; i < take; i++) {
-                qref->force_experts(gpu.experts_of(i));
-                qref->force_blocks(gpu.blocks_of(i));
-                lr = &qref->eval(&ids[done + i], 1);
-            }
+            for (int i = 0; i < take; i++) { lr = &follow_eval(&ids[done + i], i); }
             done += take;
             t = judge(*lr, lg, done < ids.size() && ids.size() > 16 * (size_t)take);   // the last token of every batch
         }
         for (int i = 0; i < n_extra; i++) {
             const std::vector<float> lg = gpu.eval(&t, 1);
-            qref->force_experts(gpu.experts_of(0));
-            qref->force_blocks(gpu.blocks_of(0));
-            t = judge(qref->eval(&t, 1), lg);
+            t = judge(follow_eval(&t, 0), lg);
         }
     } else {
         t = step(ids.data(), (int)ids.size());

@@ -1,0 +1,22 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+// Mistral 5 Nano's expert routing, first step: the router's logits for 512 experts, as
+// q4_route.comp computes Qwen 4's 256: workgroup (w, t) the column segment w for token t, a lane
+// per expert; nm_route_pick.comp adds the segments up and chooses.
+#include "common.glsl"
+layout(local_size_x = 512) in;
+layout(binding = 0) readonly buffer BX { vec4 x4[]; };        // [token][n]
+layout(binding = 1) readonly buffer BR { vec4 router[]; };    // [n / 4][n_expert]
+layout(binding = 2) writeonly buffer BP { float part[]; };    // [token][segment][512]
+layout(push_constant) uniform PC { uint n_expert; uint n; uint segs; } pc;   // n_expert <= 512
+void main() {
+    uint e = gl_LocalInvocationID.x, w = gl_WorkGroupID.x, t = gl_WorkGroupID.y;
+    uint nq = pc.n / 4u, q = w * nq / pc.segs, q1 = (w + 1u) * nq / pc.segs, xb = t * nq, ec = min(e, pc.n_expert - 1u);
+    float a0 = 0.0, a1 = 0.0, a2 = 0.0, a3 = 0.0;
+#define R4(q0) { a0 += dot(router[(q0) * pc.n_expert + ec], x4[xb + (q0)]); a1 += dot(router[((q0) + 1u) * pc.n_expert + ec], x4[xb + (q0) + 1u]); \
+            a2 += dot(router[((q0) + 2u) * pc.n_expert + ec], x4[xb + (q0) + 2u]); a3 += dot(router[((q0) + 3u) * pc.n_expert + ec], x4[xb + (q0) + 3u]); }
+    for (; q + 8u <= q1; q += 8u) { R4(q) R4(q + 4u) }
+    for (; q + 4u <= q1; q += 4u) R4(q)
+    for (; q < q1; q++) a0 += dot(router[q * pc.n_expert + ec], x4[xb + q]);
+    part[(t * pc.segs + w) * 512u + e] = e < pc.n_expert ? (a0 + a1) + (a2 + a3) : 0.0;
+}

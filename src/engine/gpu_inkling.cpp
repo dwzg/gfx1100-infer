@@ -453,7 +453,8 @@ std::vector<std::vector<int>> GpuModel::last_experts() { return {}; }
 void GpuModel::trace_experts(bool on) {
     programs_.clear();   // the recorded passes copy the experts out, or do not
     if (q4_) return q4_trace_experts(on);
-    if (!ink_) throw std::runtime_error("trace_experts is for Inkling and Qwen 4 models");
+    if (nm_) return nm_trace_experts(on);
+    if (!ink_) throw std::runtime_error("trace_experts is for Inkling, Qwen 4 and Mistral 5 Nano models");
     Ink &k = *ink_;
     k.trace = on;
     k.trace_stride = (uint64_t)batch_cap_ * k.d.n_expert_used;
@@ -461,6 +462,7 @@ void GpuModel::trace_experts(bool on) {
 }
 std::vector<std::vector<int>> GpuModel::experts_of(int token) {
     if (q4_) return q4_experts_of(token);
+    if (nm_) return nm_experts_of(token);
     Ink &k = *ink_;
     if (!k.trace) throw std::runtime_error("experts_of needs trace_experts");
     const uint32_t *ids = (const uint32_t *)k.ids_host.mapped;
