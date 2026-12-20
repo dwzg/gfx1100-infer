@@ -466,7 +466,9 @@ int cmd_chat(int argc, char **argv) {
         std::string pending;
         int n_gen = 0;
         auto t1 = std::chrono::steady_clock::now();
-        // Inkling's reply is a series of typed messages; show their text, with the reasoning marked.
+        // Inkling's reply is a series of typed messages, Mistral's marks its reasoning with control
+        // tokens; show their text, with the reasoning marked.
+        const bool parsed = inkling || cf.mistral;
         ReplyParser parser(tmpl, Json::array(), false);
         std::vector<ReplyEvent> events;
         auto show = [&] {
@@ -483,7 +485,7 @@ int cmd_chat(int argc, char **argv) {
         while (n_gen < n_reply && gpu.n_past() + 1 < gpu.n_ctx()) {
             int32_t t = sampler.sample(logits);
             if (tok.is_eog(t)) break;
-            if (inkling) {
+            if (parsed) {
                 parser.feed(tok.piece(t), events);
                 show();
             } else {
@@ -496,7 +498,7 @@ int cmd_chat(int argc, char **argv) {
             logits = gpu.eval_view(&t, 1);
             n_gen++;
         }
-        if (inkling) {
+        if (parsed) {
             parser.finish(true, events);
             show();
         } else {

@@ -5,13 +5,16 @@
 // Mistral 5 Nano's expert routing, the choice (NemoRef::experts): p = sigmoid(logit) for every
 // expert; the `used` best by p + bias (the lower index first among equals); their weights p,
 // normalised to sum 1 and times `scale`. Workgroup per token, a lane per expert; the best is
-// found `used` times over, each time a maximum across the workgroup.
+// found `used` times over, each time a maximum across the workgroup. What is written for an
+// expert is its slot in the layer's buffers (`slot`; the engine moves experts between the card
+// and system memory, GpuModel::nm_rebalance).
 #include "common.glsl"
 layout(local_size_x = 512) in;
 layout(binding = 0) readonly buffer BP { float part[]; };     // [token][segment][512]
 layout(binding = 1) readonly buffer BB { float bias[]; };     // [n_expert]
 layout(binding = 2) writeonly buffer BI { uint ids[]; };      // [token][used]
 layout(binding = 3) writeonly buffer BW { float wts[]; };     // [token][used]
+layout(binding = 4) readonly buffer BS { uint slot[]; };      // [n_expert]
 layout(push_constant) uniform PC { uint n_expert; uint used; uint segs; float scale; } pc;
 shared float s_val[16];
 shared uint s_idx[16];
@@ -44,7 +47,7 @@ void main() {
         for (uint k = 0u; k < pc.used; k++) sum += s_p[k];
         sum = max(sum, 6.103515625e-5);
         for (uint k = 0u; k < pc.used; k++) {
-            ids[t * pc.used + k] = s_id[k];
+            ids[t * pc.used + k] = slot[s_id[k]];
             wts[t * pc.used + k] = s_p[k] / sum * pc.scale;
         }
     }

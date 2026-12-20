@@ -52,7 +52,7 @@ def run_template(text, messages, tools, **kw):
     env.globals['raise_exception'] = raise_exception
     # "generation" marks the assistant's part for training tools; it does not change the text.
     text = re.sub(r'\{%-?\s*(end)?generation\s*-?%\}', '', text)
-    return env.from_string(text).render(messages=messages, tools=tools or None, add_generation_prompt=True, **kw)
+    return env.from_string(text).render(messages=messages, tools=tools or None, add_generation_prompt=True, bos_token='<s>', eos_token='</s>', **kw)
 
 
 IMAGE = '<|vision_start|><|image_pad|><|vision_end|>'
@@ -156,7 +156,8 @@ def main():
     for model in models:
         text = chat_template(model)
         inkling = '<|message_user|>' in text
-        if '<|im_start|>' not in text and not inkling:
+        mistral = '[INST]' in text and '[MODEL_SETTINGS]' in text
+        if '<|im_start|>' not in text and not inkling and not mistral:
             print(f'{os.path.basename(model)}: not a supported template, skipped'); continue
         # What the template itself does with reasoning from earlier turns, and whether it has effort levels.
         keeps = 'preserve_thinking' in text
@@ -167,7 +168,7 @@ def main():
         if keeps: modes += [(True, None, False)]
         cases = [(name, req, False) for name, req in CASES.items()] + [(name, req, True) for name, req in IMAGE_CASES.items()]
         for name, req, images in cases:
-            if 'tools' in req and '<tool_call>' not in text and not inkling: continue
+            if 'tools' in req and '<tool_call>' not in text and not inkling and not mistral: continue
             if 'messages[0].content +' in text and any(not isinstance(m['content'], str) and m['role'] == 'user' and len(m['content']) > 1 for m in req['messages']): pass
             for think, effort, keep in modes:
                 messages, tools = to_openai(req)
@@ -175,6 +176,8 @@ def main():
                 if effort: kw['reasoning_effort'] = effort
                 if keeps and not keep: kw['preserve_thinking'] = False
                 if inkling and not think: kw['reasoning_effort'] = 'none'
+                # Mistral's levels are low, high and max, with no level without reasoning
+                if mistral: kw['reasoning_effort'] = 'low' if not think or effort == 'low' else 'max' if effort == 'xhigh' else 'high'
                 try: want = run_template(text, messages, tools, **kw)
                 except jinja2.exceptions.TemplateError as e:
                     print(f'  (template rejects "{name}": {e})'); continue

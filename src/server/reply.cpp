@@ -44,6 +44,81 @@ ReplyParser::ReplyParser(const ChatTemplate &t, const Json &tools, bool in_reaso
     content_started_ = in_reasoning || !t.reasoning;   // otherwise the reply may still open with <think>
     inkling_ = t.family == ChatTemplate::Family::Inkling;
     if (inkling_) xml_ = false;
+    mistral_ = t.family == ChatTemplate::Family::Mistral;
+    if (mistral_) xml_ = false;
+    think_open_ = mistral_ ? "[THINK]" : k_think_open;
+    think_close_ = mistral_ ? "[/THINK]" : k_think_close;
+    call_open_ = mistral_ ? "[TOOL_CALLS]" : k_call_open;
+}
+
+// Mistral: what follows [TOOL_CALLS] is the tool's name, [ARGS], and the arguments as one JSON
+// value; the call ends where that value does. Returns false when more text is needed.
+bool ReplyParser::step_mistral_call(std::vector<ReplyEvent> &out, bool final) {
+    static const std::string_view k_args = "[ARGS]";
+    const size_t a = buf_.find(k_args);
+    auto not_a_call = [&](size_t consumed) {
+        state_ = resume_;
+        emit_text(state_, std::string(call_open_) + buf_.substr(0, consumed), out);
+        buf_.erase(0, consumed);
+        return true;
+    };
+    if (a == std::string::npos) {
+        // A name is short and has no line break: past that it was not a call.
+        const bool hopeless = buf_.find('\n') != std::string::npos || buf_.size() > 256;
+        if (!final && !hopeless) return false;
+        return not_a_call(buf_.size());
+    }
+    // The extent of the JSON value: balanced brackets outside strings.
+    size_t i = a + k_args.size();
+    while (i < buf_.size() && k_ws.find(buf_[i]) != std::string_view::npos) i++;
+    size_t end = std::string::npos;
+    if (i < buf_.size() && (buf_[i] == '{' || buf_[i] == '[')) {
+        int depth = 0;
+        bool in_str = false, esc = false;
+        for (size_t k = i; k < buf_.size(); k++) {
+            const char c = buf_[k];
+            if (in_str) {
+                if (esc) esc = false;
+                else if (c == '\\') esc = true;
+                else if (c == '"') in_str = false;
+            } else if (c == '"') in_str = true;
+            else if (c == '{' || c == '[') depth++;
+            else if ((c == '}' || c == ']') && --depth == 0) {
+                end = k + 1;
+                break;
+            }
+        }
+    } else if (i < buf_.size()) {
+        end = buf_.find(call_open_, i);   // not an object: whatever comes before the next call
+    }
+    const std::string name(strip(std::string_view(buf_).substr(0, a)));
+    if (end == std::string::npos) {
+        if (!final) return false;
+        if (i < buf_.size() && !name.empty() && name.find_first_of(" \t\n") == std::string::npos) {
+            // Cut off inside the arguments: the call, with what there is of its input JSON, unterminated, as upstream does.
+            start_tool(name, out);
+            tool_input_ = Json::object();
+            tool_delta(buf_.substr(i), out);
+            end_tool(false, out);
+            buf_.clear();
+            state_ = State::Content;
+            return true;
+        }
+        end = buf_.size();
+    }
+    const std::string body(strip(std::string_view(buf_).substr(a + k_args.size(), end - a - k_args.size())));
+    try {
+        Json args = body.empty() ? Json::object() : Json::parse(body);
+        if (args.is_string()) args = Json::parse(args.str());
+        if (name.empty() || !(args.is_object() || args.is_null())) throw std::runtime_error("not a call");
+        start_tool(name, out);
+        tool_input_ = args.is_object() ? args : Json::object();
+        tool_delta(tool_input_.dump(), out);
+        end_tool(true, out);
+        buf_.erase(0, end);
+        state_ = State::Content;
+        return true;
+    } catch (const std::exception &) { return not_a_call(end); }
 }
 
 bool ReplyParser::reasoning() const { return state_ == State::Reasoning; }
@@ -373,7 +448,7 @@ void ReplyParser::step(std::vector<ReplyEvent> &out, bool final) {
     for (;;) {
         if (stopped_) return;
         if (state_ == State::Tool) {
-            if (!step_tool(out, final)) return;
+            if (!(mistral_ ? step_mistral_call(out, final) : step_tool(out, final))) return;
             continue;
         }
         if (buf_.empty()) return;
@@ -382,13 +457,13 @@ void ReplyParser::step(std::vector<ReplyEvent> &out, bool final) {
             // A reply that was not started inside <think> may still open with it.
             const size_t lead = std::min(buf_.find_first_not_of(k_ws), buf_.size());
             const std::string_view rest = std::string_view(buf_).substr(lead);
-            if (starts_with(rest, k_think_open)) {
-                buf_.erase(0, lead + k_think_open.size());
+            if (starts_with(rest, think_open_)) {
+                buf_.erase(0, lead + think_open_.size());
                 state_ = State::Reasoning;
                 content_started_ = true;
                 continue;
             }
-            if (!final && (rest.empty() || is_prefix_of(rest, k_think_open))) return;
+            if (!final && (rest.empty() || is_prefix_of(rest, think_open_))) return;
             content_started_ = true;
         }
 
@@ -403,8 +478,8 @@ void ReplyParser::step(std::vector<ReplyEvent> &out, bool final) {
                 skip = consume;
             }
         };
-        if (state_ == State::Reasoning) look(k_think_close, ThinkEnd, k_think_close.size());
-        look(k_call_open, Call, k_call_open.size());
+        if (state_ == State::Reasoning) look(think_close_, ThinkEnd, think_close_.size());
+        look(call_open_, Call, call_open_.size());
         if (xml_ && state_ == State::Content && !tools_.items().empty()) {
             // A call written without its wrapper: "<function=" at the start of a line.
             for (size_t p = buf_.find(k_fn_open); p < at; p = buf_.find(k_fn_open, p + 1)) {
@@ -429,8 +504,8 @@ void ReplyParser::step(std::vector<ReplyEvent> &out, bool final) {
             // Give out what cannot be the start of a marker (or half a character).
             size_t keep = 0;
             if (!final) {
-                if (state_ == State::Reasoning) keep = partial_tail(buf_, k_think_close);
-                keep = std::max(keep, partial_tail(buf_, k_call_open));
+                if (state_ == State::Reasoning) keep = partial_tail(buf_, think_close_);
+                keep = std::max(keep, partial_tail(buf_, call_open_));
                 if (xml_ && state_ == State::Content && !tools_.items().empty()) keep = std::max(keep, partial_tail(buf_, k_fn_open));
                 if (state_ == State::Content)
                     for (const std::string &s : stops_) keep = std::max(keep, partial_tail(buf_, s));

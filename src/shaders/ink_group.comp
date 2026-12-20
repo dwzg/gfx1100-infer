@@ -27,12 +27,25 @@ layout(binding = 1) writeonly buffer BT { uint tinfo[]; };    // tiles of 16, th
 layout(binding = 2) writeonly buffer BD { uint ind[]; };      // ten indirect dispatches of four words each
 layout(binding = 3) writeonly buffer BQ { uint qof[]; };      // [token][used]
 layout(binding = 4) writeonly buffer BP { uint tok[]; };      // [place]
-layout(push_constant) uniform PC { uint n_pairs; uint used; uint n_expert; uint gx0; uint gx1; uint gx2; uint o8; uint o4; uint ow; uint wmin; uint gw0; uint gw2; uint gxg; uint flags; } pc;   // n_pairs <= 16384, n_expert <= 256
-shared uint sid4[4096];    // the pairs' experts, four to a word
+layout(push_constant) uniform PC { uint n_pairs; uint used; uint n_expert; uint gx0; uint gx1; uint gx2; uint o8; uint o4; uint ow; uint wmin; uint gw0; uint gw2; uint gxg; uint flags; } pc;   // n_pairs <= 16384, n_expert <= NE
+// E512 (Mistral 5 Nano): up to 512 experts, their numbers two to a word
+#ifdef E512
+#define NE 512u
+#define PW 2u
+#define IB 16u
+#define IM 0xFFFFu
+#else
+#define NE 256u
+#define PW 4u
+#define IB 8u
+#define IM 255u
+#endif
+#define SIDW (16384u / PW)
+shared uint sid4[SIDW];    // the pairs' experts, PW to a word
 shared uint seg[1024];     // [segment][expert]: the expert's pairs in the segment
-shared uint cnt[256];
-shared uvec4 first[256];   // before this expert: tiles of 16 for the matrix instructions, portable ones, tiles of 8, of 4
-shared uint firstg[256];   // groups before this expert
+shared uint cnt[NE];
+shared uvec4 first[NE];    // before this expert: tiles of 16 for the matrix instructions, portable ones, tiles of 8, of 4
+shared uint firstg[NE];    // groups before this expert
 shared uvec4 total;
 
 uvec3 tiles_of(uint c) {   // tiles of 16, 8 and 4 for c pairs
@@ -59,19 +72,19 @@ uvec4 parts_of(uint c, out uint groups) {
 }
 
 void main() {
-    uint lid = gl_LocalInvocationID.x, n_words = (pc.n_pairs + 3u) / 4u;
-    for (uint j = 0u; j < 4u; j++) {
+    uint lid = gl_LocalInvocationID.x, n_words = (pc.n_pairs + PW - 1u) / PW;
+    for (uint j = 0u; j < SIDW / 1024u; j++) {
         uint wi = lid + 1024u * j, v = 0u;
-        for (uint b = 0u; b < 4u; b++) v |= (ids[min(4u * wi + b, pc.n_pairs - 1u)] & 255u) << (8u * b);
+        for (uint b = 0u; b < PW; b++) v |= (ids[min(PW * wi + b, pc.n_pairs - 1u)] & IM) << (IB * b);
         sid4[wi] = v;
     }
     barrier();
-    uint sh = pc.n_expert <= 128u ? 7u : 8u, e = lid & ((1u << sh) - 1u), sg = lid >> sh, n_sg = 1024u >> sh;
+    uint sh = pc.n_expert <= 128u ? 7u : pc.n_expert <= 256u ? 8u : 9u, e = lid & ((1u << sh) - 1u), sg = lid >> sh, n_sg = 1024u >> sh;
     uint w0 = sg * n_words / n_sg, w1 = (sg + 1u) * n_words / n_sg;
     uint c = 0u;
     for (uint wi = w0; wi < w1; wi++) {
         uint v = sid4[wi];
-        for (uint b = 0u; b < 4u; b++) c += uint(4u * wi + b < pc.n_pairs && ((v >> (8u * b)) & 255u) == e);
+        for (uint b = 0u; b < PW; b++) c += uint(PW * wi + b < pc.n_pairs && ((v >> (IB * b)) & IM) == e);
     }
     seg[lid] = c;
     barrier();
@@ -114,9 +127,9 @@ void main() {
     uint k = before;
     for (uint wi = w0; wi < w1; wi++) {
         uint v = sid4[wi];
-        for (uint b = 0u; b < 4u; b++) {
-            uint p = 4u * wi + b;
-            if (p >= pc.n_pairs || ((v >> (8u * b)) & 255u) != e) continue;
+        for (uint b = 0u; b < PW; b++) {
+            uint p = PW * wi + b;
+            if (p >= pc.n_pairs || ((v >> (IB * b)) & IM) != e) continue;
             uint slot, place0;
             if (k < 16u * n16) {
                 uint j = k >> 4;

@@ -28,6 +28,12 @@ namespace gfx {
     X(SEG_TARGET,        "tuning",   "workgroups a single-token product is split for (default 320; three times that for table formats)") \
     X(SEG_Q8,            "tuning",   "the same for Q8_0 matrices alone") \
     X(NM_TOP_K,          "testing",  "Mistral 5 Nano: the indexer's budget of positions instead of the file's (2,048), for the sparse attention on short texts") \
+    X(NM_NO_CPU,         "testing",  "Mistral 5 Nano: a single token's experts in system memory read by the card over the bus instead of computed on the CPU") \
+    X(NM_NO_MOVE,        "testing",  "Mistral 5 Nano: the experts stay where they were loaded, instead of the ones chosen most often moving to the card") \
+    X(NM_NO_XW,          "testing",  "Mistral 5 Nano: a batch's experts on the portable kernels only, not on the matrix instructions") \
+    X(NM_GROUP_MIN,      "tuning",   "Mistral 5 Nano: tokens in a batch from which its (token, expert) pairs are sorted by expert (16)") \
+    X(NM_NO_GROUP,       "testing",  "Mistral 5 Nano: a batch's experts pair by pair, unsorted") \
+    X(NM_CPU_THREADS,    "tuning",   "Mistral 5 Nano: CPU threads for a single token's experts in system memory (default: half the hardware threads)") \
     X(Q4_GATHER_SEGS,    "tuning",   "Qwen 4: the most segments a query's list of positions is cut into for the value sums (40; 32 is what it was)") \
     X(Q4_SCORE_PARTS,    "tuning",   "Qwen 4: the segments of a head's dimensions a single token's attention scores are computed in (4; 1: whole)") \
     X(Q4_QSPLIT,         "tuning",   "Qwen 4: the percent of a single token's attention query product recorded beside the indexer's query rotation (55)") \

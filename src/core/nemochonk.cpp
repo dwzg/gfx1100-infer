@@ -285,7 +285,8 @@ void NemoRef::attention(int il, int slot, const float *h, float *out) {
         });
         keep.resize(n_kv);
         std::iota(keep.begin(), keep.end(), 0);
-        std::nth_element(keep.begin(), keep.begin() + d_.idx_top_k, keep.end(), [&](int a, int b) { return score[a] > score[b] || (score[a] == score[b] && a < b); });
+        std::nth_element(keep.begin(), keep.begin() + d_.idx_top_k, keep.end(),
+                         [&](int a, int b) { return score[a] > score[b] || (score[a] == score[b] && a < b); });
         keep.resize(d_.idx_top_k);
         std::sort(keep.begin(), keep.end());
     } else {

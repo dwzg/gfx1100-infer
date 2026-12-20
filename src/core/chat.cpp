@@ -31,6 +31,11 @@ ChatFormat detect_chat_format(const std::string &t) {
             f.effort = true;
             f.think_tag = true;
         } else f.think_tag = t.find("<think>\\n") != std::string::npos && t.find("enable_thinking") != std::string::npos;
+    } else if (t.find("[INST]") != std::string::npos && t.find("[MODEL_SETTINGS]") != std::string::npos && t.find("[THINK]") != std::string::npos) {
+        f.supported = true;
+        f.name = "mistral";
+        f.mistral = true;
+        f.effort = true;
     } else {
         f.name = t.empty() ? "none" : "unrecognised";
     }
@@ -133,18 +138,29 @@ void check_effort(const std::string &effort) {
 }
 
 std::string ChatFormat::start(const std::string &system, bool thinking, const std::string &level) const {
+    if (mistral) {
+        // no level without reasoning: the least
+        const char *l = !thinking || level == "low" || level == "off" ? "low" : level == "xhigh" ? "max" : "high";
+        return (system.empty() ? std::string() : "[SYSTEM_PROMPT]" + system + "[/SYSTEM_PROMPT]") + "[MODEL_SETTINGS]{\"reasoning_effort\": \"" + l +
+               "\"}[/MODEL_SETTINGS]";
+    }
     std::string s;
     if (effort) s = message("system", "Reasoning effort is set to " + (!thinking ? std::string("off") : level.empty() ? std::string("high") : level) + ".");
     if (!system.empty()) s += message("system", system);
     return s;
 }
-std::string ChatFormat::message(const std::string &role, const std::string &content) const { return "<|im_start|>" + role + "\n" + content + "<|im_end|>\n"; }
+std::string ChatFormat::message(const std::string &role, const std::string &content) const {
+    if (mistral)
+        return role == "system" ? "[SYSTEM_PROMPT]" + content + "[/SYSTEM_PROMPT]" : role == "assistant" ? content + "</s>" : "[INST]" + content + "[/INST]";
+    return "<|im_start|>" + role + "\n" + content + "<|im_end|>\n";
+}
 std::string ChatFormat::reply_start(bool thinking) const {
+    if (mistral) return "";
     std::string s = "<|im_start|>assistant\n";
     if (effort) s += thinking ? "<think>" : "<think></think>";
     else if (think_tag) s += thinking ? "<think>\n" : "<think>\n\n</think>\n\n";
     return s;
 }
-std::string ChatFormat::reply_end() const { return "<|im_end|>\n"; }
+std::string ChatFormat::reply_end() const { return mistral ? "</s>" : "<|im_end|>\n"; }
 
 }  // namespace gfx

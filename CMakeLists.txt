@@ -203,6 +203,7 @@ gfx_shader(ink_ctl ink_ctl.comp)
 gfx_shader(ink_conv ink_conv.comp)
 gfx_shader(ink_conv_seq ink_conv_seq.comp)
 gfx_shader(ink_group ink_group.comp)
+gfx_shader(ink_group512 ink_group.comp E512)
 gfx_shader(ink_gather ink_gather.comp)
 gfx_shader(ink_table ink_table.comp)
 gfx_shader(ink_hist ink_hist.comp)
@@ -297,7 +298,7 @@ gfx_shaders_finish()
 
 add_library(gfxgpu STATIC
   src/engine/gpu_model.cpp src/engine/gpu_cache.cpp src/engine/gpu_weights.cpp src/engine/gpu_matmul.cpp
-  src/engine/gpu_program.cpp src/engine/gpu_inkling.cpp src/engine/gpu_qwen4.cpp src/engine/gpu_nemochonk.cpp src/engine/gpu_vision.cpp
+  src/engine/gpu_program.cpp src/engine/gpu_inkling.cpp src/engine/gpu_qwen4.cpp src/engine/gpu_nemochonk.cpp src/engine/cpu_experts.cpp src/engine/gpu_vision.cpp
   src/engine/context.cpp src/engine/pack.cpp
   src/vk/vk.cpp
   src/vk/shaders.cpp)

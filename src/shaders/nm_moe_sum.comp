@@ -6,7 +6,9 @@
 // Mistral 5 Nano's routed experts, after their down products: the weighted sum of a token's
 // `used` results in the latent, RMS-normalised and times the norm's weights, with its 16-element
 // block sums (the input of the projection back up). Workgroup per token; a lane takes every
-// 256th element.
+// 256th element. Flag 1: a pair whose expert is ~0 in `gid` was computed on the CPU, its result
+// is in `hdn` (host memory, [used][lat]; a single token). Flag 2: the results are by place
+// (a batch's experts sorted, ink_group.comp), `gid` is each pair's place.
 #include "common.glsl"
 layout(local_size_x = 256) in;
 layout(binding = 0) readonly buffer BD { float dn[]; };    // [token][used][lat]
@@ -14,7 +16,9 @@ layout(binding = 1) readonly buffer BW { float wts[]; };   // [token][used]
 layout(binding = 2) readonly buffer BG { float g[]; };     // [lat]
 layout(binding = 3) writeonly buffer BV { float v[]; };    // [token][lat]
 layout(binding = 4) writeonly buffer BS { float s[]; };    // [token][lat / 16]
-layout(push_constant) uniform PC { uint lat; uint used; float eps; } pc;
+layout(binding = 5) readonly buffer BI { uint gid[]; };    // [token][used]
+layout(binding = 6) readonly buffer BH { float hdn[]; };   // [used][lat]
+layout(push_constant) uniform PC { uint lat; uint used; float eps; uint flags; } pc;
 shared float red[16];
 #define MAXE 4u   // lat up to 1,024
 void main() {
@@ -25,7 +29,12 @@ void main() {
         uint i = lid + 256u * k;
         float a = 0.0;
         if (i < L)
-            for (uint u = 0u; u < pc.used; u++) a += wts[t * pc.used + u] * dn[(t * pc.used + u) * L + i];
+            for (uint u = 0u; u < pc.used; u++) {
+                uint pr = t * pc.used + u;
+                float d = (pc.flags & 2u) != 0u   ? dn[gid[pr] * L + i]
+                          : (pc.flags & 1u) != 0u && gid[pr] == 0xFFFFFFFFu ? hdn[pr * L + i] : dn[pr * L + i];
+                a += wts[pr] * d;
+            }
         x[k] = a;
         ss += a * a;
     }

@@ -444,8 +444,26 @@ Buffer Device::alloc_split(uint64_t size, const std::vector<std::pair<uint64_t, 
     check(vkQueueBindSparse(queue_, 1, &info, VK_NULL_HANDLE), "vkQueueBindSparse");
     check(vkQueueWaitIdle(queue_), "vkQueueWaitIdle");
     allocated_ += card_bytes;
+    sp.host_ranges = host_ranges;
     splits_.push_back(sp);
     return Buffer{sp.buf, 0, size, nullptr};
+}
+
+const void *Device::split_host(const Buffer &b, uint64_t offset) {
+    for (Split &sp : splits_) {
+        if (sp.buf != b.handle) continue;
+        const uint64_t at = b.offset + offset;
+        uint64_t mem = 0;   // the ranges are packed into the host allocation in order
+        for (auto [off, bytes] : sp.host_ranges) {
+            if (at >= off && at < off + bytes) {
+                if (!sp.mapped) check(vkMapMemory(dev_, sp.host, 0, VK_WHOLE_SIZE, 0, &sp.mapped), "vkMapMemory (split)");
+                return (const char *)sp.mapped + mem + (at - off);
+            }
+            mem += bytes;
+        }
+        return nullptr;
+    }
+    return nullptr;
 }
 
 uint64_t Device::vram_free() const {
@@ -460,6 +478,21 @@ uint64_t Device::vram_free() const {
         best_size = h.size;
         if (caps_.memory_budget) best = budget.heapBudget[i] > budget.heapUsage[i] ? budget.heapBudget[i] - budget.heapUsage[i] : 0;
         else best = h.size > allocated_ ? h.size - allocated_ : 0;
+    }
+    return best;
+}
+
+uint64_t Device::host_free() const {
+    VkPhysicalDeviceMemoryBudgetPropertiesEXT budget{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT};
+    VkPhysicalDeviceMemoryProperties2 mp{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PROPERTIES_2};
+    if (caps_.memory_budget) mp.pNext = &budget;
+    vkGetPhysicalDeviceMemoryProperties2(phys_, &mp);
+    uint64_t best = 0, best_size = 0;
+    for (uint32_t i = 0; i < mp.memoryProperties.memoryHeapCount; i++) {
+        const VkMemoryHeap &h = mp.memoryProperties.memoryHeaps[i];
+        if ((h.flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) || h.size < best_size) continue;
+        best_size = h.size;
+        best = caps_.memory_budget ? (budget.heapBudget[i] > budget.heapUsage[i] ? budget.heapBudget[i] - budget.heapUsage[i] : 0) : h.size;
     }
     return best;
 }
@@ -746,6 +779,12 @@ void Program::stamp(const std::string &name) {
 }
 
 // Profiling: close the command buffer recorded so far as a step called `name` and start the next.
+void Program::host_step(std::function<void()> fn, bool wait) {
+    next_segment(profile_ ? label_ + " (host)" : "part");
+    hooks_.resize(segs_.size());
+    hooks_.back() = Hook{std::move(fn), wait};
+}
+
 void Program::next_segment(const std::string &name) {
     VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
     mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT;
@@ -932,11 +971,12 @@ void Program::finish() {
 
 void Program::run() {
     if (!finished_) finish();
-    auto submit = [&](VkCommandBuffer c) {
+    auto submit = [&](VkCommandBuffer c, bool wait) {
         VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
         si.commandBufferCount = 1;
         si.pCommandBuffers = &c;
-        check(vkQueueSubmit(dev_.queue_, 1, &si, fence_), "vkQueueSubmit");
+        check(vkQueueSubmit(dev_.queue_, 1, &si, wait ? fence_ : VK_NULL_HANDLE), "vkQueueSubmit");
+        if (!wait) return;
         check(vkWaitForFences(dev_.dev_, 1, &fence_, VK_TRUE, UINT64_MAX), "vkWaitForFences");
         check(vkResetFences(dev_.dev_, 1, &fence_), "vkResetFences");
     };
@@ -946,15 +986,17 @@ void Program::run() {
             fprintf(stderr, "[step %zu/%zu %s]\n", i, segs_.size(), seg_names_[i].c_str());
             fflush(stderr);
         }
+        const Hook *h = i < hooks_.size() && hooks_[i].fn ? &hooks_[i] : nullptr;
         auto t0 = std::chrono::steady_clock::now();
-        submit(segs_[i]);
+        submit(segs_[i], !h || h->wait || profile_);
+        if (h) h->fn();
         if (!profile_) continue;
         Device::ProfileEntry &e = dev_.profile_data_[seg_names_[i]];
         e.name = seg_names_[i];
         e.count++;
         e.seconds += std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     }
-    submit(cmd_);
+    submit(cmd_, true);
     if (stamps_ && stamp_names_.size() > 1) {
         std::vector<uint64_t> t(stamp_names_.size());
         check(

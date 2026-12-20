@@ -128,7 +128,9 @@ void GpuModel::init_batching(int batch, bool allow_wmma) {
     if (d_.n_embd % 16 || d_.n_ff % 16 || d_.head_dim % 16 || (d_.dn_head_dim % 16))
         throw std::runtime_error("vector sizes that are not multiples of 16 are not supported");
     bool can_batch = d_.n_embd % 64 == 0 && d_.n_ff % 16 == 0 && (d_.n_head * d_.head_dim) % 16 == 0 && (d_.dn_v_heads * d_.dn_head_dim) % 16 == 0;
-    batch_ = can_batch ? std::max(1, std::min(batch, ink_ || q4_ ? 2048 : 256))
+    batch_ = can_batch ? std::max(1, std::min(batch, ink_ || q4_ ? 2048
+                                                     : nm_       ? 1024
+                                                                 : 256))
                        : 1;   // a batch of a mixture of experts shares each expert among its tokens: the more tokens, the more share
     wmma_emu_ = env(Env::WMMA_EMU) != nullptr;   // testing aid, see the kernel source
     wmma_min_ = ink_ ? k_wmma_min_ink : k_wmma_min_tokens;
@@ -334,6 +336,7 @@ void GpuModel::eval_batch(const int32_t *tokens, int n, bool all_logits, bool no
     }
     s.len += n;
     if (q4_) s.toks.insert(s.toks.end(), tokens, tokens + n);
+    if (nm_) nm_after_pass(n);
 }
 
 // What a pass reads from the host for n tokens at position pos0: the embeddings, the rotations,
@@ -433,9 +436,9 @@ int GpuModel::batch_limit(int n_past) const {
                              : q4_ ? 0.6e-3 + (n_past + batch_) * 40e-9
                                    : 1.5e-3 + (n_past + batch_) * (attn_wmma_ ? 25e-9 : per_pos / 400e9);
     int limit = (int)std::min<double>(batch_, 0.6 / per_token), n = 1;
-    // Mistral 5 Nano: a layer per submission, and a token's ten experts read pair by pair, from
-    // system memory 1.3 ms a layer (see gpu_nemochonk.cpp): 64 tokens are 0.1 s.
-    if (nm_) limit = std::min(batch_, 64);
+    // Mistral 5 Nano: a layer per submission (see gpu_nemochonk.cpp), whose experts a batch reads
+    // once each: a layer of 1,024 tokens is about 50 ms.
+    if (nm_) limit = batch_;
     if ((ink_ || q4_) && 4 * 0.6 / per_token > 128) limit = (int)std::min<double>(batch_, 4 * 0.6 / per_token);
     while (2 * n <= limit) n *= 2;      // few distinct sizes: each has its own recorded program
     return limit >= batch_ ? batch_ : n;

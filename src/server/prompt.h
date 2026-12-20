@@ -22,8 +22,10 @@ struct ChatTemplate {
     // ChatML: <|im_start|>role ... <|im_end|> (Qwen and many others). Inkling: its own typed messages,
     // <|message_ROLE|><|content_KIND|> ... <|end_message|>. Qwen 4: ChatML with a first system turn
     // that sets the reasoning effort, replies written <think>...</think> without line breaks, and
-    // a tool turn per tool result.
-    enum class Family { ChatML, Inkling, Qwen4 } family = Family::ChatML;
+    // a tool turn per tool result. Mistral (Mistral 5 Nano; mistral_common's tokenizer v15):
+    // [SYSTEM_PROMPT]...[/SYSTEM_PROMPT], [INST]...[/INST], replies [THINK]...[/THINK]text, tool
+    // calls [TOOL_CALLS]name[ARGS]{...}, results [TOOL_RESULTS]...[/TOOL_RESULTS].
+    enum class Family { ChatML, Inkling, Qwen4, Mistral } family = Family::ChatML;
     std::string body_end;                   // text that ends a reply and is part of the message itself (Inkling's end-of-sampling token)
     enum class ToolStyle { Json, Xml } tool_style = ToolStyle::Json;
     bool tools_first = false;               // the tool list comes before the system text
