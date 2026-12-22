@@ -48,8 +48,9 @@ prompts, and level at batches of 2 to 8 tokens:
 | A 3,006-token prompt, each engine at its default | 581 | 197 |
 | Prompt on text, batches of 1,024 / llama.cpp's best (micro-batches of 4,096) | 684 | 410 / 961 |
 | **Muse Glimmer 1.5 30B** (`UD-Q4_K_XL`, 13.9 GiB of weights) | | |
-| Generation, at the start / 16,384 / 65,536 tokens in | 53.7 / 50.7 / 47.0 | 51.1 / 50.2 / 48.0 |
-| Prompt of 512 tokens, at the same depths | 1,280 / 1,039 / 617 | 1,057 / 895 / 714 |
+| Generation, at the start / 65,536 / 262,144 tokens in | 54.5 / 50.2 / 41.5 | 51.1 / 48.0 / 40.9 |
+| Prompt of 512 tokens, at the same depths | 1,314 / 852 / 422 | 1,057 / 714 / 369 |
+| Default context on the 24 GB card | 559,104 tokens | not measured |
 
 llama.cpp is build b12930 (b13004 for Qwen 4, which older builds do not load; 517de4b and a1798ca from its master branch for Mistral 5 Nano and Muse Glimmer), except the load of the first model (b11541). All rows, how they were measured, and the ones at other batch sizes and depths are
 in [Performance](docs/performance.md).

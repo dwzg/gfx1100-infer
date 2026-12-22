@@ -1,0 +1,60 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+// Softmax by segments, for the value sums on the matrix instructions: a workgroup takes one
+// segment (page) of one query head's scores and writes exp(score - the segment's own maximum) in
+// half precision, and that maximum and the sum of the segment's weights. attn_combine (SEGZ) puts
+// the segments together. attn_soft.comp needs the maximum of the whole row first and so reads the
+// scores twice, which deep in a context, where a batch's scores are gigabytes, is waiting for
+// memory: Muse Glimmer, 65,536 positions, 100 of the 400 ms of a batch of 256.
+#include "common.glsl"
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+layout(local_size_x = 256) in;
+layout(constant_id = 1) const uint WIN = 0u;
+layout(constant_id = 2) const uint PAGE = 1024u;
+layout(binding = 0) readonly buffer BCTL { uint pos; } ctl;
+layout(binding = 1) readonly buffer BSC { float sc[]; };
+layout(binding = 2) writeonly buffer BSZ { vec2 segz[]; };   // [query][segment][query head]: maximum, sum
+layout(binding = 3) writeonly buffer BSH { float16_t sh[]; };
+layout(binding = 4) readonly buffer BSB { uvec4 subs[]; };   // see attn_score_w.comp
+layout(push_constant) uniform PC { uint nh; float scale; uint sub; uint hd; } pc;
+const uint NK = (PAGE + 255u) / 256u;
+const float NONE = -3.0e38;
+shared float red[2][32];
+
+void main() {
+    uvec4 sp = subs[2u * pc.sub];   // a chunk: see attn_score_w.comp
+    const uint sg0 = subs[2u * pc.sub + 1u].x, base = sg0 * PAGE;
+    uint h = gl_WorkGroupID.x, lq = gl_WorkGroupID.y, lid = gl_LocalInvocationID.x;
+    uint sg = gl_WorkGroupID.z + sg0, t0 = sg * PAGE, q = ctl.pos + sp.x + lq;
+    uint n_end = (ctl.pos + sp.x + sp.y + 15u) & ~15u;   // the value sums read whole tiles: zeros up to there
+    uint sb = (lq * pc.nh + h) * sp.z - base;   // (wraps, which is fine)
+    float s[NK];
+    for (uint k = 0u; k < NK; k++) s[k] = sc[sb + min(t0 + lid + 256u * k, q)];
+    float mx = NONE;
+    for (uint k = 0u; k < NK; k++) {
+        uint u = t0 + lid + 256u * k;
+        bool seen = lid + 256u * k < PAGE && u <= q && (WIN == 0u || u + WIN > q);
+        s[k] = seen ? s[k] * pc.scale : NONE;
+        mx = max(mx, s[k]);
+    }
+    mx = subgroupMax(mx);
+    if (gl_SubgroupInvocationID == 0u) red[0][gl_SubgroupID] = mx;
+    barrier();
+    for (uint g = 0u; g < gl_NumSubgroups; g++) mx = max(mx, red[0][g]);
+    float sum = 0.0;
+    for (uint k = 0u; k < NK; k++) {
+        uint u = t0 + lid + 256u * k;
+        float e = s[k] == NONE ? 0.0 : exp(s[k] - mx);
+        if (lid + 256u * k < PAGE && u < n_end) sh[sb + u] = float16_t(e);
+        sum += e;
+    }
+    sum = subgroupAdd(sum);
+    if (gl_SubgroupInvocationID == 0u) red[1][gl_SubgroupID] = sum;
+    barrier();
+    if (lid == 0u) {
+        float t = 0.0;
+        for (uint g = 0u; g < gl_NumSubgroups; g++) t += red[1][g];
+        segz[lq * (sp.w / pc.hd) + sg * pc.nh + h] = vec2(mx, t);
+    }
+}

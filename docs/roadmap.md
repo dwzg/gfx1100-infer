@@ -14,12 +14,10 @@ What is open, roughly in the order it would be taken up.
      layers' state to be replayed for the rejected guesses.
    - The CPU's MXFP4 products reach 32 to 34 GB/s of the 48 a plain read does.
 2. Muse Glimmer 1.5 runs on the card ([item 40](lab-notes.md#item-40)). Open there:
-   - Ring caches for the 39 window layers, as Inkling has: a token would take 13 KB of cache
-     instead of 53. The conversation cache goes back to earlier positions, which a ring no
-     longer has.
-   - Prompts deep in a context (617 tok/s at 65,536 tokens against llama.cpp's 714): the
-     sub-batches get short there for the window layers too, whose rows of scores could be as
-     long as the window.
+   - Going back to a position deep in a long conversation whose window pages were given up
+     starts from the last place kept (every 65,536 positions, while the pool has room). The
+     pages could go to system memory instead.
+   - The 8-bit cache still takes the older kernels.
    - Its drafter (DFlash2, blocks of 16 tokens by diffusion).
 3. Qwen 4 (Qwen4-35B-A3B, December 2026) runs on the card, with guessed tokens and prompt
    batches on the matrix instructions ([item 25](lab-notes.md#item-25),

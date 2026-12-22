@@ -46,13 +46,26 @@ shared f16vec4 kbuf[32 * 16];      // [position][64 dimensions], four values per
 #else
 shared uvec2 kbuf[32 * 16];        // [position][64 dimensions], four values per element
 #endif
+// CHUNK (Muse Glimmer): the three steps of a batch's attention take a few pages of positions at a
+// time, so that their scores and weights stay in the card's cache: subs has two entries per
+// chunk, the second with its first page, and rows of scores start at the chunk's first position.
 void main() {
     // Workgroup (x, y, z): positions 32x .. 32x+31, y = key head * groups + group of HG query heads, queries tq0 + 16z .. +15.
+#ifdef CHUNK
+    uvec4 sp = subs[2u * pc.sub];
+    const uint t_base = subs[2u * pc.sub + 1u].x << pc.page_shift;
+#else
     uvec4 sp = subs[pc.sub];
+    const uint t_base = 0u;
+#endif
     uint tq0 = sp.x, n_q = sp.y, row = sp.z;
     uint lane = gl_LocalInvocationID.x, t0 = gl_WorkGroupID.x * 32u, t = t0 + lane, kvh = gl_WorkGroupID.y / (G / HG), g0 = (gl_WorkGroupID.y % (G / HG)) * HG, lq0 = gl_WorkGroupID.z * 16u;
 #if !defined(RING) && !defined(GATHER)
+#ifdef CHUNK
+    t0 += t_base;
+#else
     t0 += win_lo(ctl.pos + tq0, 1u << pc.page_shift);   // a window layer's workgroups start at its window
+#endif
     t = t0 + lane;
 #endif
 #ifdef RING
@@ -116,7 +129,7 @@ void main() {
         barrier();
     }
     // (query, position) tiles
-    uint so = (lq0 * pc.nh + kvh * G + g0) * row + t0, ss = pc.nh * row;
+    uint so = (lq0 * pc.nh + kvh * G + g0) * row + t0 - t_base, ss = pc.nh * row;
 #define ST(g) if (HG > g) { coopMatStore(c[2u * (g)], sc, so + (g) * row, ss, gl_CooperativeMatrixLayoutRowMajor); \
                            coopMatStore(c[2u * (g) + 1u], sc, so + (g) * row + 16u, ss, gl_CooperativeMatrixLayoutRowMajor); }
     ST(0u) ST(1u) ST(2u) ST(3u) ST(4u) ST(5u) ST(6u) ST(7u)

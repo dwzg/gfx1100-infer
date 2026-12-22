@@ -2052,3 +2052,46 @@ them. Both against the exact one, the worst in each hundred tokens:
 
 The rounding alone does it: that text under that window amplifies any difference. Ordinary text
 under the same window stays at 2.8e-3. A repeated sentence is a bad test of a short window.
+
+<a id="item-41"></a>
+
+## 41. Muse Glimmer's context: 172,032 to 559,104 tokens, and some wrong guesses
+
+**A pool of pages for the window layers.** 39 of the 52 layers look back 2,048 positions but
+kept all of them: 40 of the 53 KB a token took. They now have a page pool of their own (49,152
+positions), shared by all conversations. When it runs out, pages behind every window go first,
+then the places kept to branch off (the marked ends of prompts, and every 65,536 positions), then
+the ends of the conversations used longest ago. A conversation can be continued from any position
+whose window is still there (`seq_resumable`). 45,402 tokens through a pool of 5,120 positions
+leave the same bits as through 49,152. For their kernels the window layers' positions count from
+the window's first page, so they always see a short context.
+
+**The scores of a batch stay in the cache.** At 65,536 positions a batch of 256 took 400 ms, 100
+of them in the softmax, which read each score twice from memory. What was tried:
+
+| Scores, softmax and value sums of a batch of 256 at 65,536 positions | ms |
+|---|---|
+| Scores, softmax, value sums, each over all positions | 204 |
+| The softmax by pages, each relative to its own maximum (one read) | 193 |
+| All three in one workgroup per page, head and 16 queries | 231 |
+| The same with room for the partial sums of the whole batch | 208 |
+| The same, rows copied to shared memory with wide loads | 291 |
+| The three steps over two pages at a time | 107 |
+
+The single workgroup keeps the scores off the memory, but it holds so many registers and so much
+shared memory that two or three fit on a SIMD, and they wait. Spills, narrow loads and too many
+sub-batches were each taken for the reason in turn; only the last was part of it. Two pages of
+scores and weights are 108 MB at most, and the three steps stay the efficient kernels they were.
+The scores' memory no longer grows with the context either (3 KB a token).
+
+**One query.** Its 16 heads that share a key are the 16 rows of the matrix instruction's tile, so
+keys and values are read once. The value sum was then a chain of 64 loads down each page, 3.0 ms
+a token at any depth; loading eight tiles at once spilled registers (8.5 ms). Four waves to a page
+with two tiles a step take 1.0 ms at 65,536 positions, where the scalar kernel took 1.8.
+
+At 262,144 positions that was still behind llama.cpp (25.2 ms a token against 24.5). Scores and
+weights on their way between the steps were 384 of the 1,408 bytes a position moved. One step for
+everything lost again (26.3 ms). What won keeps two streaming passes: the score kernel takes the
+softmax of its own 128 positions and writes weights in half precision, relative to their own
+maximum, and the value sum scales the pieces as it adds them up (`attn_weigh1`, `attn_vsum1_s`):
+24.1 ms, and one step less per layer at every depth.

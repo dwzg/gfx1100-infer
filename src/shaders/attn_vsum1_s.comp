@@ -1,0 +1,66 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+// One query's value sums on the matrix instructions, where 16 query heads share a value head (see
+// attn_weigh1.comp): the values are read once, where attn_vsum.comp reads them per two heads.
+// A workgroup takes a segment (page), a value head and 16 * ND dimensions. What a single query
+// waits for is the chain of loads down a page, so four waves share the page, each NS tiles of
+// positions per step. The weights are relative to the largest score of their piece of CH
+// positions, so sums are kept per piece and scaled when they are added up at the end; the page's
+// maximum and sum of weights go out for attn_combine (SEGZ).
+#include "common.glsl"
+#include "coopmat.glsl"
+layout(local_size_x = 128) in;
+layout(constant_id = 0) const uint ND = 4u;
+layout(constant_id = 1) const uint WIN = 0u;
+layout(constant_id = 2) const uint PAGE = 1024u;
+layout(constant_id = 3) const uint NS = 2u;
+#include "window.glsl"
+layout(binding = 0) readonly buffer BVC { float16_t vc[]; };  // [position][kv head][hd]
+layout(binding = 1) readonly buffer BSH { float16_t sh[]; };  // weights, [query head][row]
+layout(binding = 2) readonly buffer BCTL { uint pos; } ctl;
+layout(binding = 3) writeonly buffer BP { float part[]; };    // [segment][query head][hd]
+layout(binding = 4) readonly buffer BPT { uint pt[]; };
+layout(binding = 5) readonly buffer BSB { uvec4 subs[]; };
+layout(binding = 6) readonly buffer BSP { vec2 segp[]; };     // [piece][query head]: maximum, sum
+layout(binding = 7) writeonly buffer BSZ { vec2 segz[]; };    // [segment][query head]: the same of the page
+layout(push_constant) uniform PC { uint hd; uint nh; uint nkv; } pc;
+// a wave's quarter of the page in blocks of QC positions, each within a piece
+const uint DW = 16u * ND, CH = PAGE < 128u ? PAGE : 128u, QC = PAGE / 4u < CH ? PAGE / 4u : CH, NB = PAGE / QC, NW = NB / 4u;
+shared float acc[NB * 16u * DW];   // [block][query head][dimension]
+
+void main() {
+    uint row = subs[0].z, n_dr = pc.hd / DW, kvh = gl_WorkGroupID.x / n_dr, d0 = (gl_WorkGroupID.x % n_dr) * DW, w = gl_SubgroupID;
+    uint sg = gl_WorkGroupID.y + win_lo(ctl.pos, PAGE) / PAGE, t0 = sg * PAGE, t1 = min((ctl.pos + 16u) & ~15u, t0 + PAGE);
+    uint rv = pc.nkv * pc.hd, vb = (pt[sg] * PAGE - t0) * rv + kvh * pc.hd + d0, ab = kvh * 16u * row;   // (vb wraps, which is fine)
+    for (uint j = w * NW; j < (w + 1u) * NW; j++) {
+        uint tb = t0 + j * QC, te = min(t1, tb + QC);
+        CMACC c[ND];
+        for (uint n = 0u; n < ND; n++) c[n] = CMACC(0.0);
+        for (uint t = tb; t < te; t += 16u * NS) {
+            CM(gl_MatrixUseA) a[NS];
+            CM(gl_MatrixUseB) b[NS * ND];
+            for (uint s = 0u; s < NS; s++) if (t + 16u * s < te) {
+                coopMatLoad(a[s], sh, ab + t + 16u * s, row, gl_CooperativeMatrixLayoutRowMajor);
+                for (uint n = 0u; n < ND; n++) coopMatLoad(b[s * ND + n], vc, vb + (t + 16u * s) * rv + 16u * n, rv, gl_CooperativeMatrixLayoutRowMajor);
+            }
+            for (uint s = 0u; s < NS; s++) if (t + 16u * s < te)
+                for (uint n = 0u; n < ND; n++) c[n] = coopMatMulAdd(a[s], b[s * ND + n], c[n]);
+        }
+        for (uint n = 0u; n < ND; n++) coopMatStore(c[n], acc, j * 16u * DW + 16u * n, DW, gl_CooperativeMatrixLayoutRowMajor);
+    }
+    barrier();
+    for (uint i = gl_LocalInvocationID.x; i < 16u * DW; i += gl_WorkGroupSize.x) {
+        uint h = kvh * 16u + i / DW;
+        vec2 z[NB];
+        for (uint j = 0u; j < NB; j++) z[j] = t0 + j * QC <= ctl.pos ? segp[(t0 + j * QC) / CH * pc.nh + h] : vec2(-3.0e38, 0.0);
+        float mx = -3.0e38, v = 0.0, sum = 0.0;
+        for (uint j = 0u; j < NB; j++) mx = max(mx, z[j].x);
+        for (uint j = 0u; j < NB; j++) {
+            float f = exp(z[j].x - mx);
+            v += acc[j * 16u * DW + i] * f;
+            if (j * QC % CH == 0u) sum += z[j].y * f;
+        }
+        part[(sg * pc.nh + h) * pc.hd + d0 + i % DW] = v;
+        if (d0 == 0u && i % DW == 0u) segz[sg * pc.nh + h] = vec2(mx, sum);
+    }
+}

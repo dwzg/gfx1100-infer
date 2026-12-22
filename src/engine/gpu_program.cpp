@@ -188,16 +188,17 @@ void GpuModel::record_attention(Pass &pass, Layer &l) {
     Act &a = act_;
     const bool halves = pass.halves;
     const uint64_t n16 = pass.n16;
-    const uint32_t attn_subs = pass.attn_subs;
     const int hd = d_.head_dim, nh = d_.n_head, nkv = d_.n_head_kv, qw = d_.q_has_gate ? 2 * hd : hd;
     const uint32_t G = (uint32_t)(nh / nkv);
     // One query: the kernels that read the caches in waves of 64 like the single-token matrix
     // kernels (0 of 15 runs deviated with them at 64; deep in a context a token is 0.5 ms faster).
     const uint32_t wq = N == 1 ? wave_single() : 0;
     // A sliding window (Muse Glimmer): a specialisation constant of each kernel, which then starts
-    // at the window's first page (window.glsl), with workgroup counts of their own.
+    // at the window's first page (window.glsl). Positions count from the page where the batch's
+    // first window starts (prep_batch), so the rows of scores are as short as the window.
     const uint32_t win = l.window;
-    const Buffer &ind1 = win ? indw_ : ind_, &ind2 = win ? ind2w_ : ind2_;
+    const Buffer &ind1 = win ? indw_ : ind_, &ind2 = win ? ind2w_ : ind2_, &ctl = win ? ctlw_ : ctl_, &pt = win ? ptw_ : pt_, &sub_b = win ? subw_ : sub_;
+    const uint32_t kstride = win ? wstride_ : stride_, attn_subs = win ? pass.attn_subs >> 16 : pass.attn_subs & 0xFFFFu;   // (prep_batch)
     auto spec = [&](std::vector<uint32_t> s, uint32_t id, std::vector<uint32_t> extra = {}) {
         if (!win) return s;
         s.resize(id, 0u);
@@ -233,6 +234,7 @@ void GpuModel::record_attention(Pass &pass, Layer &l) {
     pass.kv_done = false;
     p.label("attn");
     flush_sums(p);
+    if (fuse_) return record_attention_fused(pass, l);
     PcAttnPrep pp{(uint32_t)hd,
                   (uint32_t)nh,
                   (uint32_t)nkv,
@@ -240,9 +242,9 @@ void GpuModel::record_attention(Pass &pass, Layer &l) {
                   l.rope ? (uint32_t)d_.rope_dim : 0u,
                   (l.has_qk_norm ? 1u : 0u) | (d_.q_has_gate ? 2u : 0u) | (d_.rope_half_split ? 4u : 0u) | (attn_w && !env(Env::NO_ZERO_AHEAD) ? 8u : 0u),
                   d_.norm_eps,
-                  stride_,
+                  kstride,
                   page_shift_};
-    p.dispatch(p_prep, {R(a.qfull), R(a.kraw), R(a.vraw), R(l.has_qk_norm ? l.qk_norm : dummy_), R(ctl_), W(a.q), W(a.gate), W(l.kc), W(l.vc), R(pt_)}, &pp,
+    p.dispatch(p_prep, {R(a.qfull), R(a.kraw), R(a.vraw), R(l.has_qk_norm ? l.qk_norm : dummy_), R(ctl), W(a.q), W(a.gate), W(l.kc), W(l.vc), R(pt)}, &pp,
                sizeof pp, std::max(nh, nkv), N);
     // All keys and values of the batch are in the cache now; each query attends up to its own position.
     if (attn_w) {
@@ -254,12 +256,12 @@ void GpuModel::record_attention(Pass &pass, Layer &l) {
     // The lists' lengths are known on the card only, so the division into sub-batches is made
     // there too, for as many as the host counted for rows of whole length.
     const uint32_t n_subs = attn_subs ? attn_subs : (N + k_attn_tile - 1) / k_attn_tile;
-    const Buffer &subs = gather ? gather_sub_ : sub_, &inds = gather ? gather_ind_ : ind2_;
+    const Buffer &subs = gather ? gather_sub_ : sub_b, &inds = gather ? gather_ind_ : ind2_;
     if (gather || (gather1 && !pass.lists)) {
         struct {
             uint32_t n, per, kp, sel_stride, ucap;
         } pu{N, gather ? k_attn_tile : 1, mask_kpool_, mask_stride_, gather ? gather_cap_ : gather_cap1_};
-        p.dispatch(dev_.pipeline("q4_idx_union"), {R(ctl_), R(mask_sel_), W(gather_list_), W(gather_cnt_)}, &pu, sizeof pu, (N + pu.per - 1) / pu.per);
+        p.dispatch(dev_.pipeline("q4_idx_union"), {R(ctl), R(mask_sel_), W(gather_list_), W(gather_cnt_)}, &pu, sizeof pu, (N + pu.per - 1) / pu.per);
     }
     if (gather) {
         struct {
@@ -281,14 +283,14 @@ void GpuModel::record_attention(Pass &pass, Layer &l) {
         // the workgroup counts): all of them near the start of a context, 16 at its end.
         struct {
             uint32_t hd, stride, nh, page_shift, sub, window;
-        } ps{(uint32_t)hd, stride_, (uint32_t)nh, page_shift_, sub, gather_cap_};
+        } ps{(uint32_t)hd, kstride, (uint32_t)nh, page_shift_, sub, gather_cap_};
         if (gather)
             p.dispatch_indirect(dev_.pipeline("attn_score_wg" + k8, {G, key_shift_}, 32),
-                                {R(a.qh), R(l.kc), R(ctl_), W(a.scores), R(pt_), R(subs), R(gather_list_), R(gather_cnt_)}, &ps, sizeof ps,
+                                {R(a.qh), R(l.kc), R(ctl), W(a.scores), R(pt), R(subs), R(gather_list_), R(gather_cnt_)}, &ps, sizeof ps,
                                 inds.sub(64ull * sub, 12));
         else
             p.dispatch_indirect(dev_.pipeline("attn_score_w" + k8, {G, key_shift_, win, attn_heads_w()}, 32),
-                                {R(a.qh), R(l.kc), R(ctl_), W(a.scores), R(pt_), R(sub_)}, &ps, 20, ind2.sub(64ull * sub, 12));
+                                {R(a.qh), R(l.kc), R(ctl), W(a.scores), R(pt), R(sub_b)}, &ps, 20, ind2.sub(64ull * sub, 12));
         struct {
             uint32_t nh;
             float scale;
@@ -298,64 +300,63 @@ void GpuModel::record_attention(Pass &pass, Layer &l) {
         } pf{(uint32_t)nh, 1.0f / std::sqrt((float)hd), sub, mask_stride_, mask_kpool_, gather_cap_};
         if (gather)
             p.dispatch_indirect(dev_.pipeline("attn_soft_hg"),
-                                {R(ctl_), R(a.scores), W(a.zsum), W(a.sh), R(subs), R(mask_sel_), R(gather_list_), R(gather_cnt_)}, &pf, sizeof pf,
+                                {R(ctl), R(a.scores), W(a.zsum), W(a.sh), R(subs), R(mask_sel_), R(gather_list_), R(gather_cnt_)}, &pf, sizeof pf,
                                 inds.sub(64ull * sub + 32, 12));
         else if (masked)
-            p.dispatch_indirect(dev_.pipeline("attn_soft_hm"), {R(ctl_), R(a.scores), W(a.zsum), W(a.sh), R(sub_), R(mask_sel_)}, &pf, 20,
+            p.dispatch_indirect(dev_.pipeline("attn_soft_hm"), {R(ctl), R(a.scores), W(a.zsum), W(a.sh), R(sub_b), R(mask_sel_)}, &pf, 20,
                                 ind2_.sub(64ull * sub + 32, 12));
         else
-            p.dispatch_indirect(dev_.pipeline("attn_soft_h", spec({}, 1, {page_})), {R(ctl_), R(a.scores), W(a.zsum), W(a.sh), R(sub_)}, &pf, 12,
+            p.dispatch_indirect(dev_.pipeline("attn_soft_h", spec({}, 1, {page_})), {R(ctl), R(a.scores), W(a.zsum), W(a.sh), R(sub_b)}, &pf, 12,
                                 ind2.sub(64ull * sub + 32, 12));
         struct {
             uint32_t hd, nh, nkv, seg, sub, window;
         } pv{(uint32_t)hd, (uint32_t)nh, (uint32_t)nkv, page_, sub, gather_cap_};
         if (gather)
             p.dispatch_indirect(dev_.pipeline("attn_vsum_wg" + k8, {G, k_attn_hpw}, 32),
-                                {R(l.vc), R(a.sh), R(ctl_), W(a.part), R(pt_), R(subs), R(gather_list_), R(gather_cnt_)}, &pv, sizeof pv,
+                                {R(l.vc), R(a.sh), R(ctl), W(a.part), R(pt), R(subs), R(gather_list_), R(gather_cnt_)}, &pv, sizeof pv,
                                 inds.sub(64ull * sub + 16, 12));
         else
-            p.dispatch_indirect(dev_.pipeline("attn_vsum_w" + k8, spec({G, k_attn_hpw}, 2), 32), {R(l.vc), R(a.sh), R(ctl_), W(a.part), R(pt_), R(sub_)}, &pv,
+            p.dispatch_indirect(dev_.pipeline("attn_vsum_w" + k8, spec({G, k_attn_hpw}, 2), 32), {R(l.vc), R(a.sh), R(ctl), W(a.part), R(pt), R(sub_b)}, &pv,
                                 20, ind2.sub(64ull * sub + 16, 12));
         PcCombine pcb{(uint32_t)hd, (uint32_t)nh, page_, (d_.q_has_gate ? 1u : 0u) | (gather ? 2u : 0u), 0, sub, 0};
         p.dispatch_indirect(dev_.pipeline("attn_combine_h", spec({(uint32_t)hd}, 1)),
-                            {R(a.part), R(a.zsum), R(a.gate), R(ctl_), W(a.mix.v), W(a.mix.s), W(a.mix.h), R(subs)}, &pcb, sizeof pcb,
+                            {R(a.part), R(a.zsum), R(a.gate), R(ctl), W(a.mix.v), W(a.mix.s), W(a.mix.h), R(subs)}, &pcb, sizeof pcb,
                             (gather ? inds : ind2).sub(64ull * sub + 48, 12));
     }
     for (uint32_t q0 = 0, sub = 0; !attn_w && q0 < N; q0 += q_batch_, sub++) {
         uint32_t nb = std::min<uint32_t>(q_batch_, N - q0);
         // With lists: rows of scores and weights as long as a list, the value sums in segments of the list.
         const uint32_t row = gather1 ? gather_cap1_ : stride_, n_seg = gather1 ? (gather_cap1_ + gather_seg_ - 1) / gather_seg_ : 0;
-        PcScore ps{(uint32_t)hd, stride_, row, 1.0f / std::sqrt((float)hd), (uint32_t)nh, q0, page_shift_};
+        PcScore ps{(uint32_t)hd, kstride, row, 1.0f / std::sqrt((float)hd), (uint32_t)nh, q0, page_shift_};
         const Buffer &sp = parts ? score_parts_buf_ : dummy_;
         if (gather1)
-            p.dispatch(p_score, {R(a.q), R(l.kc), R(ctl_), W(a.scores), R(pt_), R(gather_list_), R(gather_cnt_), W(sp)}, &ps, sizeof ps, row / 64,
+            p.dispatch(p_score, {R(a.q), R(l.kc), R(ctl), W(a.scores), R(pt), R(gather_list_), R(gather_cnt_), W(sp)}, &ps, sizeof ps, row / 64,
                        nkv * (parts ? score_parts_ : 1), nb);
         else if (parts)
-            p.dispatch_indirect(p_score, {R(a.q), R(l.kc), R(ctl_), W(a.scores), R(pt_), R(dummy_), R(dummy_), W(sp)}, &ps, sizeof ps,
-                                ind1.sub(32ull * sub, 12));
-        else p.dispatch_indirect(p_score, {R(a.q), R(l.kc), R(ctl_), W(a.scores), R(pt_)}, &ps, sizeof ps, ind1.sub(32ull * sub, 12));
+            p.dispatch_indirect(p_score, {R(a.q), R(l.kc), R(ctl), W(a.scores), R(pt), R(dummy_), R(dummy_), W(sp)}, &ps, sizeof ps, ind1.sub(32ull * sub, 12));
+        else p.dispatch_indirect(p_score, {R(a.q), R(l.kc), R(ctl), W(a.scores), R(pt)}, &ps, sizeof ps, ind1.sub(32ull * sub, 12));
         if (gather1) {
             struct {
                 uint32_t n_ctx, nh, tq0, sel_stride, kpool;
             } pf{row, (uint32_t)nh, q0, mask_stride_, mask_kpool_};
             if (parts)
                 p.dispatch(dev_.pipeline("attn_soft_g_p", {score_parts_}, wq),
-                           {R(ctl_), W(a.scores), W(a.zsum), R(mask_sel_), R(gather_list_), R(gather_cnt_), R(sp)}, &pf, sizeof pf, nh, nb);
+                           {R(ctl), W(a.scores), W(a.zsum), R(mask_sel_), R(gather_list_), R(gather_cnt_), R(sp)}, &pf, sizeof pf, nh, nb);
             else
-                p.dispatch(dev_.pipeline("attn_soft_g", {}, wq), {R(ctl_), W(a.scores), W(a.zsum), R(mask_sel_), R(gather_list_), R(gather_cnt_)}, &pf,
+                p.dispatch(dev_.pipeline("attn_soft_g", {}, wq), {R(ctl), W(a.scores), W(a.zsum), R(mask_sel_), R(gather_list_), R(gather_cnt_)}, &pf,
                            sizeof pf, nh, nb);
         } else if (masked) {
             // Qwen 4's sparse attention: only the positions of the blocks the indexer chose (q4_idx_select.comp)
             struct {
                 uint32_t n_ctx, nh, tq0, sel_stride, kpool;
             } pf{stride_, (uint32_t)nh, q0, mask_stride_, mask_kpool_};
-            p.dispatch(dev_.pipeline("attn_soft_mask", {}, wq), {R(ctl_), W(a.scores), W(a.zsum), R(mask_sel_)}, &pf, sizeof pf, nh, nb);
+            p.dispatch(dev_.pipeline("attn_soft_mask", {}, wq), {R(ctl), W(a.scores), W(a.zsum), R(mask_sel_)}, &pf, sizeof pf, nh, nb);
         } else {
             PcSoft pf{stride_, (uint32_t)nh, q0};
             if (parts)
                 p.dispatch(dev_.pipeline("attn_soft_p", spec({score_parts_}, 1, {page_}), wq),
-                           {R(ctl_), W(a.scores), W(a.zsum), R(dummy_), R(dummy_), R(dummy_), R(sp)}, &pf, sizeof pf, nh, nb);
-            else p.dispatch(p_soft, {R(ctl_), W(a.scores), W(a.zsum)}, &pf, sizeof pf, nh, nb);
+                           {R(ctl), W(a.scores), W(a.zsum), R(dummy_), R(dummy_), R(dummy_), R(sp)}, &pf, sizeof pf, nh, nb);
+            else p.dispatch(p_soft, {R(ctl), W(a.scores), W(a.zsum)}, &pf, sizeof pf, nh, nb);
         }
         PcVsum pv{(uint32_t)hd, (uint32_t)nh, (uint32_t)nkv, stride_, page_, part_stride_, q0};
         if (gather1) {
@@ -363,15 +364,73 @@ void GpuModel::record_attention(Pass &pass, Layer &l) {
                 PcVsum v;
                 uint32_t page_shift;
             } pg{{(uint32_t)hd, (uint32_t)nh, (uint32_t)nkv, row, gather_seg_, part_stride_, q0}, page_shift_};
-            p.dispatch(p_vsum, {R(l.vc), R(a.scores), R(ctl_), W(a.part), R(pt_), R(gather_list_), R(gather_cnt_)}, &pg, sizeof pg, n_seg, nkv, nb);
+            p.dispatch(p_vsum, {R(l.vc), R(a.scores), R(ctl), W(a.part), R(pt), R(gather_list_), R(gather_cnt_)}, &pg, sizeof pg, n_seg, nkv, nb);
         }
         // Stress aid: GFX_VSUM_REPEAT=n runs this step n times (see the note on scalar loads in attn_vsum.comp).
         for (int rep = 0, reps = gather1 ? 0 : env(Env::VSUM_REPEAT) ? atoi(env(Env::VSUM_REPEAT)) : 1; rep < reps; rep++)
-            p.dispatch_indirect(p_vsum, {R(l.vc), R(a.scores), R(ctl_), W(a.part), R(pt_)}, &pv, sizeof pv, ind1.sub(32ull * sub + 16, 12));
+            p.dispatch_indirect(p_vsum, {R(l.vc), R(a.scores), R(ctl), W(a.part), R(pt)}, &pv, sizeof pv, ind1.sub(32ull * sub + 16, 12));
         PcCombine pcb{(uint32_t)hd, (uint32_t)nh, page_, d_.q_has_gate ? 1u : 0u, part_stride_, q0, n_seg};
-        p.dispatch(p_combine, {R(a.part), R(a.zsum), R(a.gate), R(ctl_), W(a.mix.v), W(a.mix.s)}, &pcb, sizeof pcb, nh, nb);
+        p.dispatch(p_combine, {R(a.part), R(a.zsum), R(a.gate), R(ctl), W(a.mix.v), W(a.mix.s)}, &pcb, sizeof pcb, nh, nb);
     }
     if (halves && !attn_w) to_half(p, a.mix, nh * hd, n16);
+    p.label("attn.o");
+    matmul(p, l.wo, a.mix, a.a, N);
+}
+
+// The rest of an attention layer where 16 query heads share a key head (fuse_).
+void GpuModel::record_attention_fused(Pass &pass, Layer &l) {
+    Program &p = pass.p;
+    Act &a = act_;
+    const uint32_t N = pass.N, win = l.window, hd = (uint32_t)d_.head_dim, nh = (uint32_t)d_.n_head, nkv = (uint32_t)d_.n_head_kv;
+    // a window layer's positions count from its own first page (prep_batch)
+    const Buffer &ctl = win ? ctlw_ : ctl_, &pt = win ? ptw_ : pt_, &sub_b = win ? subw_ : sub_, &ind = win ? ind2w_ : ind2_;
+    const uint32_t kstride = win ? wstride_ : stride_;
+    const float scale = 1.0f / std::sqrt((float)hd);
+    PcAttnPrep pp{hd,
+                  nh,
+                  nkv,
+                  d_.q_has_gate ? 2 * hd : hd,
+                  l.rope ? (uint32_t)d_.rope_dim : 0u,
+                  (l.has_qk_norm ? 1u : 0u) | (d_.q_has_gate ? 2u : 0u) | (d_.rope_half_split ? 4u : 0u) | (env(Env::NO_ZERO_AHEAD) ? 0u : 8u),
+                  d_.norm_eps,
+                  kstride,
+                  page_shift_};
+    p.dispatch(dev_.pipeline("attn_prep_h", {hd, key_shift_}),
+               {R(a.qfull), R(a.kraw), R(a.vraw), R(l.has_qk_norm ? l.qk_norm : dummy_), R(ctl), W(a.q), W(a.gate), W(l.kc), W(l.vc), R(pt), W(a.qh)}, &pp,
+               sizeof pp, std::max(nh, nkv), N);
+    if (N == 1) {
+        struct {
+            uint32_t stride, nh;
+            float scale;
+        } ps{kstride, nh, scale};
+        p.dispatch_indirect(dev_.pipeline("attn_weigh1", {0, win, page_}, 32), {R(a.qh), R(l.kc), R(ctl), W(a.sh), R(pt), R(sub_b), W(a.segp)}, &ps, sizeof ps,
+                            ind.sub(0, 12));
+        const uint32_t pv[3] = {hd, nh, nkv};
+        p.dispatch_indirect(dev_.pipeline("attn_vsum1_s", {k_fuse_dims, win, page_, k_fuse_step}, 32),
+                            {R(l.vc), R(a.sh), R(ctl), W(a.part), R(pt), R(sub_b), R(a.segp), W(a.segz)}, pv, sizeof pv, ind.sub(16, 12));
+    }
+    const uint32_t code = win ? pass.attn_subs >> 16 : pass.attn_subs & 0xFFFFu, subs = N == 1 ? 1 : code & 31u,
+                   chunks = N == 1 ? 1 : code >> 5;   // (fused_counts)
+    for (uint32_t sub = 0; sub < subs; sub++) {
+        for (uint32_t job = sub * chunks; N > 1 && job < (sub + 1) * chunks; job++) {
+            const uint32_t ps[5] = {hd, kstride, nh, page_shift_, job};
+            p.dispatch_indirect(dev_.pipeline("attn_score_c", {nh / nkv, key_shift_, 0, attn_heads_w()}, 32),
+                                {R(a.qh), R(l.kc), R(ctl), W(a.scores), R(pt), R(sub_b)}, ps, sizeof ps, ind.sub(64ull * job, 12));
+            struct {
+                uint32_t nh;
+                float scale;
+                uint32_t sub, hd;
+            } pf{nh, scale, job, hd};
+            p.dispatch_indirect(dev_.pipeline("attn_soft_c", {0, win, page_}), {R(ctl), R(a.scores), W(a.segz), W(a.sh), R(sub_b)}, &pf, sizeof pf,
+                                ind.sub(64ull * job + 32, 12));
+            const uint32_t pv[5] = {hd, nh, nkv, page_, job};
+            p.dispatch_indirect(dev_.pipeline("attn_vsum_c", {nh / nkv, k_attn_hpw}, 32), {R(l.vc), R(a.sh), R(ctl), W(a.part), R(pt), R(sub_b)}, pv, sizeof pv,
+                                ind.sub(64ull * job + 16, 12));
+        }
+        PcCombine pcb{hd, nh, page_, d_.q_has_gate ? 1u : 0u, 0, 2 * sub * chunks, 0};
+        p.dispatch_indirect(dev_.pipeline("attn_combine_s", {hd, win}), {R(a.part), R(a.segz), R(a.gate), R(ctl), W(a.mix.v), W(a.mix.s), W(a.mix.h), R(sub_b)},
+                            &pcb, sizeof pcb, ind.sub(64ull * sub * chunks + 48, 12));
+    }
     p.label("attn.o");
     matmul(p, l.wo, a.mix, a.a, N);
 }

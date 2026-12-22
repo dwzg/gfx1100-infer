@@ -94,6 +94,13 @@ class GpuModel {
     // A new sequence that starts as the first n positions of `src`, sharing their cache pages
     // (a shared page is copied when one of the two writes to it).
     int seq_fork(int src, int n);
+    // Sliding-window layers (Muse Glimmer) keep only the pages their window reaches back to, and
+    // older ones while there is room for them: the highest position up to n that sequence `id`
+    // can be continued from. n itself for models without such layers.
+    int seq_resumable(int id, int n) const;
+    // The selected sequence's length is a position worth coming back to: what the window layers
+    // need to continue from it goes last.
+    void seq_keep();
     // Select the sequence eval() continues. The linear-attention state on the GPU is not part
     // of a sequence: the caller pairs sequences with state_save()/state_load().
     void seq_select(int id);
@@ -399,6 +406,7 @@ class GpuModel {
     void run_draft(int32_t next, int which);
     void q4_mtp_input(Pass &pass);   // the prediction block's streams from the tokens' embeddings and the trunk's streams one position back
     uint32_t prep_batch(const int32_t *tokens, int n, uint32_t pos0);   // a batch's host inputs; returns its attention sub-batches
+    uint32_t attn_counts(uint32_t pos0, int n, uint32_t *ind, uint32_t *w, uint32_t *sb, bool windowed) const;
     void q4_guess_replay(Program &p, int kept);   // the n-gram history again for the kept tokens of a guess
     void q4_mix(Pass &pass, const Buffer &res, uint32_t T, const Q4Mix &m, const Vec &out, bool halves, bool normed);
     bool q4_dense(uint32_t pos0, int n) const;   // whether a Qwen 4 batch at that position chooses no blocks (its pass then leaves the choosing out)
@@ -446,6 +454,9 @@ class GpuModel {
         std::vector<uint32_t> pages;
         std::vector<int32_t> toks;   // Qwen 4: the tokens, for the n-gram embedding
         std::vector<RopePos> rpos;   // Qwen 4 with images: every position's rotary position; empty while that is the index
+        std::vector<int32_t> wpages;   // window layers: their page for each of `pages`, -1 where it was given up
+        std::vector<int> keeps;   // seq_keep()
+        uint64_t used = 0;   // when it was last selected
     };
     MediaSource *media_ = nullptr;
     std::vector<RopePos> batch_pos_;   // the batch prep_batch prepared, when its positions are not the indices
@@ -457,15 +468,28 @@ class GpuModel {
         const Seq &s = seqs_[active_];
         return s.rpos.empty() ? RopePos{i, i, i} : s.rpos[i];
     }
-    void take_pages(uint32_t pos0, uint32_t n);
+    void take_pages(uint32_t pos0, uint32_t n, size_t window_from = 0);
     void release_pages(Seq &s, size_t keep);
     void copy_page(uint32_t from, uint32_t to);
+    // The window layers' pages, a smaller pool of their own (gpu_cache.cpp, "window layers").
+    void take_window_pages(uint32_t pos0, uint32_t n, size_t from);
+    void release_window_pages(Seq &s, size_t keep);
+    uint32_t free_window_page(uint32_t pos0);
+    void init_window_cache();
+    uint32_t window_layout() const { return window_ ? page_ | key_shift_ << 24 : 0; }   // of a saved context's caches
+    void copy_cache_page(const std::vector<std::pair<Buffer, Buffer>> &caches, uint32_t stride, uint32_t from, uint32_t to);
+    int n_window_layers() const {
+        int n = 0;
+        for (const LayerDesc &l : d_.layers) n += !l.recurrent && l.window > 0;
+        return n;
+    }
     void write_page_table();
     using Regions = std::vector<std::pair<uint64_t, uint64_t>>;   // (offset, bytes) inside a buffer
     void read_regions(const Buffer &b, const Regions &r, std::vector<uint8_t> &out);
     void write_regions(const Buffer &b, const Regions &r, const uint8_t *data);
-    Regions key_regions(const Seq &s, int n) const;
-    Regions value_regions(const Seq &s, int n) const;
+    // (window: of the window layers' caches, from the page where the window of position n starts)
+    Regions key_regions(const Seq &s, int n, bool window = false) const;
+    Regions value_regions(const Seq &s, int n, bool window = false) const;
     Regions row_regions(const Seq &s, int n, uint64_t row) const;   // a cache with `row` bytes per position, page after page
 
     Device &dev_;
@@ -501,7 +525,7 @@ class GpuModel {
     std::vector<Buffer> state_bufs_;   // everything else that depends on the tokens processed (cleared by reset)
     // Activations for up to batch_cap_ tokens (one vector per token, consecutive).
     struct Act {
-        Buffer x, a, g, u, gu, qfull, kraw, vraw, q, qh, gate, scores, sh, zsum, part, mixed, z, alpha, beta, qkv, dn_o, logits;
+        Buffer x, a, g, u, gu, qfull, kraw, vraw, q, qh, gate, scores, sh, zsum, segz, segp, part, mixed, z, alpha, beta, qkv, dn_o, logits;
         Vec h, act, mix, dn_on, h_last;
         Vec post;   // a part's result after its post norm (Muse Glimmer), which then joins the residual
     } act_;
@@ -509,7 +533,25 @@ class GpuModel {
     // Sliding windows (Muse Glimmer; all of the same length): the attention kernels of a window
     // layer start at the page of the earliest position a sub-batch sees (window.glsl), with
     // workgroup counts of their own in indw_ and ind2w_ (laid out as ind_ and ind2_).
+    // 16 query heads to a key head (Muse Glimmer), half-precision cache: a batch's attention in one
+    // step (attn_fuse), a single query's with its heads as the tile (attn_weigh1, attn_vsum1_s),
+    // the key cache by row. No scores of a batch go through memory, so a context costs little
+    // beyond its caches.
+    bool fuse_ = false;
+    void record_attention_fused(Pass &pass, Layer &l);
+    uint32_t fused_counts(uint32_t pos0, int n, uint32_t *w, uint32_t *sb, bool windowed) const;
+    uint64_t attn_bytes_per_pos() const;   // scores, weights and partial sums, per position of the context
     uint32_t window_ = 0;
+    // The window layers' passes count positions from the page where the window of the batch's
+    // first query starts: a control buffer, page table and sub-batches of their own, so that
+    // their kernels see a short context wherever the batch is.
+    Buffer ctlw_, ptw_, subw_;
+    std::vector<std::pair<Buffer, Buffer>> wcaches_;
+    std::vector<uint32_t> wpage_ref_, wfree_;
+    uint32_t wstride_ = 0;   // positions the window layers' caches hold
+    uint64_t wpool_ = 0, seq_clock_ = 0;   // the same as wanted before the context is sized
+    static constexpr uint32_t k_window_pool = 48 * 1024;   // that many by default: a dozen conversations' windows, or older pages
+    static constexpr int k_window_keep = 65536;   // a sequence keeps a window each so many positions (a place to branch off)
     Buffer indw_, ind2w_;
     uint32_t win_lo(uint32_t first_pos) const { return window_ == 0 || first_pos + 1 <= window_ ? 0 : (first_pos + 1 - window_) / page_ * page_; }
     int batch_ = 1, batch_cap_ = 8, q_batch_ = 1;   // tokens per batch; allocated capacity; queries scored together
@@ -524,6 +566,17 @@ class GpuModel {
     bool wmma_ = false;   // device has the matrix instructions and they are allowed
     bool attn_wmma_ = false;   // attention of a batch on them as well (half-precision cache; attn_score_w / attn_vsum_w)
     static constexpr uint32_t k_attn_tile = 16;   // queries scored together there
+    // Room for partial sums, in pages times tiles of 16 queries: a whole batch of 256 up to 65,536
+    // positions, 16 queries at a million. More sub-batches than one leave the card waiting for the
+    // last workgroups of each.
+    static constexpr uint32_t k_fuse_sums = 1040;
+    uint32_t fuse_cap_ = 0;
+    static constexpr uint32_t k_fuse_jobs = 2048;   // chunks in a pass, at most
+    uint32_t fuse_chunk_ = 16;   // pages times tiles of 16 queries whose scores are in memory at a time
+    static constexpr uint32_t k_fuse_dims = 2;   // blocks of 16 dimensions per workgroup of attn_vsum1_s
+    static constexpr uint32_t k_fuse_step = 2;   // tiles of 16 positions that attn_vsum1_s loads together
+    static constexpr uint32_t k_fuse_pad =
+        80;   // a row of one query's scores is longer than the context by that: rows a multiple of 4 KiB apart share cache sets
     static constexpr uint32_t k_attn_hpw = 2;   // query heads per workgroup of attn_vsum_w
     // Query heads per workgroup of attn_score_w: all that share a key head, up to 6; 16 in groups of 8.
     uint32_t attn_heads_w() const { return std::min<uint32_t>((uint32_t)(d_.n_head / d_.n_head_kv), 8); }

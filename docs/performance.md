@@ -170,15 +170,22 @@ llama.cpp is a1798ca from its master branch (Vulkan, flash attention, `-ngl 99`)
 `llama-bench -p 512 -d DEPTH`; gfxi with `gfxi bench --skip DEPTH` (over an all-zero cache), each
 at its default batch (gfxi 256, llama.cpp 512).
 
-| | gfxi | llama.cpp, Vulkan (a1798ca) |
-|---|---|---|
-| Generation, at the start / 16,384 / 65,536 tokens in | 53.7 / 50.7 / 47.0 tok/s | 51.1 / 50.2 / 48.0 |
-| Prompt, 512 tokens at the same depths | 1,280 / 1,039 / 617 tok/s | 1,057 / 895 / 714 |
+| Tokens in the context | Generation, gfxi | llama.cpp (a1798ca) | Prompt, gfxi | llama.cpp |
+|---|---|---|---|---|
+| 0 | 54.5 tok/s | 51.1 | 1,314 tok/s | 1,057 |
+| 16,384 | 52.8 | 50.2 | 1,118 | 895 |
+| 65,536 | 50.2 | 48.0 | 852 | 714 |
+| 131,072 | 47.1 | 45.3 | 645 | 563 |
+| 262,144 | 41.5 | 40.9 | 422 | 369 |
+| 540,000 | 32.9 | not measured | 177 | not measured |
 
-At 65,536 tokens llama.cpp is ahead. Before [item 40](lab-notes.md#item-40) gfxi did 39.8 tok/s
-and 336 on prompts at 16,384 tokens. In the server, a first request of Claude Code (15,357 tokens)
-was read in 13.6 s. The default context is 172,032 tokens: the window layers still keep every
-position (53 KB a token over all layers).
+llama.cpp's rows from 131,072 on are single runs of 32 tokens. Beyond 131,072 tokens gfxi cuts its
+batches (to 128, and 64 at the end) to keep each submission far below the driver's two seconds.
+
+The default context is 559,104 tokens (`--ctx max` with the half-precision cache on 24 GB; 8.8 GiB,
+nothing in system memory): the 39 window layers share a pool of 49,152 positions, the other 13
+take 13 KB a token ([item 41](lab-notes.md#item-41)). A real first request of Claude Code
+(15,367 tokens) was read in 13.3 s, and 44,973 tokens on top of it in 47.2 s.
 
 ## Where the limits are
 
