@@ -39,7 +39,7 @@ class RefModel {
   private:
     const float *weights(const TensorInfo *t);
     void matvec(const TensorInfo *w, const float *x, float *y, const TensorInfo *bias = nullptr);
-    void rms_norm(const float *x, const TensorInfo *w, float *y, int n, int groups = 1);
+    void rms_norm(const float *x, const TensorInfo *w, float *y, int n, int groups = 1, float eps = -1);   // eps < 0: the model's
     void rope(float *x, int n_heads, int pos) const;
     void attention(int il, int slot, const float *h, float *out);
     void linear_attention(int il, int slot, const float *h, float *out);

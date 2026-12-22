@@ -163,6 +163,23 @@ a batch of 1,024). The server's default context is 24,576 tokens at batches of 2
 machine: the memory the card can map (the kernel's GTT limit, half the RAM) holds the
 experts with room for little else.
 
+## Muse Glimmer 1.5
+
+`Muse-Glimmer-1.5-30B-UD-Q4_K_XL` (13.89 GiB on the card, all Q4_K), card at stock, 2026-12-22.
+llama.cpp is a1798ca from its master branch (Vulkan, flash attention, `-ngl 99`), measured with
+`llama-bench -p 512 -d DEPTH`; gfxi with `gfxi bench --skip DEPTH` (over an all-zero cache), each
+at its default batch (gfxi 256, llama.cpp 512).
+
+| | gfxi | llama.cpp, Vulkan (a1798ca) |
+|---|---|---|
+| Generation, at the start / 16,384 / 65,536 tokens in | 53.7 / 50.7 / 47.0 tok/s | 51.1 / 50.2 / 48.0 |
+| Prompt, 512 tokens at the same depths | 1,280 / 1,039 / 617 tok/s | 1,057 / 895 / 714 |
+
+At 65,536 tokens llama.cpp is ahead. Before [item 40](lab-notes.md#item-40) gfxi did 39.8 tok/s
+and 336 on prompts at 16,384 tokens. In the server, a first request of Claude Code (15,357 tokens)
+was read in 13.6 s. The default context is 172,032 tokens: the window layers still keep every
+position (53 KB a token over all layers).
+
 ## Where the limits are
 
 Generation cannot be much faster on this card with any engine: every token reads all 16.5 GB of

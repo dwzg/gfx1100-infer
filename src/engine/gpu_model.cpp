@@ -39,7 +39,7 @@ GpuModel::GpuModel(Device &dev, const GGUF &g, const ModelDesc &desc, int n_ctx,
     // Attention of a batch on the matrix instructions. The half-precision cache's values are tiles
     // as they are; the 8-bit cache's are multiplied out in shared memory (GFX_NO_ATTN_WMMA8: not for it).
     attn_wmma_ = wmma_ && !wmma_emu_ && (!kv8_ || !env(Env::NO_ATTN_WMMA8)) && d_.n_attn_layers() > 0 && d_.head_dim % 64 == 0 &&
-                 d_.n_head / d_.n_head_kv <= 6 && batch_ >= (int)k_attn_tile && !env(Env::NO_ATTN_WMMA);
+                 (d_.n_head / d_.n_head_kv <= 6 || d_.n_head / d_.n_head_kv % 8 == 0) && batch_ >= (int)k_attn_tile && !env(Env::NO_ATTN_WMMA);
 
     layers_.resize(d_.n_layer);
     for (int il = 0; il < d_.n_layer; il++) {
@@ -87,8 +87,27 @@ GpuModel::GpuModel(Device &dev, const GGUF &g, const ModelDesc &desc, int n_ctx,
             state_bytes_ += l.state.size + l.hist.size;
             state_bufs_.push_back(l.state);
             state_bufs_.push_back(l.hist);
+        } else if (ld.wgate) {
+            // The output gate's rows go after each head's query rows (as Qwen 3.5 has them in its Q projection).
+            if (ld.wgate->type != ld.wq->type || ld.bq) throw std::runtime_error("an attention gate in another format than the queries is not supported yet");
+            const TypeInfo *ti = type_info(ld.wq->type);
+            const uint64_t row_bytes = ld.wq->dim(0) / ti->block_elems * ti->block_bytes, hd = (uint64_t)d_.head_dim, head = hd * row_bytes;
+            std::vector<uint8_t> both(2 * ld.wq->nbytes);
+            for (int h = 0; h < d_.n_head; h++) {
+                memcpy(&both[2 * h * head], ld.wq->data + h * head, head);
+                memcpy(&both[(2 * h + 1) * head], ld.wgate->data + h * head, head);
+            }
+            TensorInfo t = *ld.wq;
+            t.name += " + gate";
+            t.dims = {ld.wq->dim(0), 2 * ld.wq->dim(1)};
+            t.data = both.data();
+            t.nbytes = both.size();
+            t.nelems = 2 * ld.wq->nelems;
+            l.wq = load_matrix(&t);
         } else {
             l.wq = load_matrix(ld.wq, ld.bq);
+        }
+        if (!ld.recurrent) {
             l.wk = load_matrix(ld.wk, ld.bk);
             l.wv = load_matrix(ld.wv, ld.bv);
             l.wo = load_matrix(ld.wo, ld.bo);
@@ -100,13 +119,31 @@ GpuModel::GpuModel(Device &dev, const GGUF &g, const ModelDesc &desc, int n_ctx,
                 l.qk_norm = dev_.alloc(both.size() * 4);
                 dev_.upload(l.qk_norm, both.data(), both.size() * 4);
             }
+            l.window = (uint32_t)ld.window;
+            l.rope = ld.rope;
+            if (l.window && window_ && l.window != window_) throw std::runtime_error("sliding windows of different lengths are not supported");
+            if (l.window) window_ = l.window;
         }
+        if (ld.attn_post_norm) l.attn_post = load_vector(ld.attn_post_norm);
+        if (ld.ffn_post_norm) l.ffn_post = load_vector(ld.ffn_post_norm);
+    }
+    if (window_) {
+        // the window layers' workgroup counts (as ind_ and ind2_, which init_batching made)
+        indw_ = dev_.alloc_host(32ull * batch_cap_);
+        ind2w_ = dev_.alloc_host(64ull * batch_cap_);
+    }
+    if (d_.embd_norm) {
+        std::vector<float> ones(d_.n_embd, 1.0f);
+        ones_ = dev_.alloc(4ull * d_.n_embd);
+        dev_.upload(ones_, ones.data(), 4ull * d_.n_embd);
     }
     output_norm_ = load_vector(d_.output_norm);
     output_ = load_matrix(d_.output);
 
-    const uint64_t fixed = 4ull * batch_cap_ * (4 * d_.n_embd + 4 * d_.n_ff + 8 * d_.n_head * d_.head_dim + 4 * d_.dn_conv_dim()) + 4ull * d_.n_vocab +
-                           2 * k_scores_budget + (16ull << 20);
+    // act_.post (Muse Glimmer) with its half copy: about 7 bytes an element
+    const uint64_t post_bytes = d_.layers.empty() || !d_.layers[0].attn_post_norm ? 0 : 7ull * batch_cap_ * d_.n_embd;
+    const uint64_t fixed = 4ull * batch_cap_ * (4 * d_.n_embd + 4 * d_.n_ff + 8 * d_.n_head * d_.head_dim + 4 * d_.dn_conv_dim()) + post_bytes +
+                           4ull * d_.n_vocab + 2 * k_scores_budget + (16ull << 20);
     init_context(reserve_bytes, fixed, d_.n_attn_layers());
     size_t ci = 0;
     for (Layer &l : layers_)
@@ -377,8 +414,22 @@ uint32_t GpuModel::prep_batch(const int32_t *tokens, int n, uint32_t pos0) {
     for (uint32_t q0 = 0, sub = 0; q0 < (uint32_t)n; q0 += q_batch_, sub++) {
         uint32_t nb = std::min<uint32_t>(q_batch_, n - q0), last_pos = pos0 + q0 + nb - 1;
         // a single query's scores: a workgroup per key head and segment of its dimensions
-        uint32_t v[8] = {last_pos / 64 + 1, (uint32_t)d_.n_head_kv * (n == 1 ? score_parts_ : 1), nb, 0, last_pos / page_ + 1, (uint32_t)d_.n_head_kv, nb, 0};
+        uint32_t v[8] = {last_pos / 64 + 1,
+                         (uint32_t)d_.n_head_kv * (n == 1 ? score_parts_ : 1),
+                         nb,
+                         0,
+                         last_pos / page_ + 1,
+                         (uint32_t)d_.n_head_kv * (n == 1 ? (uint32_t)(d_.n_head / d_.n_head_kv) / vsum_heads1() : 1),
+                         nb,
+                         0};
         memcpy(ind + 8 * sub, v, sizeof v);
+        if (window_) {
+            // a window layer's: from the page of the earliest position the sub-batch sees
+            const uint32_t lo = win_lo(pos0 + q0);
+            v[0] -= lo / 64;
+            v[4] -= lo / page_;
+            memcpy((uint32_t *)indw_.mapped + 8 * sub, v, sizeof v);
+        }
     }
     uint32_t attn_subs = 0;
     if (attn_wmma_ && n >= (int)wmma_min_) {
@@ -398,9 +449,9 @@ uint32_t GpuModel::prep_batch(const int32_t *tokens, int n, uint32_t pos0) {
             const uint32_t last = pos0 + tq0 + (nq ? nq - 1 : 0);
             const uint32_t v[4] = {tq0, nq, row, segs * (uint32_t)(d_.n_head * d_.head_dim)};
             memcpy(sb, v, sizeof v);
-            // workgroups of: attn_score_w (32 positions, key head, 16 queries); attn_vsum_w (head group and 64 dimensions, page, 16 queries); attn_soft_h and attn_combine_h (head, query)
+            // workgroups of: attn_score_w (32 positions, key head and group of query heads, 16 queries); attn_vsum_w (head group and 64 dimensions, page, 16 queries); attn_soft_h and attn_combine_h (head, query)
             const uint32_t c[16] = {nq ? last / 32 + 1 : 0,
-                                    (uint32_t)d_.n_head_kv,
+                                    (uint32_t)d_.n_head_kv * (Gq / attn_heads_w()),
                                     tiles,
                                     0,
                                     nq ? (uint32_t)(d_.n_head_kv * n_hg * (d_.head_dim / 64)) : 0,
@@ -416,6 +467,15 @@ uint32_t GpuModel::prep_batch(const int32_t *tokens, int n, uint32_t pos0) {
                                     1,
                                     0};
             memcpy(w, c, sizeof c);
+            if (window_) {
+                // a window layer's: from the page of the earliest position the sub-batch sees
+                uint32_t cw[16];
+                memcpy(cw, c, sizeof c);
+                const uint32_t lo = win_lo(pos0 + tq0);
+                if (nq) cw[0] -= lo / 32;
+                cw[5] -= lo / page_;
+                memcpy((uint32_t *)ind2w_.mapped + 16 * s, cw, sizeof cw);
+            }
         }
     }
     return attn_subs;

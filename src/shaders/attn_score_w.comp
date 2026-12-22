@@ -13,7 +13,11 @@
 #include "common.glsl"
 #include "coopmat.glsl"
 layout(local_size_x = 32) in;
-layout(constant_id = 0) const uint G = 1u;       // query heads per key head, at most 8
+layout(constant_id = 0) const uint G = 1u;       // query heads per key head
+// Query heads per workgroup, at most 8 (their sums are held in registers); 0: all G. With more
+// heads than that (Muse Glimmer: 16) each group of them reads the keys again.
+layout(constant_id = 3) const uint HGS = 0u;
+const uint HG = HGS == 0u ? G : HGS;
 layout(binding = 0) readonly buffer BQ { float16_t qh[]; };  // queries, half precision, [query][head][hd]
 // KV8: the 8-bit cache. A head's planes are hd/4 words of four signed bytes and hd/64 words of
 // two half-precision scales (one per 32 dimensions); the lanes multiply them out into the same
@@ -35,16 +39,22 @@ layout(binding = 7) readonly buffer BC { uint ucnt[]; };      // [tile]
 #endif
 layout(push_constant) uniform PC { uint hd; uint stride; uint nh; uint page_shift; uint sub; uint window; } pc;   // window: RING only
 #include "key_cache.glsl"
+layout(constant_id = 2) const uint WIN = 0u;
+#include "window.glsl"
 #ifdef KV8
 shared f16vec4 kbuf[32 * 16];      // [position][64 dimensions], four values per element
 #else
 shared uvec2 kbuf[32 * 16];        // [position][64 dimensions], four values per element
 #endif
 void main() {
-    // Workgroup (x, y, z): positions 32x .. 32x+31, key head y, queries tq0 + 16z .. +15.
+    // Workgroup (x, y, z): positions 32x .. 32x+31, y = key head * groups + group of HG query heads, queries tq0 + 16z .. +15.
     uvec4 sp = subs[pc.sub];
     uint tq0 = sp.x, n_q = sp.y, row = sp.z;
-    uint lane = gl_LocalInvocationID.x, t0 = gl_WorkGroupID.x * 32u, t = t0 + lane, kvh = gl_WorkGroupID.y, lq0 = gl_WorkGroupID.z * 16u;
+    uint lane = gl_LocalInvocationID.x, t0 = gl_WorkGroupID.x * 32u, t = t0 + lane, kvh = gl_WorkGroupID.y / (G / HG), g0 = (gl_WorkGroupID.y % (G / HG)) * HG, lq0 = gl_WorkGroupID.z * 16u;
+#if !defined(RING) && !defined(GATHER)
+    t0 += win_lo(ctl.pos + tq0, 1u << pc.page_shift);   // a window layer's workgroups start at its window
+    t = t0 + lane;
+#endif
 #ifdef RING
     // The cache is a ring of `stride` places (Inkling's sliding-window layers): every place is
     // scored, and which of them count for a query is decided where the softmax is taken.
@@ -75,7 +85,7 @@ void main() {
 #else
     uint base = kvh * (pc.hd / 2u);
 #endif
-    uint qb = ((tq0 + lq0) * pc.nh + kvh * G) * pc.hd, qs = pc.nh * pc.hd;
+    uint qb = ((tq0 + lq0) * pc.nh + kvh * G + g0) * pc.hd, qs = pc.nh * pc.hd;
     CMACC c[16];
     for (uint j = 0u; j < 16u; j++) c[j] = CMACC(0.0);
     for (uint ch = 0u; ch < pc.hd / 64u; ch++) {
@@ -98,16 +108,16 @@ void main() {
             coopMatLoad(b0, kbuf, 4u * kt, 16u, gl_CooperativeMatrixLayoutColumnMajor);
             coopMatLoad(b1, kbuf, 16u * 16u + 4u * kt, 16u, gl_CooperativeMatrixLayoutColumnMajor);
             uint qo = qb + ch * 64u + 16u * kt;
-#define LA(a, g) coopMatLoad(a, qh, qo + min(g, G - 1u) * pc.hd, qs, gl_CooperativeMatrixLayoutRowMajor);
-#define MA(a, g) if (G > g) { c[2u * (g)] = coopMatMulAdd(a, b0, c[2u * (g)]); c[2u * (g) + 1u] = coopMatMulAdd(a, b1, c[2u * (g) + 1u]); }
-#define QG(g) if (G > g) { LA(a0, g) LA(a1, g + 1u) LA(a2, g + 2u) LA(a3, g + 3u) MA(a0, g) MA(a1, g + 1u) MA(a2, g + 2u) MA(a3, g + 3u) }
+#define LA(a, g) coopMatLoad(a, qh, qo + min(g, HG - 1u) * pc.hd, qs, gl_CooperativeMatrixLayoutRowMajor);
+#define MA(a, g) if (HG > g) { c[2u * (g)] = coopMatMulAdd(a, b0, c[2u * (g)]); c[2u * (g) + 1u] = coopMatMulAdd(a, b1, c[2u * (g) + 1u]); }
+#define QG(g) if (HG > g) { LA(a0, g) LA(a1, g + 1u) LA(a2, g + 2u) LA(a3, g + 3u) MA(a0, g) MA(a1, g + 1u) MA(a2, g + 2u) MA(a3, g + 3u) }
             QG(0u) QG(4u)
         }
         barrier();
     }
     // (query, position) tiles
-    uint so = (lq0 * pc.nh + kvh * G) * row + t0, ss = pc.nh * row;
-#define ST(g) if (G > g) { coopMatStore(c[2u * (g)], sc, so + (g) * row, ss, gl_CooperativeMatrixLayoutRowMajor); \
+    uint so = (lq0 * pc.nh + kvh * G + g0) * row + t0, ss = pc.nh * row;
+#define ST(g) if (HG > g) { coopMatStore(c[2u * (g)], sc, so + (g) * row, ss, gl_CooperativeMatrixLayoutRowMajor); \
                            coopMatStore(c[2u * (g) + 1u], sc, so + (g) * row + 16u, ss, gl_CooperativeMatrixLayoutRowMajor); }
     ST(0u) ST(1u) ST(2u) ST(3u) ST(4u) ST(5u) ST(6u) ST(7u)
 }

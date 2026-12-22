@@ -256,6 +256,9 @@ class GpuModel {
         Buffer g_mixed, g_qkv, g_alpha, g_beta;   // a guess's inputs to this layer's state update, per token (see eval_guess)
         bool has_qk_norm = false;
         bool masked = false;   // sparse attention (Qwen 4): the softmax skips the positions the indexer left out (mask_sel_)
+        uint32_t window = 0;   // a sliding window (Muse Glimmer): the softmax sees the last `window` positions only
+        bool rope = true;
+        Buffer attn_post, ffn_post;   // norms of the attention's and the feed-forward part's results (Muse Glimmer)
     };
     Matrix load_matrix(const TensorInfo *w, const TensorInfo *bias = nullptr);
     Buffer load_vector(const TensorInfo *t);
@@ -366,7 +369,11 @@ class GpuModel {
         int far = 0;   // Qwen 4: a query sees more than 32,768 blocks (1), 65,536 (2), 131,072 (3): which kernel chooses among them (q4_far)
     };
     bool record_norm(Pass &pass, const Buffer &xin, const Buffer &add, const Buffer &w, const Buffer &gt, const Vec &y, uint32_t len, uint32_t groups,
-                     bool half = false);
+                     bool half = false, float eps = -1.0f);   // eps < 0: the model's
+    // What a layer's last part leaves to be added to the residual: its result, or that after its post norm.
+    const Buffer &part_out() const { return act_.post.v.valid() ? act_.post.v : act_.a; }
+    void record_post_norm(Pass &pass, const Buffer &w);
+    void record_logit_cap(Program &p, const Buffer &y, uint64_t n);
     void record_delta_net(Pass &pass, Layer &l);
     void record_attention(Pass &pass, Layer &l);
     void record_ffn(Pass &pass, Layer &l);
@@ -496,7 +503,15 @@ class GpuModel {
     struct Act {
         Buffer x, a, g, u, gu, qfull, kraw, vraw, q, qh, gate, scores, sh, zsum, part, mixed, z, alpha, beta, qkv, dn_o, logits;
         Vec h, act, mix, dn_on, h_last;
+        Vec post;   // a part's result after its post norm (Muse Glimmer), which then joins the residual
     } act_;
+    Buffer ones_;   // n_embd ones: the weight of a norm that has none
+    // Sliding windows (Muse Glimmer; all of the same length): the attention kernels of a window
+    // layer start at the page of the earliest position a sub-batch sees (window.glsl), with
+    // workgroup counts of their own in indw_ and ind2w_ (laid out as ind_ and ind2_).
+    uint32_t window_ = 0;
+    Buffer indw_, ind2w_;
+    uint32_t win_lo(uint32_t first_pos) const { return window_ == 0 || first_pos + 1 <= window_ ? 0 : (first_pos + 1 - window_) / page_ * page_; }
     int batch_ = 1, batch_cap_ = 8, q_batch_ = 1;   // tokens per batch; allocated capacity; queries scored together
     uint32_t part_stride_ = 0;
     uint32_t attn_cap_tiles_ = 1;   // tiles of 16 queries whose scores and partial sums fit at the full context (matrix-instruction attention)
@@ -510,6 +525,14 @@ class GpuModel {
     bool attn_wmma_ = false;   // attention of a batch on them as well (half-precision cache; attn_score_w / attn_vsum_w)
     static constexpr uint32_t k_attn_tile = 16;   // queries scored together there
     static constexpr uint32_t k_attn_hpw = 2;   // query heads per workgroup of attn_vsum_w
+    // Query heads per workgroup of attn_score_w: all that share a key head, up to 6; 16 in groups of 8.
+    uint32_t attn_heads_w() const { return std::min<uint32_t>((uint32_t)(d_.n_head / d_.n_head_kv), 8); }
+    // Query heads per workgroup of the single query's value sum: all that share a value head, up to
+    // 8; of more, two, which then take 32 positions a step (attn_vsum1_32; attn_vsum.comp).
+    uint32_t vsum_heads1() const {
+        const uint32_t G = (uint32_t)(d_.n_head / d_.n_head_kv);
+        return G > 8 && G % 2 == 0 ? 2 : G;
+    }
     bool wmma_emu_ = false;   // testing: run that path with the matrix calls emulated
     std::vector<uint32_t> wmma_ok_;   // tensor types whose kernel passed the on-device check
     std::string wmma_report_;

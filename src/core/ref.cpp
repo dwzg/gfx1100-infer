@@ -97,12 +97,13 @@ void RefModel::matvec(const TensorInfo *w, const float *x, float *y, const Tenso
 }
 
 // RMS normalisation over `groups` consecutive spans of n elements, with a weight of n elements.
-void RefModel::rms_norm(const float *x, const TensorInfo *w, float *y, int n, int groups) {
+void RefModel::rms_norm(const float *x, const TensorInfo *w, float *y, int n, int groups, float eps) {
     const float *g = w ? weights(w) : nullptr;
+    if (eps < 0) eps = d_.norm_eps;
     for (int k = 0; k < groups; k++, x += n, y += n) {
         double ss = 0;
         for (int i = 0; i < n; i++) ss += (double)x[i] * x[i];
-        float scale = 1.0f / std::sqrt((float)(ss / n) + d_.norm_eps);
+        float scale = 1.0f / std::sqrt((float)(ss / n) + eps);
         for (int i = 0; i < n; i++) y[i] = x[i] * scale * (g ? g[i] : 1.0f);
     }
 }
@@ -122,12 +123,16 @@ void RefModel::rope(float *x, int n_heads, int pos) const {
 
 void RefModel::attention(int il, int slot, const float *h, float *out) {
     const LayerDesc &l = d_.layers[il];
-    int hd = d_.head_dim, nh = d_.n_head, nkv = d_.n_head_kv, qw = d_.q_has_gate ? 2 * hd : hd, pos = n_past_;
+    int hd = d_.head_dim, nh = d_.n_head, nkv = d_.n_head_kv, qw = d_.q_has_gate && !l.wgate ? 2 * hd : hd, pos = n_past_;
     std::vector<float> qfull((size_t)nh * qw), q((size_t)nh * hd), gate, k((size_t)nkv * hd), v((size_t)nkv * hd);
     matvec(l.wq, h, qfull.data(), l.bq);
     matvec(l.wk, h, k.data(), l.bk);
     matvec(l.wv, h, v.data(), l.bv);
-    if (d_.q_has_gate) {
+    if (l.wgate) {
+        gate.resize((size_t)nh * hd);
+        matvec(l.wgate, h, gate.data());
+        q = qfull;
+    } else if (d_.q_has_gate) {
         gate.resize((size_t)nh * hd);
         for (int i = 0; i < nh; i++) {
             memcpy(&q[(size_t)i * hd], &qfull[(size_t)i * qw], hd * 4);
@@ -136,8 +141,10 @@ void RefModel::attention(int il, int slot, const float *h, float *out) {
     } else q = qfull;
     if (l.q_norm) rms_norm(q.data(), l.q_norm, q.data(), hd, nh);
     if (l.k_norm) rms_norm(k.data(), l.k_norm, k.data(), hd, nkv);
-    rope(q.data(), nh, pos);
-    rope(k.data(), nkv, pos);
+    if (l.rope) {
+        rope(q.data(), nh, pos);
+        rope(k.data(), nkv, pos);
+    }
     if (probe) {
         probe(il, "q", q.data(), q.size());
         probe(il, "k", k.data(), k.size());
@@ -155,18 +162,19 @@ void RefModel::attention(int il, int slot, const float *h, float *out) {
         int kvh = (int)i / (nh / nkv);
         std::vector<float> p(pos + 1);
         float mx = -INFINITY;
-        for (int t = 0; t <= pos; t++) {
+        const int t0 = l.window > 0 ? std::max(0, pos - l.window + 1) : 0;   // a sliding window: the last `window` positions
+        for (int t = t0; t <= pos; t++) {
             p[t] = dot(&q[i * hd], K + t * row + (size_t)kvh * hd, hd) * scale;
             mx = std::max(mx, p[t]);
         }
         float sum = 0;
-        for (int t = 0; t <= pos; t++) {
+        for (int t = t0; t <= pos; t++) {
             p[t] = std::exp(p[t] - mx);
             sum += p[t];
         }
         float *o = &mix[i * hd];
         std::fill(o, o + hd, 0.0f);
-        for (int t = 0; t <= pos; t++) {
+        for (int t = t0; t <= pos; t++) {
             float w = p[t] / sum;
             const float *vt = V + t * row + (size_t)kvh * hd;
             for (int d = 0; d < hd; d++) o[d] += w * vt[d];
@@ -244,6 +252,7 @@ void RefModel::eval_one(int32_t token) {
         if ((size_t)n % ti->block_elems) throw std::runtime_error("embedding rows are not block aligned");
         if (!dequantize(d_.tok_embd->type, d_.tok_embd->data + (size_t)token * (n / ti->block_elems) * ti->block_bytes, x_.data(), n))
             throw std::runtime_error("no decoder for the embedding table");
+        if (d_.embd_norm) rms_norm(x_.data(), nullptr, x_.data(), n);
     }
     std::vector<float> h(n), a(n), g(d_.n_ff), u(d_.n_ff);
     for (int il = 0; il < d_.n_layer; il++) {
@@ -251,6 +260,7 @@ void RefModel::eval_one(int32_t token) {
         rms_norm(x_.data(), l.attn_norm, h.data(), n);
         if (l.recurrent) linear_attention(il, slot_[il], h.data(), a.data());
         else attention(il, slot_[il], h.data(), a.data());
+        if (l.attn_post_norm) rms_norm(a.data(), l.attn_post_norm, a.data(), n, 1, d_.post_norm_eps);
         if (probe) probe(il, "attn_out", a.data(), n);
         for (int i = 0; i < n; i++) x_[i] += a[i];
         rms_norm(x_.data(), l.ffn_norm, h.data(), n);
@@ -258,6 +268,7 @@ void RefModel::eval_one(int32_t token) {
         matvec(l.ffn_up, h.data(), u.data());
         for (int i = 0; i < d_.n_ff; i++) g[i] = silu(g[i]) * u[i];
         matvec(l.ffn_down, g.data(), a.data());
+        if (l.ffn_post_norm) rms_norm(a.data(), l.ffn_post_norm, a.data(), n, 1, d_.post_norm_eps);
         for (int i = 0; i < n; i++) x_[i] += a[i];
         if (probe) probe(il, "layer_out", x_.data(), n);
     }
@@ -270,6 +281,7 @@ const std::vector<float> &RefModel::eval(const int32_t *tokens, int n) {
     std::vector<float> h(d_.n_embd);
     rms_norm(x_.data(), d_.output_norm, h.data(), d_.n_embd);
     matvec(d_.output, h.data(), logits_.data());
+    cap_logits(d_, logits_.data(), d_.n_vocab);
     return logits_;
 }
 

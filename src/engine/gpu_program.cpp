@@ -41,16 +41,24 @@ Program &GpuModel::program(int n_tokens, bool all_logits, uint32_t attn_subs, bo
     Pass pass{*slot, N, all_logits, attn_subs, wmma_ && !wmma_ok_.empty() && N >= wmma_min_, (N + k_wmma_tile - 1) / k_wmma_tile * k_wmma_tile};
     Program &p = pass.p;
     Act &a = act_;
-    p.copy(embd_.sub(0, 4ull * N * n), a.x.sub(0, 4ull * N * n));
     seg_ = !env(Env::NO_SEG);
     watch_sums(p);
+    p.copy(embd_.sub(0, 4ull * N * n), a.x.sub(0, 4ull * N * n));
+    if (d_.embd_norm) {
+        // Muse Glimmer: the embedding is normalised first (a norm without weight)
+        p.label("norm");
+        record_norm(pass, a.x, Buffer{}, ones_, Buffer{}, a.h, n, N);
+        p.copy(a.h.v.sub(0, 4ull * N * n), a.x.sub(0, 4ull * N * n));
+    }
     for (int il = 0; il < d_.n_layer; il++) {
         Layer &l = layers_[il];
         p.label("norm");
-        if (!record_norm(pass, a.x, il > 0 ? a.a : Buffer{}, l.attn_norm, Buffer{}, a.h, n, N, pass.halves) && pass.halves) to_half(p, a.h, n, pass.n16);
+        if (!record_norm(pass, a.x, il > 0 ? part_out() : Buffer{}, l.attn_norm, Buffer{}, a.h, n, N, pass.halves) && pass.halves) to_half(p, a.h, n, pass.n16);
         if (l.recurrent) record_delta_net(pass, l);
         else record_attention(pass, l);
+        if (l.attn_post.valid()) record_post_norm(pass, l.attn_post);
         record_ffn(pass, l);
+        if (l.ffn_post.valid()) record_post_norm(pass, l.ffn_post);
     }
     record_output(pass, no_logits);
     p.finish();
@@ -62,8 +70,9 @@ Program &GpuModel::program(int n_tokens, bool all_logits, uint32_t attn_subs, bo
 // Normalise `groups` spans of `len` elements into y, with its 16-element block sums. Returns
 // whether it also wrote y in half precision (asked for with `half`).
 bool GpuModel::record_norm(Pass &pass, const Buffer &xin, const Buffer &add, const Buffer &w, const Buffer &gt, const Vec &y, uint32_t len, uint32_t groups,
-                           bool half) {
+                           bool half, float eps) {
     Program &p = pass.p;
+    if (eps < 0) eps = d_.norm_eps;
     if (len % 16 == 0 && len <= 8192 && !gt.valid() && !env(Env::NORM_OLD)) {
         // A product still waiting for its partial results to be summed is summed by the norm itself.
         half = half && y.h.valid();
@@ -71,7 +80,7 @@ bool GpuModel::record_norm(Pass &pass, const Buffer &xin, const Buffer &add, con
             uint32_t n, segs, seg_stride;
             float eps;
             uint32_t flags, wgroups;
-        } pc{len, add.valid() ? 1u : 0u, 0, d_.norm_eps, half ? 1u : 0u, 1};
+        } pc{len, add.valid() ? 1u : 0u, 0, eps, half ? 1u : 0u, 1};
         Buffer addend = add.valid() ? add : dummy_;
         for (size_t i = 0; i < sums_.size(); i++) {
             const PendingSum &ps = sums_[i];
@@ -87,9 +96,16 @@ bool GpuModel::record_norm(Pass &pass, const Buffer &xin, const Buffer &add, con
         return half;
     }
     flush_sums(p);
-    PcNorm pc{len, (add.valid() ? 1u : 0u) | (gt.valid() ? 2u : 0u) | 4u, d_.norm_eps};
+    PcNorm pc{len, (add.valid() ? 1u : 0u) | (gt.valid() ? 2u : 0u) | 4u, eps};
     p.dispatch(dev_.pipeline("norm"), {W(xin), R(add.valid() ? add : dummy_), R(w), R(gt.valid() ? gt : dummy_), W(y.v), W(y.s)}, &pc, sizeof pc, groups);
     return false;
+}
+
+// A part's result in act_.a normalised into act_.post (Muse Glimmer's norms after the attention
+// and after the feed-forward part), which the next norm adds to the residual.
+void GpuModel::record_post_norm(Pass &pass, const Buffer &w) {
+    pass.p.label("norm");
+    record_norm(pass, act_.a, Buffer{}, w, Buffer{}, act_.post, d_.n_embd, pass.N, false, d_.post_norm_eps);
 }
 
 // A gated delta-net layer: its four products, the convolution and normalisation of what they
@@ -178,7 +194,18 @@ void GpuModel::record_attention(Pass &pass, Layer &l) {
     // One query: the kernels that read the caches in waves of 64 like the single-token matrix
     // kernels (0 of 15 runs deviated with them at 64; deep in a context a token is 0.5 ms faster).
     const uint32_t wq = N == 1 ? wave_single() : 0;
-    const Pipeline *p_soft = dev_.pipeline("attn_soft", {}, wq);   // attn_soft_p below
+    // A sliding window (Muse Glimmer): a specialisation constant of each kernel, which then starts
+    // at the window's first page (window.glsl), with workgroup counts of their own.
+    const uint32_t win = l.window;
+    const Buffer &ind1 = win ? indw_ : ind_, &ind2 = win ? ind2w_ : ind2_;
+    auto spec = [&](std::vector<uint32_t> s, uint32_t id, std::vector<uint32_t> extra = {}) {
+        if (!win) return s;
+        s.resize(id, 0u);
+        s.push_back(win);
+        s.insert(s.end(), extra.begin(), extra.end());
+        return s;
+    };
+    const Pipeline *p_soft = dev_.pipeline("attn_soft", spec({}, 1, {page_}), wq);   // attn_soft_p below
     // A single query has kernels of its own, whose weights and query come through the scalar path.
     const std::string one = N == 1 && !env(Env::ATTN_OLD) ? "1" : "", k8 = kv8_ ? "_kv8" : "";
     // Qwen 4's sparse attention: scores and value sums only for the positions the indexer's
@@ -188,10 +215,11 @@ void GpuModel::record_attention(Pass &pass, Layer &l) {
     const std::string g1 = gather1 ? "_g" : "";
     // one query, with lists or without a mask: its scores in segments of the dimensions (score_parts_)
     const bool parts = score_parts_ > 1 && N == 1 && (gather1 || !masked);
-    const Pipeline *p_score = parts ? dev_.pipeline("attn_score1" + g1 + "_p" + k8, {G, key_shift_, score_parts_}, wq)
-                                    : dev_.pipeline("attn_score" + one + g1 + k8, {G, key_shift_}, wq);
-    const Pipeline *p_vsum = dev_.pipeline("attn_vsum" + one + g1 + k8, {(uint32_t)(kv8_ ? hd / 4 : hd / 2), G}, wq);
-    const Pipeline *p_combine = dev_.pipeline("attn_combine", {(uint32_t)hd});
+    const Pipeline *p_score = parts ? dev_.pipeline("attn_score1" + g1 + "_p" + k8, spec({G, key_shift_, score_parts_}, 3), wq)
+                                    : dev_.pipeline("attn_score" + one + g1 + k8, spec({G, key_shift_}, 3), wq);
+    const Pipeline *p_vsum = dev_.pipeline("attn_vsum" + one + g1 + k8 + (!one.empty() && !kv8_ && vsum_heads1() < G ? "_32" : ""),
+                                           {(uint32_t)(kv8_ ? hd / 4 : hd / 2), G, win, N == 1 ? vsum_heads1() : G}, wq);
+    const Pipeline *p_combine = dev_.pipeline("attn_combine", spec({(uint32_t)hd}, 1));
     const Pipeline *p_prep = dev_.pipeline(kv8_ ? "attn_prep_kv8" : "attn_prep", {(uint32_t)hd, key_shift_});
     p.label("attn.q");
     if (pass.q_done == 0) matmul(p, l.wq, a.h, a.qfull, N);
@@ -209,7 +237,7 @@ void GpuModel::record_attention(Pass &pass, Layer &l) {
                   (uint32_t)nh,
                   (uint32_t)nkv,
                   (uint32_t)qw,
-                  (uint32_t)d_.rope_dim,
+                  l.rope ? (uint32_t)d_.rope_dim : 0u,
                   (l.has_qk_norm ? 1u : 0u) | (d_.q_has_gate ? 2u : 0u) | (d_.rope_half_split ? 4u : 0u) | (attn_w && !env(Env::NO_ZERO_AHEAD) ? 8u : 0u),
                   d_.norm_eps,
                   stride_,
@@ -259,8 +287,8 @@ void GpuModel::record_attention(Pass &pass, Layer &l) {
                                 {R(a.qh), R(l.kc), R(ctl_), W(a.scores), R(pt_), R(subs), R(gather_list_), R(gather_cnt_)}, &ps, sizeof ps,
                                 inds.sub(64ull * sub, 12));
         else
-            p.dispatch_indirect(dev_.pipeline("attn_score_w" + k8, {G, key_shift_}, 32), {R(a.qh), R(l.kc), R(ctl_), W(a.scores), R(pt_), R(sub_)}, &ps, 20,
-                                ind2_.sub(64ull * sub, 12));
+            p.dispatch_indirect(dev_.pipeline("attn_score_w" + k8, {G, key_shift_, win, attn_heads_w()}, 32),
+                                {R(a.qh), R(l.kc), R(ctl_), W(a.scores), R(pt_), R(sub_)}, &ps, 20, ind2.sub(64ull * sub, 12));
         struct {
             uint32_t nh;
             float scale;
@@ -275,7 +303,9 @@ void GpuModel::record_attention(Pass &pass, Layer &l) {
         else if (masked)
             p.dispatch_indirect(dev_.pipeline("attn_soft_hm"), {R(ctl_), R(a.scores), W(a.zsum), W(a.sh), R(sub_), R(mask_sel_)}, &pf, 20,
                                 ind2_.sub(64ull * sub + 32, 12));
-        else p.dispatch_indirect(dev_.pipeline("attn_soft_h"), {R(ctl_), R(a.scores), W(a.zsum), W(a.sh), R(sub_)}, &pf, 12, ind2_.sub(64ull * sub + 32, 12));
+        else
+            p.dispatch_indirect(dev_.pipeline("attn_soft_h", spec({}, 1, {page_})), {R(ctl_), R(a.scores), W(a.zsum), W(a.sh), R(sub_)}, &pf, 12,
+                                ind2.sub(64ull * sub + 32, 12));
         struct {
             uint32_t hd, nh, nkv, seg, sub, window;
         } pv{(uint32_t)hd, (uint32_t)nh, (uint32_t)nkv, page_, sub, gather_cap_};
@@ -284,12 +314,12 @@ void GpuModel::record_attention(Pass &pass, Layer &l) {
                                 {R(l.vc), R(a.sh), R(ctl_), W(a.part), R(pt_), R(subs), R(gather_list_), R(gather_cnt_)}, &pv, sizeof pv,
                                 inds.sub(64ull * sub + 16, 12));
         else
-            p.dispatch_indirect(dev_.pipeline("attn_vsum_w" + k8, {G, k_attn_hpw}, 32), {R(l.vc), R(a.sh), R(ctl_), W(a.part), R(pt_), R(sub_)}, &pv, 20,
-                                ind2_.sub(64ull * sub + 16, 12));
+            p.dispatch_indirect(dev_.pipeline("attn_vsum_w" + k8, spec({G, k_attn_hpw}, 2), 32), {R(l.vc), R(a.sh), R(ctl_), W(a.part), R(pt_), R(sub_)}, &pv,
+                                20, ind2.sub(64ull * sub + 16, 12));
         PcCombine pcb{(uint32_t)hd, (uint32_t)nh, page_, (d_.q_has_gate ? 1u : 0u) | (gather ? 2u : 0u), 0, sub, 0};
-        p.dispatch_indirect(dev_.pipeline("attn_combine_h", {(uint32_t)hd}),
+        p.dispatch_indirect(dev_.pipeline("attn_combine_h", spec({(uint32_t)hd}, 1)),
                             {R(a.part), R(a.zsum), R(a.gate), R(ctl_), W(a.mix.v), W(a.mix.s), W(a.mix.h), R(subs)}, &pcb, sizeof pcb,
-                            inds.sub(64ull * sub + 48, 12));
+                            (gather ? inds : ind2).sub(64ull * sub + 48, 12));
     }
     for (uint32_t q0 = 0, sub = 0; !attn_w && q0 < N; q0 += q_batch_, sub++) {
         uint32_t nb = std::min<uint32_t>(q_batch_, N - q0);
@@ -302,8 +332,8 @@ void GpuModel::record_attention(Pass &pass, Layer &l) {
                        nkv * (parts ? score_parts_ : 1), nb);
         else if (parts)
             p.dispatch_indirect(p_score, {R(a.q), R(l.kc), R(ctl_), W(a.scores), R(pt_), R(dummy_), R(dummy_), W(sp)}, &ps, sizeof ps,
-                                ind_.sub(32ull * sub, 12));
-        else p.dispatch_indirect(p_score, {R(a.q), R(l.kc), R(ctl_), W(a.scores), R(pt_)}, &ps, sizeof ps, ind_.sub(32ull * sub, 12));
+                                ind1.sub(32ull * sub, 12));
+        else p.dispatch_indirect(p_score, {R(a.q), R(l.kc), R(ctl_), W(a.scores), R(pt_)}, &ps, sizeof ps, ind1.sub(32ull * sub, 12));
         if (gather1) {
             struct {
                 uint32_t n_ctx, nh, tq0, sel_stride, kpool;
@@ -323,8 +353,8 @@ void GpuModel::record_attention(Pass &pass, Layer &l) {
         } else {
             PcSoft pf{stride_, (uint32_t)nh, q0};
             if (parts)
-                p.dispatch(dev_.pipeline("attn_soft_p", {score_parts_}, wq), {R(ctl_), W(a.scores), W(a.zsum), R(dummy_), R(dummy_), R(dummy_), R(sp)}, &pf,
-                           sizeof pf, nh, nb);
+                p.dispatch(dev_.pipeline("attn_soft_p", spec({score_parts_}, 1, {page_}), wq),
+                           {R(ctl_), W(a.scores), W(a.zsum), R(dummy_), R(dummy_), R(dummy_), R(sp)}, &pf, sizeof pf, nh, nb);
             else p.dispatch(p_soft, {R(ctl_), W(a.scores), W(a.zsum)}, &pf, sizeof pf, nh, nb);
         }
         PcVsum pv{(uint32_t)hd, (uint32_t)nh, (uint32_t)nkv, stride_, page_, part_stride_, q0};
@@ -337,7 +367,7 @@ void GpuModel::record_attention(Pass &pass, Layer &l) {
         }
         // Stress aid: GFX_VSUM_REPEAT=n runs this step n times (see the note on scalar loads in attn_vsum.comp).
         for (int rep = 0, reps = gather1 ? 0 : env(Env::VSUM_REPEAT) ? atoi(env(Env::VSUM_REPEAT)) : 1; rep < reps; rep++)
-            p.dispatch_indirect(p_vsum, {R(l.vc), R(a.scores), R(ctl_), W(a.part), R(pt_)}, &pv, sizeof pv, ind_.sub(32ull * sub + 16, 12));
+            p.dispatch_indirect(p_vsum, {R(l.vc), R(a.scores), R(ctl_), W(a.part), R(pt_)}, &pv, sizeof pv, ind1.sub(32ull * sub + 16, 12));
         PcCombine pcb{(uint32_t)hd, (uint32_t)nh, page_, d_.q_has_gate ? 1u : 0u, part_stride_, q0, n_seg};
         p.dispatch(p_combine, {R(a.part), R(a.zsum), R(a.gate), R(ctl_), W(a.mix.v), W(a.mix.s)}, &pcb, sizeof pcb, nh, nb);
     }
@@ -356,7 +386,7 @@ void GpuModel::record_ffn(Pass &pass, Layer &l) {
     const uint64_t n16 = pass.n16;
     const int n = d_.n_embd;
     p.label("norm");
-    if (!record_norm(pass, a.x, a.a, l.ffn_norm, Buffer{}, a.h, n, N, halves) && halves) to_half(p, a.h, n, n16);
+    if (!record_norm(pass, a.x, l.attn_post.valid() ? a.post.v : a.a, l.ffn_norm, Buffer{}, a.h, n, N, halves) && halves) to_half(p, a.h, n, n16);
     record_swiglu(pass, l);
 }
 
@@ -431,9 +461,10 @@ void GpuModel::record_output(Pass &pass, bool no_logits) {
     p.label("output");
     if (all_logits) {
         // One read of the output projection for all tokens (the portable batched kernels: a guess is a few tokens).
-        record_norm(pass, a.x, a.a, output_norm_, Buffer{}, a.h, n, N);
+        record_norm(pass, a.x, part_out(), output_norm_, Buffer{}, a.h, n, N);
         matmul(p, output_, a.h, logits_all_, N);
         flush_sums(p);
+        record_logit_cap(p, logits_all_, (uint64_t)N * d_.n_vocab);
         p.copy(logits_all_.sub(0, 4ull * N * d_.n_vocab), logits_all_host_.sub(0, 4ull * N * d_.n_vocab));
     } else if (no_logits) {
         // A batch in the middle of a prompt: nobody reads its logits, and the output projection is a
@@ -442,11 +473,22 @@ void GpuModel::record_output(Pass &pass, bool no_logits) {
     } else {
         // Only the last token's logits are needed.
         const uint64_t last = 4ull * (N - 1) * n;
-        record_norm(pass, a.x.sub(last, 4ull * n), a.a.sub(last, 4ull * n), output_norm_, Buffer{}, a.h_last, n, 1);
+        record_norm(pass, a.x.sub(last, 4ull * n), part_out().sub(last, 4ull * n), output_norm_, Buffer{}, a.h_last, n, 1);
         matmul(p, output_, a.h_last, a.logits, 1);
         flush_sums(p);
+        record_logit_cap(p, a.logits, d_.n_vocab);
         p.copy(a.logits, logits_host_);
     }
+}
+
+// The model's last step on its logits, if it has one (cap_logits in model.h).
+void GpuModel::record_logit_cap(Program &p, const Buffer &y, uint64_t n) {
+    if (d_.logit_scale == 1.0f && d_.logit_softcap == 0.0f) return;
+    struct {
+        uint32_t n;
+        float scale, cap;
+    } pc{(uint32_t)n, d_.logit_scale, d_.logit_softcap};
+    p.dispatch(dev_.pipeline("logit_cap"), {W(y)}, &pc, sizeof pc, (uint32_t)((n + 63) / 64));
 }
 
 // The single-token pass recorded at start-up (Qwen 4: the one for a context within the sparse attention's budget).

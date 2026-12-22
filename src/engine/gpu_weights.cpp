@@ -186,6 +186,7 @@ void GpuModel::alloc_activations() {
     a.act = scratch_vec(B * d_.n_ff);
     a.mix = scratch_vec(B * nh * hd);
     a.h_last = scratch_vec(n);
+    if (!d_.layers.empty() && d_.layers[0].attn_post_norm) a.post = scratch_vec(B * n);
     a.qfull = scratch(B * nh * qw);
     a.kraw = scratch(B * nkv * hd);
     a.vraw = scratch(B * nkv * hd);

@@ -27,6 +27,7 @@ namespace gfx {
     X(NO_SEG,            "fallback", "matrix products not split into column segments") \
     X(SEG_TARGET,        "tuning",   "workgroups a single-token product is split for (default 320; three times that for table formats)") \
     X(SEG_Q8,            "tuning",   "the same for Q8_0 matrices alone") \
+    X(WINDOW,            "testing",  "Muse Glimmer: the sliding window's length instead of the file's (2,048), for the window on short texts") \
     X(NM_TOP_K,          "testing",  "Mistral 5 Nano: the indexer's budget of positions instead of the file's (2,048), for the sparse attention on short texts") \
     X(NM_NO_CPU,         "testing",  "Mistral 5 Nano: a single token's experts in system memory read by the card over the bus instead of computed on the CPU") \
     X(NM_NO_MOVE,        "testing",  "Mistral 5 Nano: the experts stay where they were loaded, instead of the ones chosen most often moving to the card") \

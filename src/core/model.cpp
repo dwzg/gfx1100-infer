@@ -1,6 +1,10 @@
 #include "model.h"
 
+#include <algorithm>
+#include <cstdlib>
 #include <stdexcept>
+
+#include "env.h"
 
 namespace gfx {
 
@@ -32,9 +36,10 @@ ModelDesc describe_model(const GGUF &g) {
     m.arch_name = g.architecture;
     m.name = g.get_str("general.name");
     const std::string &a = g.architecture;
-    if (a == "llama" || a == "qwen2" || a == "qwen3") m.arch = Arch::Llama;
+    const bool muse = a == "muse-glimmer";
+    if (a == "llama" || a == "qwen2" || a == "qwen3" || muse) m.arch = Arch::Llama;
     else if (a == "qwen35") m.arch = Arch::Qwen35;
-    else throw std::runtime_error("architecture '" + a + "' is not supported yet (supported: qwen35, llama, qwen2, qwen3)");
+    else throw std::runtime_error("architecture '" + a + "' is not supported yet (supported: qwen35, llama, qwen2, qwen3, muse-glimmer)");
 
     auto key = [&](const char *s) { return g.arch_key(s); };
     m.n_embd = (int)g.get_int(key("embedding_length"), 0);
@@ -75,6 +80,20 @@ ModelDesc describe_model(const GGUF &g) {
     } else {
         m.n_layer = n_block;
     }
+    if (muse) {
+        // Muse Glimmer: of every four layers the first three attend to a sliding window, with the
+        // rotary encoding; the fourth to everything, without it (llama.cpp's muse-glimmer.cpp).
+        m.q_has_gate = true;
+        m.embd_norm = true;
+        m.post_norm_eps = 1e-8f;
+        m.logit_scale = (float)g.get_float(key("logit_scale"), 1.0);
+        m.logit_softcap = (float)g.get_float(key("final_logit_softcapping"), 0.0);
+        if (g.get_float(key("rope.freq_base_swa"), m.rope_base) != m.rope_base)
+            throw std::runtime_error("a rotary base of its own for the window layers is not supported yet");
+    }
+    int window = muse ? (int)g.get_int(key("attention.sliding_window"), 0) : 0;
+    if (const char *e = env(Env::WINDOW); e && muse) window = std::max(1, atoi(e));   // testing aid
+    if (muse && window <= 0) throw std::runtime_error("model metadata: the sliding window is missing");
     int interval = (int)g.get_int(key("full_attention_interval"), 4);
 
     m.layers.resize(m.n_layer);
@@ -97,6 +116,21 @@ ModelDesc describe_model(const GGUF &g) {
         } else {
             l.ffn_norm = f.get(p + "ffn_norm.weight");
         }
+        if (muse) {
+            // the pattern: a flag per layer, or n (every n-th layer attends to everything; 0: none does)
+            const MetaValue *sp = g.find(key("attention.sliding_window_pattern"));
+            bool swa;
+            if (sp && sp->type == M_ARR) swa = (uint64_t)il < sp->count && sp->arr_int(il) != 0;
+            else {
+                const int n_pattern = (int)g.get_int(key("attention.sliding_window_pattern"), 4);
+                swa = n_pattern == 0 || il % n_pattern < n_pattern - 1;
+            }
+            l.window = swa ? window : 0;
+            l.rope = swa;
+            l.attn_post_norm = f.get(p + "post_attention_norm.weight");
+            l.ffn_post_norm = f.get(p + "post_ffw_norm.weight");
+            l.wgate = f.get(p + "attn_gate.weight");
+        }
         if (l.recurrent) {
             if (g.tensor(p + "attn_qkv_gate.weight") || g.tensor(p + "ssm_beta_alpha.weight"))
                 throw std::runtime_error("fused linear-attention projections are not supported yet");
@@ -116,7 +150,7 @@ ModelDesc describe_model(const GGUF &g) {
             Finder::expect(l.wbeta, m.n_embd, m.dn_v_heads);
             Finder::expect(l.walpha, m.n_embd, m.dn_v_heads);
         } else {
-            int q_out = m.head_dim * m.n_head * (m.q_has_gate ? 2 : 1), kv_out = m.head_dim * m.n_head_kv;
+            int q_out = m.head_dim * m.n_head * (m.q_has_gate && !muse ? 2 : 1), kv_out = m.head_dim * m.n_head_kv;
             l.wq = f.get(p + "attn_q.weight");
             l.wk = f.get(p + "attn_k.weight");
             l.wv = f.get(p + "attn_v.weight");
@@ -129,8 +163,9 @@ ModelDesc describe_model(const GGUF &g) {
             l.bk = f.get(p + "attn_k.bias", false);
             l.bv = f.get(p + "attn_v.bias", false);
             l.bo = f.get(p + "attn_output.bias", false);
-            l.q_norm = f.get(p + "attn_q_norm.weight", m.arch == Arch::Qwen35);
-            l.k_norm = f.get(p + "attn_k_norm.weight", m.arch == Arch::Qwen35);
+            l.q_norm = f.get(p + "attn_q_norm.weight", m.arch == Arch::Qwen35 || muse);
+            l.k_norm = f.get(p + "attn_k_norm.weight", m.arch == Arch::Qwen35 || muse);
+            if (l.wgate) Finder::expect(l.wgate, m.n_embd, m.head_dim * m.n_head);
         }
     }
     if (m.rope_dim > m.head_dim || m.rope_dim % 2) throw std::runtime_error("unexpected rotary dimension count");
