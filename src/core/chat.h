@@ -13,7 +13,9 @@ struct ChatFormat {
     bool think_tag = false;   // the template opens the reply with <think> (reasoning models)
     bool effort = false;      // Qwen 4: a first system turn sets the reasoning effort; <think> without newlines
     bool mistral = false;     // Mistral ([INST] turns, model settings with the effort; the reply opens [THINK] itself)
+    bool muse = false;        // Muse (<|start|>role<|message|>...<|eot|>; the reply writes its own recipients)
     std::string name;
+    std::string identity, cutoff;   // Muse: the first line of its system message, its knowledge cutoff (from the template)
 
     // What opens a conversation: the reasoning effort, if the format has one, then the system
     // prompt, if there is one. effort is xhigh, high, low or off; empty means high. With thinking
@@ -45,6 +47,13 @@ Json with_repeat_note(const Json &messages, Repeat r);
 // reasoning effort. The official template writes the level as a variable; rewritten ones that
 // fine-tunes ship say it as plain text at the start of the turn.
 bool is_qwen4_template(const std::string &chat_template);
+
+// Muse's system message, the text between <|start|>system<|message|> and <|eot|>: identity,
+// knowledge cutoff, today's date, the system prompt, the tool definitions, the reasoning strength
+// (effort low, medium, high or xhigh; anything else is xhigh, the template's default, and without
+// thinking it is low), the recipients a message may have (first_tool: the first tool's name).
+std::string muse_system(const ChatFormat &f, const std::string &system, const std::string &tool_defs, const std::string &first_tool, bool thinking,
+                        const std::string &effort);
 
 ChatFormat detect_chat_format(const GGUF &g);
 ChatFormat detect_chat_format(const std::string &chat_template);   // from the template's text

@@ -12,6 +12,8 @@
 layout(local_size_x = 32) in;
 layout(constant_id = 0) const uint G = 1u;       // query heads per value head
 layout(constant_id = 1) const uint HPW = 1u;     // of them per workgroup, at most 4
+layout(constant_id = 2) const uint WIN = 0u;
+#include "window.glsl"
 // KV8: the 8-bit cache, whose rows are hd/4 words of four signed bytes and hd/64 words of two
 // half-precision scales per head. Its tiles are made in shared memory: lane l multiplies out 32
 // dimensions (the lower or the upper half of the workgroup's 64) of position l % 16 of the step.
@@ -40,7 +42,12 @@ layout(binding = 5) readonly buffer BSB { uvec4 subs[]; };   // per sub-batch: f
 layout(push_constant) uniform PC { uint hd; uint nh; uint nkv; uint seg; uint sub; uint window; } pc;   // window: RING only
 void main() {
     // Workgroup (x, y, z): x = ((value head) * groups + group of HPW query heads) * (hd/64) + block of 64 dimensions; segment y; queries tq0 + 16z .. +15.
+#ifdef CHUNK
+    uvec4 sp = subs[2u * pc.sub];   // see attn_score_w.comp
+    const uint sg0 = subs[2u * pc.sub + 1u].x;
+#else
     uvec4 sp = subs[pc.sub];
+#endif
     uint tq0 = sp.x, n_q = sp.y, row = sp.z, pst = sp.w;
     uint n_hg = (G + HPW - 1u) / HPW, n_dr = pc.hd / 64u, x = gl_WorkGroupID.x;
     uint sg = gl_WorkGroupID.y, kvh = x / (n_hg * n_dr), g0 = ((x / n_dr) % n_hg) * HPW, d0 = (x % n_dr) * 64u, lq0 = gl_WorkGroupID.z * 16u;
@@ -49,6 +56,11 @@ void main() {
 #elif defined(GATHER)
     uint tile = (tq0 + lq0) / 16u, t0 = sg * pc.seg, t1 = lq0 < n_q ? min((ucnt[tile] + 15u) & ~15u, t0 + pc.seg) : 0u, psh = uint(findMSB(pc.seg));
 #else
+#ifdef CHUNK
+    sg += sg0;
+#else
+    sg += win_lo(ctl.pos + tq0, pc.seg) / pc.seg;   // a window layer's workgroups start at its window
+#endif
     uint t0 = sg * pc.seg, t1 = min((ctl.pos + tq0 + n_q + 15u) & ~15u, t0 + pc.seg);   // the weights are valid (or zero) up to there
 #endif
 #if defined(KV8) || defined(GATHER)
@@ -69,6 +81,9 @@ void main() {
 #endif
 #endif
     uint ab = (lq0 * pc.nh + kvh * G + g0) * row, as = pc.nh * row;
+#ifdef CHUNK
+    ab -= sg0 * pc.seg;   // (wraps, which is fine)
+#endif
     CMACC c[16];
     for (uint j = 0u; j < 16u; j++) c[j] = CMACC(0.0);
     // A step is 16 positions: four tiles of values (position, dimension) and one tile of weights

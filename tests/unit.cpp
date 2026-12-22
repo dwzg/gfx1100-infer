@@ -534,6 +534,34 @@ void test_vision() {
     vision_size(d, 640, 480, 2048, w, h);   // a multiple of 32 within the limits stays
     CHECK(w == 640 && h == 480);
 
+    // Muse Glimmer: stretched to whole squares of 28, never enlarged; windows of 16 x 16 squares.
+    VisionDesc u;
+    u.muse = true;
+    u.patch = 14;
+    u.merge = 2;
+    u.window = 32;
+    u.n_layer = 50;
+    u.default_tokens = 1024;
+    vision_size(u, 600, 400, 0, w, h);
+    CHECK(w == 21 * 28 && h == 14 * 28);
+    vision_size(u, 1500, 900, 0, w, h);
+    CHECK(w == 41 * 28 && h == 24 * 28);
+    vision_size(u, 10, 10, 0, w, h);
+    CHECK(w == 28 && h == 28);
+    vision_size(u, 6000, 40, 0, w, h);
+    CHECK(w >= 28 && h >= 28 && (w / 28) * (h / 28) <= 1024);
+    CHECK(!u.global(0) && !u.global(2) && u.global(3) && u.global(47) && !u.global(48) && u.global(49));
+    const VisionWindows vw = vision_windows(u, 21, 18);
+    CHECK(vw.square.size() == 21 * 18 && vw.square[16] == 21 && vw.square[256] == 16);
+    CHECK(vw.first[255] == 0 && vw.last[255] == 256 && vw.first[256] == 256 && vw.last[256] == 256 + 5 * 16 && vw.last.back() == 21 * 18);
+    std::vector<float> there(21 * 18 * 2);
+    for (size_t i = 0; i < there.size(); i++) there[i] = (float)i;
+    const std::vector<float> before = there;
+    vw.apply(there, 2);
+    CHECK(there != before && there[32] == 42.0f);
+    vw.undo(there, 2);
+    CHECK(there == before);
+
     int encoded = 0;
     auto fake = [&](const VisionInput &in) {
         encoded++;

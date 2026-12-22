@@ -8,6 +8,7 @@
 // TABLE (with HALF_OUT; Inkling's layers that attend to everything): a bias by the distance
 // between query and position is added to the scaled score, from ink_prep's table, which has the
 // sink's logit subtracted. SINK: a sink with logit zero takes part.
+// WIN, a specialization constant: a sliding window (see SC below).
 // MASK (Qwen 4's sparse attention): a query sees only the positions of the blocks
 // q4_idx_select.comp chose for it, and those after its last whole block; the others score -inf
 // (with HALF_OUT their weight is written as zero, and attn_vsum_w.comp multiplies it like any other).
@@ -97,7 +98,15 @@ float score(uint i) {
 }
 #define SC(i) score(i)
 #else
-#define SC(i) sc[i]
+// WIN (a sliding window, Muse Glimmer): a query sees only the last WIN positions up to its own;
+// the others score -inf (with HALF_OUT their weight is written as zero). Rows are by position,
+// and the passes start at the page (PAGE positions) where the scores do (window.glsl).
+layout(constant_id = 1) const uint WIN = 0u;
+layout(constant_id = 2) const uint PAGE = 1024u;
+#include "window.glsl"
+uint g_row0, g_q;   // the query's row of scores, its position
+#define WMASK(i) (WIN != 0u && (i) - g_row0 + WIN <= g_q)
+#define SC(i) (WMASK(i) ? -3.0e38 : sc[i])
 #endif
 // s8: the scores of entries t, t + 256, ... of the row. With a list, each score is three loads
 // in turn (the entry, its block's word of the selection, the score), and behind score()'s
@@ -115,8 +124,14 @@ float score(uint i) {
         PLUS_PARTS(v, min((t) + 256u * k, n_pos - 1u)) \
         s8[k] = p8[k] > g_pos || (p8[k] < g_vis && (w8[k] & (1u << (b & 31u))) == 0u) ? -3.0e38 : v; \
     } }
-#else
+#elif defined(MASK)
 #define SC8(s8, t) for (uint k = 0u; k < 8u; k++) { float v = SC(sb + min((t) + 256u * k, n_pos - 1u)); PLUS_PARTS(v, min((t) + 256u * k, n_pos - 1u)) s8[k] = v; }
+#else
+#define SC8(s8, t) for (uint k = 0u; k < 8u; k++) { \
+    uint u8 = min((t) + 256u * k, n_pos - 1u); \
+    float v = sc[sb + u8]; \
+    PLUS_PARTS(v, u8) \
+    s8[k] = WMASK(sb + u8) ? -3.0e38 : v; }
 #endif
 
 void main() {
@@ -133,6 +148,15 @@ void main() {
 #ifdef TABLE
     uint pq = ctl.pos + tq, tb = (tq * pc.nh + h) * (pc.extent + 1u);
 #endif
+#ifndef MASK
+    g_row0 = sb;
+    g_q = ctl.pos + tq;
+#endif
+#if !defined(MASK) && !defined(RING) && !defined(GATHER)
+    const uint t_lo = win_lo(ctl.pos + TQ0, PAGE);   // a window layer's scores start there
+#else
+    const uint t_lo = 0u;
+#endif
 #ifdef MASK
     g_sb = tq * pc.sel_stride;
     g_vis = sel[g_sb] * pc.kpool;
@@ -142,7 +166,7 @@ void main() {
     // together instead of one waiting for the other (at 100,000 positions that is 49 round trips
     // to memory per pass instead of 390). Steps past the end read the last position again.
     float mx = -3.0e38;
-    for (uint t = lid; t < n_pos; t += 2048u) {
+    for (uint t = t_lo + lid; t < n_pos; t += 2048u) {
         float s8[8];
         SC8(s8, t)
 #ifdef PARTS
@@ -175,7 +199,7 @@ void main() {
 #else
     uint n_end = (ctl.pos + TQ0 + N_Q + 15u) & ~15u;
 #endif
-    for (uint t = lid; t < n_end; t += 2048u) {
+    for (uint t = t_lo + lid; t < n_end; t += 2048u) {
         float s8[8];
         SC8(s8, t)
         for (uint k = 0u; k < 8u; k++) { uint u = min(t + 256u * k, n_pos - 1u); s8[k] = SCALE * s8[k] + BIAS(u); }
@@ -186,7 +210,7 @@ void main() {
         }
     }
 #else
-    for (uint t = lid; t < n_pos; t += 2048u) {
+    for (uint t = t_lo + lid; t < n_pos; t += 2048u) {
         float s8[8];
 #if (defined(MASK) && defined(GATHER)) || defined(PARTS)
         for (uint k = 0u; k < 8u; k++) s8[k] = sc[sb + min(t + 256u * k, n_pos - 1u)];   // masked, and summed, by the first pass

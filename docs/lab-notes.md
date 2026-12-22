@@ -2005,3 +2005,113 @@ kernel in [item 5](#item-5) was found: the last name printed before the reset.
 load only, so a 10 ms measurement reads about half; and its 96 MB cache makes a repeated read of
 the same 100 MB look twice as fast as memory allows. The benchmark warms up and reads a
 different region every time.
+
+<a id="item-40"></a>
+
+## 40. Muse Glimmer: sixteen heads to a key, and an error that was the prompt's
+
+Muse Glimmer 1.5 30B is a dense model of 52 layers. Three of four attend to the last 2,048
+positions only, and its 32 query heads share 2 key heads, so 16 share each. The first version
+was right (9.0e-4 from the CPU reference over 2,839 tokens) and as fast as llama.cpp at the
+start of a context, but at 16,384 tokens it did 39.8 tok/s against 50.2, and 336 on prompts
+against 895. The window layers scored every position and masked most of them, so the suspicion
+was the window.
+
+**The window was not what a token waited for.** With the kernels of a window layer starting at
+the page of the window (`window.glsl`), prompts went to 596 tok/s and a token from 25.1 to only
+24.5 ms. The profile had 5.7 of those in one kernel, the value sum of a single query, against
+0.5 at the start. It reads its weights through the scalar path, 8 positions for each head: 128
+scalars with 16 heads, more than there are registers. With the heads in groups, each of which
+reads the values again:
+
+| Heads per workgroup, positions per step | value sum, 52 layers | token |
+|---|---|---|
+| 16, 8 | 5.70 ms | 24.55 ms |
+| 8, 8 | 2.38 | 21.19 |
+| 4, 8 | 2.28 | 21.01 |
+| 2, 8 | 2.10 | 20.63 |
+| 2, 16 | 1.34 | 20.01 |
+| 2, 32 | 1.03 | 19.58 |
+
+Reading everything eight times is the fastest: the step waited for memory, not for its
+bandwidth. The matrix-instruction attention had not run at all, as its score kernel took at
+most 6 heads to a key; in groups of 8 heads it brings prompts at that depth to 1,039 tok/s.
+
+**An error that was the prompt's.** With the window cut to 48 positions (`GFX_WINDOW`) one test
+prompt, a sentence repeated forty times, was 19% off the reference, and off by another amount
+when the batches were cut elsewhere, which looks like a bug in the mask. A second CPU reference
+settled it, exact but for keys and values rounded to half precision, as the card's cache holds
+them. Both against the exact one, the worst in each hundred tokens:
+
+| Tokens | card | reference with half-precision keys and values |
+|---|---|---|
+| 0 to 99 | 9.4e-4 | 4.9e-4 |
+| 200 to 299 | 4.3e-2 | 3.5e-2 |
+| 400 to 499 | 0.39 | 0.31 |
+| 900 to 999 | 0.44 | 0.35 |
+
+The rounding alone does it: that text under that window amplifies any difference. Ordinary text
+under the same window stays at 2.8e-3. A repeated sentence is a bad test of a short window.
+
+<a id="item-41"></a>
+
+## 41. Muse Glimmer's context: 172,032 to 559,104 tokens, and some wrong guesses
+
+**A pool of pages for the window layers.** 39 of the 52 layers look back 2,048 positions but
+kept all of them: 40 of the 53 KB a token took. They now have a page pool of their own (49,152
+positions), shared by all conversations. When it runs out, pages behind every window go first,
+then the places kept to branch off (the marked ends of prompts, and every 65,536 positions), then
+the ends of the conversations used longest ago. A conversation can be continued from any position
+whose window is still there (`seq_resumable`). 45,402 tokens through a pool of 5,120 positions
+leave the same bits as through 49,152. For their kernels the window layers' positions count from
+the window's first page, so they always see a short context.
+
+**The scores of a batch stay in the cache.** At 65,536 positions a batch of 256 took 400 ms, 100
+of them in the softmax, which read each score twice from memory. What was tried:
+
+| Scores, softmax and value sums of a batch of 256 at 65,536 positions | ms |
+|---|---|
+| Scores, softmax, value sums, each over all positions | 204 |
+| The softmax by pages, each relative to its own maximum (one read) | 193 |
+| All three in one workgroup per page, head and 16 queries | 231 |
+| The same with room for the partial sums of the whole batch | 208 |
+| The same, rows copied to shared memory with wide loads | 291 |
+| The three steps over two pages at a time | 107 |
+
+The single workgroup keeps the scores off the memory, but it holds so many registers and so much
+shared memory that two or three fit on a SIMD, and they wait. Spills, narrow loads and too many
+sub-batches were each taken for the reason in turn; only the last was part of it. Two pages of
+scores and weights are 108 MB at most, and the three steps stay the efficient kernels they were.
+The scores' memory no longer grows with the context either (3 KB a token).
+
+**One query.** Its 16 heads that share a key are the 16 rows of the matrix instruction's tile, so
+keys and values are read once. The value sum was then a chain of 64 loads down each page, 3.0 ms
+a token at any depth; loading eight tiles at once spilled registers (8.5 ms). Four waves to a page
+with two tiles a step take 1.0 ms at 65,536 positions, where the scalar kernel took 1.8.
+
+At 262,144 positions that was still behind llama.cpp (25.2 ms a token against 24.5). Scores and
+weights on their way between the steps were 384 of the 1,408 bytes a position moved. One step for
+everything lost again (26.3 ms). What won keeps two streaming passes: the score kernel takes the
+softmax of its own 128 positions and writes weights in half precision, relative to their own
+maximum, and the value sum scales the pieces as it adds them up (`attn_weigh1`, `attn_vsum1_s`):
+24.1 ms, and one step less per layer at every depth.
+
+<a id="item-42"></a>
+
+## 42. A vision model that waits in system memory (Muse Glimmer 1.5)
+
+Muse Glimmer's vision model has 1.9 billion weights: 3.8 GB in half precision, the room of about
+300,000 tokens of context. An image needs every weight once, so they do not have to be on the card.
+They stay in pinned system memory as the file has them (Q8_0, 2 GB), and `vis_unpack` reads each
+block over the bus and unpacks it into the one block's room there is on the card, in the same
+submission that computes it. The card keeps 223 MiB for up to 1,024 tokens an image, and the
+largest context goes from 559,104 to 543,744 tokens. A picture of 294 tokens takes 0.21 s, one of
+984 tokens 0.59 s; the first one of a run about 0.3 s more.
+
+**A noisy reference.** The first comparison with llama.cpp was off by 0.34 (relative rms), most
+tokens the same and a few far away. Its CPU path rounds the activations to 8 bits too where the
+weights are Q8_0, and this tower has patches with very large activations. With the same weights
+written out in half precision, llama.cpp differed from its own Q8_0 run by 0.28, and from the
+tower here by 0.10 on the CPU and 0.018 on the card. A disturbance of 1e-4 of the pixels moves the
+result by 0.046, so a final difference of a few hundredths says little here; the blocks have to be
+compared one by one (`gfxi test-vision --trace`).

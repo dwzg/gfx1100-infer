@@ -9,7 +9,7 @@ calls and results, reasoning) and the result is compared with `gfxi render`, byt
 
 A model file may be truncated after its header.
 """
-import json, re, struct, subprocess, sys, tempfile, os
+import datetime, json, re, struct, subprocess, sys, tempfile, os
 
 import jinja2
 from jinja2.sandbox import ImmutableSandboxedEnvironment
@@ -46,16 +46,17 @@ def chat_template(path):
 def raise_exception(msg): raise jinja2.exceptions.TemplateError(msg)
 
 
-def run_template(text, messages, tools, **kw):
+def run_template(text, messages, tools, bos_token='<s>', **kw):
     env = ImmutableSandboxedEnvironment(trim_blocks=True, lstrip_blocks=True)
     env.filters['tojson'] = lambda x, ensure_ascii=False, indent=None, separators=None, sort_keys=False: json.dumps(x, ensure_ascii=ensure_ascii, indent=indent, separators=separators, sort_keys=sort_keys)
     env.globals['raise_exception'] = raise_exception
     # "generation" marks the assistant's part for training tools; it does not change the text.
     text = re.sub(r'\{%-?\s*(end)?generation\s*-?%\}', '', text)
-    return env.from_string(text).render(messages=messages, tools=tools or None, add_generation_prompt=True, bos_token='<s>', eos_token='</s>', **kw)
+    return env.from_string(text).render(messages=messages, tools=tools or None, add_generation_prompt=True, bos_token=bos_token, eos_token='</s>', **kw)
 
 
 IMAGE = '<|vision_start|><|image_pad|><|vision_end|>'
+MUSE_IMAGE = '<|image_start|><|patch|><|image_end|>'
 
 
 def content_parts(blocks):
@@ -157,18 +158,24 @@ def main():
         text = chat_template(model)
         inkling = '<|message_user|>' in text
         mistral = '[INST]' in text and '[MODEL_SETTINGS]' in text
-        if '<|im_start|>' not in text and not inkling and not mistral:
+        muse = '<atem:function_calls>' in text and '<|message|>' in text
+        if '<|im_start|>' not in text and not inkling and not mistral and not muse:
             print(f'{os.path.basename(model)}: not a supported template, skipped'); continue
         # What the template itself does with reasoning from earlier turns, and whether it has effort levels.
         keeps = 'preserve_thinking' in text
         # (thinking, effort, keep the reasoning of earlier replies)
-        modes = [(False, None, keeps), (True, None, keeps)]
-        if 'reasoning_effort' in text: modes += [(True, 'low', keeps), (True, 'medium', keeps)]
-        if "'xhigh'" in text: modes += [(True, 'xhigh', keeps)]
+        # Muse's template breaks "<|" and media placeholders in text with a space; gfxi tokenises
+        # quoted text as plain text instead and leaves it as it is
+        if muse:
+            for a in ('<|', '<image>', '<video>'): text = re.sub(r"\s*\|\s*replace\('" + re.escape(a) + r"',[^)]*\)", '', text)
+        kept = keeps or muse   # Muse's template always writes the reasoning of earlier replies
+        modes = [(False, None, kept), (True, None, kept)]
+        if 'reasoning_effort' in text: modes += [(True, 'low', kept), (True, 'medium', kept)]
+        if "'xhigh'" in text: modes += [(True, 'xhigh', kept)]
         if keeps: modes += [(True, None, False)]
         cases = [(name, req, False) for name, req in CASES.items()] + [(name, req, True) for name, req in IMAGE_CASES.items()]
         for name, req, images in cases:
-            if 'tools' in req and '<tool_call>' not in text and not inkling and not mistral: continue
+            if 'tools' in req and '<tool_call>' not in text and not inkling and not mistral and not muse: continue
             if 'messages[0].content +' in text and any(not isinstance(m['content'], str) and m['role'] == 'user' and len(m['content']) > 1 for m in req['messages']): pass
             for think, effort, keep in modes:
                 messages, tools = to_openai(req)
@@ -178,6 +185,12 @@ def main():
                 if inkling and not think: kw['reasoning_effort'] = 'none'
                 # Mistral's levels are low, high and max, with no level without reasoning
                 if mistral: kw['reasoning_effort'] = 'low' if not think or effort == 'low' else 'max' if effort == 'xhigh' else 'high'
+                # Muse's levels are low, medium, high and xhigh (the default), with no level without reasoning;
+                # its system message has the date, and it starts with its own BOS
+                if muse:
+                    kw['reasoning_effort'] = 'low' if not think else effort or 'xhigh'
+                    kw['current_date'] = datetime.date.today().isoformat()
+                    kw['bos_token'] = '<|begin_of_text|>'
                 try: want = run_template(text, messages, tools, **kw)
                 except jinja2.exceptions.TemplateError as e:
                     print(f'  (template rejects "{name}": {e})'); continue
@@ -186,7 +199,10 @@ def main():
                 cmd = [gfxi, 'render', model, f.name] + (['--think'] if think else []) + (['--effort', effort] if effort else []) + ([] if keep else ['--drop-thinking'])
                 got = subprocess.run(cmd + (['--images'] if images else []), capture_output=True)
                 os.unlink(f.name)
-                if images and IMAGE not in got.stdout.decode(): continue   # a model that does not see images (only Qwen 4 does)
+                if images and muse:   # the template writes the place only, the model's processor what is around it
+                    assert MUSE_IMAGE in got.stdout.decode()
+                    got.stdout = got.stdout.replace(MUSE_IMAGE.encode(), b'<|patch|>')
+                elif images and IMAGE not in got.stdout.decode(): continue   # a model that does not see images (only Qwen 4 does)
                 total += 1
                 if got.returncode != 0 or got.stdout.decode() != want:
                     failed += 1

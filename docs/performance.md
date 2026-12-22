@@ -163,6 +163,30 @@ a batch of 1,024). The server's default context is 24,576 tokens at batches of 2
 machine: the memory the card can map (the kernel's GTT limit, half the RAM) holds the
 experts with room for little else.
 
+## Muse Glimmer 1.5
+
+`Muse-Glimmer-1.5-30B-UD-Q4_K_XL` (13.89 GiB on the card, all Q4_K), card at stock, 2026-12-22.
+llama.cpp is a1798ca from its master branch (Vulkan, flash attention, `-ngl 99`), measured with
+`llama-bench -p 512 -d DEPTH`; gfxi with `gfxi bench --skip DEPTH` (over an all-zero cache), each
+at its default batch (gfxi 256, llama.cpp 512).
+
+| Tokens in the context | Generation, gfxi | llama.cpp (a1798ca) | Prompt, gfxi | llama.cpp |
+|---|---|---|---|---|
+| 0 | 54.5 tok/s | 51.1 | 1,314 tok/s | 1,057 |
+| 16,384 | 52.8 | 50.2 | 1,118 | 895 |
+| 65,536 | 50.2 | 48.0 | 852 | 714 |
+| 131,072 | 47.1 | 45.3 | 645 | 563 |
+| 262,144 | 41.5 | 40.9 | 422 | 369 |
+| 540,000 | 32.9 | not measured | 177 | not measured |
+
+llama.cpp's rows from 131,072 on are single runs of 32 tokens. Beyond 131,072 tokens gfxi cuts its
+batches (to 128, and 64 at the end) to keep each submission far below the driver's two seconds.
+
+The default context is 559,104 tokens (`--ctx max` with the half-precision cache on 24 GB; 8.8 GiB,
+nothing in system memory): the 39 window layers share a pool of 49,152 positions, the other 13
+take 13 KB a token ([item 41](lab-notes.md#item-41)). A real first request of Claude Code
+(15,367 tokens) was read in 13.3 s, and 44,973 tokens on top of it in 47.2 s.
+
 ## Where the limits are
 
 Generation cannot be much faster on this card with any engine: every token reads all 16.5 GB of

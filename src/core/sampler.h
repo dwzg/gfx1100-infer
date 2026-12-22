@@ -42,6 +42,8 @@ int32_t argmax(const LogitView &v);
 // The largest logit other than token a's (--near, the reports of narrow choices). A view in
 // blocks needs two of them.
 float runner_up(const LogitView &v, int32_t a);
+// Token a's logit; minus infinity if the view does not have it.
+float logit_of(const LogitView &v, int32_t a);
 
 class Sampler {
   public:

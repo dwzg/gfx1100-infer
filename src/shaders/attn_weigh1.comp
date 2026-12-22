@@ -1,0 +1,66 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+// One query's scores and their softmax on the matrix instructions, where 16 query heads share a
+// key head (Muse Glimmer): the 16 heads are the rows of the tile. A workgroup takes a piece of CH
+// positions, a wave a quarter of it, and writes weights in half precision relative to the piece's
+// own maximum, with that maximum and their sum; attn_vsum1_s puts the pieces of a page together.
+// So no scores go through memory: in steps of their own, scores and softmax moved 384 bytes a
+// position beside the 512 of the keys; this writes 64. The key cache is by row (key_cache.glsl
+// with all planes of a head interleaved). Heads of 128.
+#include "common.glsl"
+#include "coopmat.glsl"
+layout(local_size_x = 128) in;
+layout(constant_id = 1) const uint WIN = 0u;
+layout(constant_id = 2) const uint PAGE = 1024u;
+#include "window.glsl"
+layout(binding = 0) readonly buffer BQ { float16_t qh[]; };   // [head][hd]
+layout(binding = 1) readonly buffer BKC { float16_t kc[]; };  // [kv head][position][hd]
+layout(binding = 2) readonly buffer BCTL { uint pos; } ctl;
+layout(binding = 3) writeonly buffer BSH { float16_t sh[]; }; // [head][row]
+layout(binding = 4) readonly buffer BPT { uint pt[]; };
+layout(binding = 5) readonly buffer BSB { uvec4 subs[]; };
+layout(binding = 6) writeonly buffer BSP { vec2 segp[]; };    // [piece][head]: maximum, sum
+layout(push_constant) uniform PC { uint stride; uint nh; float scale; } pc;
+const uint HD = 128u, ND = HD / 16u, CH = PAGE < 128u ? PAGE : 128u, NS = CH / 64u, KP = CH / 8u;
+const float NONE = -3.0e38;
+shared float st[16 * 128];   // [head][position]
+shared float ex[128];
+
+void main() {
+    uint lane = gl_LocalInvocationID.x, w = gl_SubgroupID, row = subs[0].z, kvh = gl_WorkGroupID.y;
+    uint t0 = win_lo(ctl.pos, PAGE) + gl_WorkGroupID.x * CH, kb = (kvh * pc.stride + pt[t0 / PAGE] * PAGE + t0 % PAGE + w * (CH / 4u)) * HD;
+    CM(gl_MatrixUseA) q[ND];
+    CM(gl_MatrixUseB) b[NS * ND];
+    for (uint n = 0u; n < ND; n++) coopMatLoad(q[n], qh, kvh * 16u * HD + 16u * n, HD, gl_CooperativeMatrixLayoutRowMajor);
+    for (uint i = 0u; i < NS * ND; i++) coopMatLoad(b[i], kc, kb + (i / ND) * 16u * HD + (i % ND) * 16u, HD, gl_CooperativeMatrixLayoutColumnMajor);
+    for (uint s = 0u; s < NS; s++) {
+        CMACC c = CMACC(0.0);
+        for (uint n = 0u; n < ND; n++) c = coopMatMulAdd(q[n], b[s * ND + n], c);
+        coopMatStore(c, st, w * (CH / 4u) + 16u * s, CH, gl_CooperativeMatrixLayoutRowMajor);
+    }
+    barrier();
+    // Eight lanes per head, KP positions each.
+    uint h = lane & 15u, p = (lane >> 4) * KP;
+    float e[KP], m = NONE;
+    for (uint k = 0u; k < KP; k++) {
+        uint u = t0 + p + k;
+        e[k] = u <= ctl.pos && (WIN == 0u || u + WIN > ctl.pos) ? st[h * CH + p + k] * pc.scale : NONE;
+        m = max(m, e[k]);
+    }
+    ex[lane] = m;
+    barrier();
+    for (uint i = 0u; i < 8u; i++) m = max(m, ex[h + 16u * i]);
+    barrier();
+    float sum = 0.0;
+    for (uint k = 0u; k < KP; k++) {
+        float v = e[k] == NONE ? 0.0 : exp(e[k] - m);
+        sh[(kvh * 16u + h) * row + t0 + p + k] = float16_t(v);
+        sum += v;
+    }
+    ex[lane] = sum;
+    barrier();
+    if (lane < 16u) {
+        for (uint i = 1u; i < 8u; i++) sum += ex[h + 16u * i];
+        segp[t0 / CH * pc.nh + kvh * 16u + h] = vec2(m, sum);
+    }
+}

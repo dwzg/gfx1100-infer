@@ -34,7 +34,11 @@ void GpuModel::skip_to(int n) {
         dev_.fill_zero(c.second);
     }
     for (auto &c : row_caches_) dev_.fill_zero(c.first);
-    if (n > 0) take_pages(0, (uint32_t)n);
+    for (auto &c : wcaches_) {
+        dev_.fill_zero(c.first);
+        dev_.fill_zero(c.second);
+    }
+    if (n > 0) take_pages(0, (uint32_t)n, win_lo((uint32_t)n) / page_);
     seqs_[active_].len = n;
     if (q4_) seqs_[active_].toks.assign(n, -1);   // unknown tokens: the n-gram window is cut there
     seqs_[active_].rpos.clear();
@@ -64,6 +68,7 @@ void GpuModel::release_pages(Seq &s, size_t keep) {
         s.pages.pop_back();
         if (--page_ref_[pg] == 0) free_pages_.push_back(pg);
     }
+    release_window_pages(s, keep);
 }
 
 void GpuModel::seq_destroy(int id) {
@@ -84,12 +89,19 @@ int GpuModel::seq_fork(int src, int n) {
     s.len = n;
     s.toks.assign(from.toks.begin(), from.toks.begin() + std::min<size_t>(n, from.toks.size()));
     s.rpos.assign(from.rpos.begin(), from.rpos.begin() + std::min<size_t>(n, from.rpos.size()));
+    s.wpages.assign(from.wpages.begin(), from.wpages.begin() + std::min(s.pages.size(), from.wpages.size()));
+    for (int32_t pg : s.wpages)
+        if (pg >= 0) wpage_ref_[pg]++;
+    for (int k : from.keeps)
+        if (k <= n) s.keeps.push_back(k);
+    s.used = from.used;
     return id;
 }
 
 void GpuModel::seq_select(int id) {
     if (!seqs_.at(id).live) throw std::runtime_error("internal: selecting a sequence that does not exist");
     active_ = id;
+    seqs_[id].used = ++seq_clock_;
     if (card_pages_ < page_ref_.size() && !env(Env::TIER_NO_RETURN)) pages_to_card();
     write_page_table();
 }
@@ -156,6 +168,7 @@ void GpuModel::seq_truncate(int n) {
     if (s.toks.size() > (size_t)n) s.toks.resize(n);
     if (s.rpos.size() > (size_t)n) s.rpos.resize(n);
     if (n == 0) s.rpos.clear();
+    while (!s.keeps.empty() && s.keeps.back() > n) s.keeps.pop_back();
 }
 
 int GpuModel::pages_needed(int id, int upto) const {
@@ -174,8 +187,9 @@ int GpuModel::pages_owned(int id) const {
 }
 
 // Make positions [pos0, pos0 + n) of the selected sequence writable: new pages where it has
-// none, private copies of pages it shares.
-void GpuModel::take_pages(uint32_t pos0, uint32_t n) {
+// none, private copies of pages it shares. window_from: the window layers get none for the
+// (logical) pages before that one, which no later query of theirs reaches.
+void GpuModel::take_pages(uint32_t pos0, uint32_t n, size_t window_from) {
     Seq &s = seqs_[active_];
     uint32_t *pt = (uint32_t *)pt_.mapped;
     for (size_t pi = pos0 / page_; pi <= (pos0 + n - 1) / page_; pi++) {
@@ -190,6 +204,131 @@ void GpuModel::take_pages(uint32_t pos0, uint32_t n) {
         } else s.pages.push_back(pg);
         pt[pi] = pg;
     }
+    if (window_) take_window_pages(pos0, n, window_from);
+}
+
+// ---- Window layers ----
+// A layer with a sliding window reads the last window_ positions only, so its caches are a pool
+// of pages smaller than the context. A sequence has a page there for each of its pages until
+// the pool runs out; then the ones that no window needs any more go first. A sequence that lost
+// pages can still be continued at its end, but no longer from everywhere before it
+// (seq_resumable), and that is what the older pages are kept for as long as there is room.
+
+void GpuModel::init_window_cache() {
+    const uint64_t need = ((uint64_t)window_ + page_ - 1) / page_ + 2 + ((uint64_t)batch_cap_ + page_ - 1) / page_ + 1;   // one sequence's window and a batch
+    const uint64_t pages = std::min<uint64_t>(std::max<uint64_t>(wpool_ / page_, need), (uint64_t)n_ctx_ / page_ + 1);
+    wstride_ = (uint32_t)(pages * page_);
+    wpage_ref_.assign(pages, 0);
+    for (uint32_t i = 0; i < pages; i++) wfree_.push_back((uint32_t)pages - 1 - i);
+    ptw_ = dev_.alloc_host(pt_.size);
+    const uint64_t planes = (uint64_t)d_.n_head_kv * kv_words_, group = 1ull << key_shift_;
+    const uint64_t kbytes = 4ull * ((planes + group - 1) / group * group) * wstride_, vbytes = 4ull * planes * wstride_;
+    const bool host = env(Env::KV_HOST) != nullptr;
+    for (int i = 0; i < n_window_layers(); i++) {
+        if (host) wcaches_.emplace_back(dev_.alloc_host(kbytes), dev_.alloc_host(vbytes));
+        else wcaches_.emplace_back(dev_.alloc(kbytes), dev_.alloc(vbytes));
+        state_bytes_ += kbytes + vbytes;
+    }
+}
+
+void GpuModel::release_window_pages(Seq &s, size_t keep) {
+    while (s.wpages.size() > keep) {
+        const int32_t pg = s.wpages.back();
+        s.wpages.pop_back();
+        if (pg >= 0 && --wpage_ref_[pg] == 0) wfree_.push_back((uint32_t)pg);
+    }
+}
+
+void GpuModel::take_window_pages(uint32_t pos0, uint32_t n, size_t from) {
+    Seq &s = seqs_[active_];
+    if (from == 0 && seq_resumable(active_, (int)pos0) != (int)pos0) throw std::runtime_error("internal: the window layers' cache no longer reaches back here");
+    for (size_t pi = pos0 / page_; pi <= (pos0 + n - 1) / page_; pi++) {
+        const bool have = pi < s.wpages.size() && s.wpages[pi] >= 0;
+        if (have && wpage_ref_[s.wpages[pi]] == 1) continue;
+        int32_t pg = -1;
+        if (pi >= from) {
+            pg = (int32_t)free_window_page(from ? (uint32_t)(from * page_) : win_lo(pos0));
+            wpage_ref_[pg] = 1;
+            if (have) {
+                copy_cache_page(wcaches_, wstride_, (uint32_t)s.wpages[pi], (uint32_t)pg);
+                if (--wpage_ref_[s.wpages[pi]] == 0) wfree_.push_back((uint32_t)s.wpages[pi]);
+            }
+        }
+        if (pi < s.wpages.size()) s.wpages[pi] = pg;
+        else s.wpages.push_back(pg);
+    }
+    // A place to branch off every k_window_keep positions, besides the ones seq_keep() marks.
+    const int at = (int)((pos0 + n) / k_window_keep * k_window_keep);
+    if (at > (int)pos0 && (s.keeps.empty() || s.keeps.back() < at)) s.keeps.push_back(at);
+}
+
+// A page for the selected sequence, whose window now starts at position lo. With none free, one
+// is taken away: from what no sequence needs to be continued (the furthest behind its end), then
+// from the places kept to branch off, then from the ends of other sequences; of those two kinds
+// the sequence that was selected longest ago gives first.
+uint32_t GpuModel::free_window_page(uint32_t lo) {
+    if (wfree_.empty()) {
+        struct Use {
+            int need = 0;   // 0 nobody's, 1 a kept place, 2 the end of another sequence, 3 the selected sequence's window
+            uint64_t used = 0;   // when a sequence with that need was last selected
+            size_t behind = SIZE_MAX;   // pages between it and the nearest end
+        };
+        std::vector<Use> use(wpage_ref_.size());
+        for (size_t id = 0; id < seqs_.size(); id++) {
+            const Seq &s = seqs_[id];
+            if (!s.live) continue;
+            auto mark = [&](size_t first, size_t end, int need) {
+                for (size_t pi = first; pi < std::min(end, s.wpages.size()); pi++) {
+                    if (s.wpages[pi] < 0) continue;
+                    Use &u = use[s.wpages[pi]];
+                    if (need > u.need) u.used = 0;
+                    if (need >= u.need) u.used = std::max(u.used, s.used);
+                    u.need = std::max(u.need, need);
+                    u.behind = std::min(u.behind, s.wpages.size() - pi);
+                }
+            };
+            mark(0, s.wpages.size(), 0);
+            for (int k : s.keeps) mark(win_lo((uint32_t)k) / page_, ((size_t)k + page_ - 1) / page_, 1);
+            if ((int)id == active_) mark(lo / page_, s.wpages.size(), 3);
+            else mark(win_lo((uint32_t)s.len) / page_, s.wpages.size(), 2);
+        }
+        int64_t v = -1;
+        for (size_t pg = 0; pg < use.size(); pg++) {
+            const Use &u = use[pg];
+            if (u.need == 3 || wpage_ref_[pg] == 0) continue;
+            if (v < 0 || u.need < use[v].need ||
+                (u.need == use[v].need && ((u.need && u.used != use[v].used) ? u.used < use[v].used : u.behind > use[v].behind)))
+                v = (int64_t)pg;
+        }
+        if (v < 0) throw std::runtime_error("internal: no room in the window layers' cache");
+        for (Seq &s : seqs_)
+            for (int32_t &pg : s.wpages)
+                if (pg == v) pg = -1;
+        wpage_ref_[v] = 0;
+        wfree_.push_back((uint32_t)v);
+    }
+    const uint32_t pg = wfree_.back();
+    wfree_.pop_back();
+    return pg;
+}
+
+int GpuModel::seq_resumable(int id, int n) const {
+    if (!window_) return n;
+    const Seq &s = seqs_.at(id);
+    while (n > 0) {
+        // the last page missing among those the query at position n reads (n itself is new)
+        const int first = (int)(win_lo((uint32_t)n) / page_);
+        int pi = (n - 1) / (int)page_;
+        while (pi >= first && (size_t)pi < s.wpages.size() && s.wpages[pi] >= 0) pi--;
+        if (pi < first) break;
+        n = pi * (int)page_;
+    }
+    return n;
+}
+
+void GpuModel::seq_keep() {
+    Seq &s = seqs_[active_];
+    if (window_ && s.len > 0 && (s.keeps.empty() || s.keeps.back() < s.len)) s.keeps.push_back(s.len);
 }
 
 // A free page for new positions of the selected sequence, which are its logical pages from
@@ -224,31 +363,49 @@ uint32_t GpuModel::free_page(size_t first_new) {
 }
 
 void GpuModel::copy_page(uint32_t from, uint32_t to) {
+    copy_cache_page(caches_, stride_, from, to);
+    if (row_caches_.empty()) return;
+    Program p(dev_);
+    for (const auto &c : row_caches_) p.copy_many(c.first, c.first, {{from * page_ * c.second, to * page_ * c.second, page_ * c.second}});
+    p.run();
+}
+
+void GpuModel::copy_cache_page(const std::vector<std::pair<Buffer, Buffer>> &caches, uint32_t stride, uint32_t from, uint32_t to) {
+    if (caches.empty()) return;
     Program p(dev_);
     // a page of the keys: its positions in every group of 2^key_shift_ interleaved planes
     const uint64_t planes = (uint64_t)d_.n_head_kv * kv_words_, pb = 4ull * page_, groups = (planes + (1ull << key_shift_) - 1) >> key_shift_;
     std::vector<VkBufferCopy> rk(groups);
     for (uint64_t g = 0; g < groups; g++)
-        rk[g] = {((g * stride_ + (uint64_t)from * page_) * 4) << key_shift_, ((g * stride_ + (uint64_t)to * page_) * 4) << key_shift_, pb << key_shift_};
-    for (const auto &c : caches_) {
+        rk[g] = {((g * stride + (uint64_t)from * page_) * 4) << key_shift_, ((g * stride + (uint64_t)to * page_) * 4) << key_shift_, pb << key_shift_};
+    for (const auto &c : caches) {
         p.copy_many(c.first, c.first, rk);
         p.copy_many(c.second, c.second, {{from * pb * planes, to * pb * planes, pb * planes}});
     }
-    for (const auto &c : row_caches_) p.copy_many(c.first, c.first, {{from * page_ * c.second, to * page_ * c.second, page_ * c.second}});
     p.run();
 }
 
 // The parts of a key / value cache that hold the first n positions of a sequence, in order.
-GpuModel::Regions GpuModel::key_regions(const Seq &s, int n) const {
+GpuModel::Regions GpuModel::key_regions(const Seq &s, int n, bool window) const {
     Regions r;
     const uint64_t planes = (uint64_t)d_.n_head_kv * kv_words_, groups = (planes + (1ull << key_shift_) - 1) >> key_shift_;
+    const uint64_t stride = window ? wstride_ : stride_, first = window ? win_lo((uint32_t)n) / page_ : 0;
     for (uint64_t g = 0; g < groups; g++)
-        for (uint64_t pi = 0; pi * page_ < (uint64_t)n; pi++)
-            r.emplace_back(((g * stride_ + (uint64_t)s.pages[pi] * page_) * 4) << key_shift_, (4 * std::min<uint64_t>(page_, n - pi * page_)) << key_shift_);
+        for (uint64_t pi = first; pi * page_ < (uint64_t)n; pi++) {
+            const uint64_t pg = window ? (uint64_t)s.wpages[pi] : s.pages[pi];
+            r.emplace_back(((g * stride + pg * page_) * 4) << key_shift_, (4 * std::min<uint64_t>(page_, n - pi * page_)) << key_shift_);
+        }
     return r;
 }
 
-GpuModel::Regions GpuModel::value_regions(const Seq &s, int n) const { return row_regions(s, n, 4ull * d_.n_head_kv * kv_words_); }
+GpuModel::Regions GpuModel::value_regions(const Seq &s, int n, bool window) const {
+    const uint64_t row = 4ull * d_.n_head_kv * kv_words_;
+    if (!window) return row_regions(s, n, row);
+    Regions r;
+    for (uint64_t pi = win_lo((uint32_t)n) / page_; pi * page_ < (uint64_t)n; pi++)
+        r.emplace_back((uint64_t)s.wpages[pi] * page_ * row, row * std::min<uint64_t>(page_, n - pi * page_));
+    return r;
+}
 
 GpuModel::Regions GpuModel::row_regions(const Seq &s, int n, uint64_t row) const {
     Regions r;
@@ -335,7 +492,8 @@ void GpuModel::state_load(const std::vector<uint8_t> &in) {
 namespace {
 struct StateHeader {
     char magic[8];
-    uint32_t version, kv8, n_layer, n_attn, head_dim, n_head_kv, kv_words, n_embd, n_vocab, n_past, n_tokens, pad;
+    uint32_t version, kv8, n_layer, n_attn, head_dim, n_head_kv, kv_words, n_embd, n_vocab, n_past, n_tokens,
+        window_page;   // window_page: models with window layers, whose caches are saved from a page's start; else 0
     uint64_t model_bytes;
 };
 const char k_state_magic[8] = {'G', 'F', 'X', 'C', 'T', 'X', '1', 0};
@@ -356,7 +514,7 @@ struct File {
         if (n && fread(d, 1, n, f) != n) throw std::runtime_error("state file is truncated: " + path);
     }
 };
-}  // namespace
+}   // namespace
 
 void GpuModel::save_state(const std::string &path, const std::vector<int32_t> &tokens) {
     for (int32_t t : tokens)
@@ -376,6 +534,7 @@ void GpuModel::save_state(const std::string &path, const std::vector<int32_t> &t
     h.n_vocab = d_.n_vocab;
     h.n_past = sq.len;
     h.n_tokens = (uint32_t)tokens.size();
+    h.window_page = window_layout();
     h.model_bytes = g_.file_size;
     f.write(&h, sizeof h);
     f.write(tokens.data(), tokens.size() * 4);
@@ -393,6 +552,15 @@ void GpuModel::save_state(const std::string &path, const std::vector<int32_t> &t
         read_regions(c.second, vr, buf);
         f.write(buf.data(), buf.size());
     }
+    if (window_) {
+        const Regions wk = key_regions(sq, sq.len, true), wv = value_regions(sq, sq.len, true);
+        for (const auto &c : wcaches_) {
+            read_regions(c.first, wk, buf);
+            f.write(buf.data(), buf.size());
+            read_regions(c.second, wv, buf);
+            f.write(buf.data(), buf.size());
+        }
+    }
     for (const auto &c : row_caches_) {
         read_regions(c.first, row_regions(sq, sq.len, c.second), buf);
         f.write(buf.data(), buf.size());
@@ -407,7 +575,7 @@ std::vector<int32_t> GpuModel::saved_tokens(const std::string &path) const {
     const bool ok = fread(&h, 1, sizeof h, f) == sizeof h && !memcmp(h.magic, k_state_magic, 8) && h.version == 2 && h.model_bytes == g_.file_size &&
                     h.n_layer == (uint32_t)d_.n_layer && h.head_dim == (uint32_t)d_.head_dim && h.n_embd == (uint32_t)d_.n_embd &&
                     h.n_vocab == (uint32_t)d_.n_vocab && h.kv8 == (uint32_t)kv8_ && h.kv_words == kv_words_ && (int)h.n_past < n_ctx_ &&
-                    h.n_tokens == h.n_past && h.n_attn == (uint32_t)(d_.n_attn_layers() + (mtp_ ? 1 : 0));
+                    h.n_tokens == h.n_past && h.window_page == window_layout() && h.n_attn == (uint32_t)(d_.n_attn_layers() + (mtp_ ? 1 : 0));
     if (ok) {
         tokens.resize(h.n_tokens);
         if (fread(tokens.data(), 4, tokens.size(), f) != tokens.size()) tokens.clear();
@@ -429,6 +597,8 @@ std::vector<int32_t> GpuModel::load_state(const std::string &path) {
                                  "; run the same way (--mtp, --no-mtp)");
     if (h.kv8 != (uint32_t)kv8_ || h.kv_words != kv_words_)
         throw std::runtime_error(std::string("the saved context uses the ") + (h.kv8 ? "8-bit" : "half-precision") + " cache; run with the same cache type");
+    if (h.window_page != window_layout())
+        throw std::runtime_error("the saved context's sliding-window caches are laid out differently; process the text again");
     if ((int)h.n_past >= n_ctx_) throw std::runtime_error("the saved context (" + std::to_string(h.n_past) + " tokens) does not fit the current context size");
     std::vector<int32_t> tokens(h.n_tokens);
     f.read(tokens.data(), tokens.size() * 4);
@@ -438,7 +608,7 @@ std::vector<int32_t> GpuModel::load_state(const std::string &path) {
     f.read(logits_.data(), logits_.size() * 4);
     logits_stale_ = false;
     seq_truncate(0);
-    if (h.n_past > 0) take_pages(0, h.n_past);
+    if (h.n_past > 0) take_pages(0, h.n_past, win_lo(h.n_past) / page_);
     Seq &sq = seqs_[active_];
     std::vector<uint8_t> buf;
     auto restore = [&](const Buffer &b, const Regions &r) {
@@ -454,6 +624,13 @@ std::vector<int32_t> GpuModel::load_state(const std::string &path) {
         restore(c.first, kr);
         restore(c.second, vr);
     }
+    if (window_) {
+        const Regions wk = key_regions(sq, (int)h.n_past, true), wv = value_regions(sq, (int)h.n_past, true);
+        for (const auto &c : wcaches_) {
+            restore(c.first, wk);
+            restore(c.second, wv);
+        }
+    }
     for (const auto &c : row_caches_) restore(c.first, row_regions(sq, (int)h.n_past, c.second));
     sq.len = (int)h.n_past;
     if (q4_) {
@@ -463,4 +640,4 @@ std::vector<int32_t> GpuModel::load_state(const std::string &path) {
     return tokens;
 }
 
-}  // namespace gfx
+}   // namespace gfx

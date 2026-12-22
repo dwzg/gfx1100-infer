@@ -24,8 +24,11 @@ struct ChatTemplate {
     // that sets the reasoning effort, replies written <think>...</think> without line breaks, and
     // a tool turn per tool result. Mistral (Mistral 5 Nano; mistral_common's tokenizer v15):
     // [SYSTEM_PROMPT]...[/SYSTEM_PROMPT], [INST]...[/INST], replies [THINK]...[/THINK]text, tool
-    // calls [TOOL_CALLS]name[ARGS]{...}, results [TOOL_RESULTS]...[/TOOL_RESULTS].
-    enum class Family { ChatML, Inkling, Qwen4, Mistral } family = Family::ChatML;
+    // calls [TOOL_CALLS]name[ARGS]{...}, results [TOOL_RESULTS]...[/TOOL_RESULTS]. Muse (Muse
+    // Glimmer): messages <|start|>role[ to=recipient]<|message|>...<|eot|>, the reply a series of
+    // them to "self" (reasoning), "commentary" or "user" (text) or a tool (an <atem:function_calls>
+    // block), each but the last ended by <|eom|>; results <|start|>tool name<|message|><tool_output>.
+    enum class Family { ChatML, Inkling, Qwen4, Mistral, Muse } family = Family::ChatML;
     std::string body_end;                   // text that ends a reply and is part of the message itself (Inkling's end-of-sampling token)
     enum class ToolStyle { Json, Xml } tool_style = ToolStyle::Json;
     bool tools_first = false;               // the tool list comes before the system text
@@ -35,6 +38,9 @@ struct ChatTemplate {
     std::string tools_head, tools_tail;     // text before / after the tool list
     std::string effort_high, effort_low;    // reasoning-effort instructions, if the template has any
     std::string default_system;             // the system text the template supplies when a request has none
+    std::string think_end = "</think>";     // what ends the reasoning (the server writes it when the budget runs out)
+    std::string text_open;                  // what opens the reply's text, if anything does (Muse: a message to the user)
+    std::string identity, cutoff;           // Muse: the first line of its system message, its knowledge cutoff
     std::string describe() const;
 
     static ChatTemplate from_text(const std::string &jinja);
@@ -92,6 +98,9 @@ struct Prompt {
     size_t mark_pieces = 0;         // the ends of this many leading pieces are worth a checkpoint (Inkling: tools, system text)
     MarkedText reply_prefix;        // how the reply's body starts (already part of the prompt)
     std::string fed_to_parser;      // the part of reply_prefix the reply parser must see (a forced tool call)
+    // The reply starts with one of these and then recipient_end (Muse, tool_choice "any").
+    std::vector<std::string> recipients;
+    std::string recipient_end;
     bool starts_reasoning = false;  // the reply starts inside <think>
     std::string text() const;
 };

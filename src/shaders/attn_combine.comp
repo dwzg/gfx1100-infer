@@ -4,9 +4,18 @@
 // per-segment sums, normalise by the softmax sum, apply the optional sigmoid gate. Also writes the
 // sums over blocks of 16 dimensions that the following matrix product consumes.
 #include "common.glsl"
+#ifdef SEGZ
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#endif
 layout(local_size_x_id = 0) in;   // = head_dim
 layout(binding = 0) readonly buffer BP { float part[]; };
+#ifdef SEGZ
+// The segments' weights are relative to each segment's own maximum (attn_soft_c.comp).
+layout(binding = 1) readonly buffer BZ { vec2 segz[]; };   // [query][segment][query head]: maximum, sum
+#else
 layout(binding = 1) readonly buffer BZ { float z[]; };
+#endif
 layout(binding = 2) readonly buffer BGT { float gate[]; };
 layout(binding = 3) readonly buffer BCTL { uint pos; } ctl;
 layout(binding = 4) writeonly buffer BMIX { float mix[]; };
@@ -22,6 +31,8 @@ layout(binding = 7) readonly buffer BSB { uvec4 subs[]; };        // per sub-bat
 #define PST pc.part_stride
 #endif
 layout(push_constant) uniform PC { uint hd; uint nh; uint seg; uint flags; uint part_stride; uint tq0; uint n_seg; } pc;   // n_seg: 0 = as many as the position needs
+layout(constant_id = 1) const uint WIN = 0u;
+#include "window.glsl"
 
 void main() {
     uint h = gl_WorkGroupID.x, lq = gl_WorkGroupID.y, tq = TQ0 + lq, d = gl_LocalInvocationID.x;
@@ -30,13 +41,34 @@ void main() {
     // The segments' sums eight loads at a time, added in the segments' order: one load per turn
     // of a loop is waited for, and a context of 30,000 tokens has 118 segments.
     float acc = 0.0;
-    for (uint sg = 0u; sg < n_seg; sg += 8u) {
+#ifdef SEGZ
+    uint lo = win_lo(ctl.pos + TQ0, pc.seg) / pc.seg, zb = lq * (PST / pc.hd) + h;
+    // the largest maximum: every lane looks at its share of the segments
+    float mx = -3.0e38, sum = 0.0;
+    for (uint sg = lo + d; sg < n_seg; sg += gl_WorkGroupSize.x) mx = max(mx, segz[zb + sg * pc.nh].x);
+    sv[d] = subgroupMax(mx);
+    barrier();
+    for (uint i = 0u; i < gl_WorkGroupSize.x; i += gl_SubgroupSize) mx = max(mx, sv[i]);
+    mx = subgroupMax(mx);
+    barrier();
+    for (uint sg = lo; sg < n_seg; sg += 8u) {
+        float v[8]; vec2 w[8];
+        for (uint k = 0u; k < 8u; k++) v[k] = part[lq * PST + (min(sg + k, n_seg - 1u) * pc.nh + h) * pc.hd + d];
+        for (uint k = 0u; k < 8u; k++) w[k] = segz[zb + min(sg + k, n_seg - 1u) * pc.nh];
+        for (uint k = 0u; k < 8u; k++)
+            if (sg + k < n_seg) { float f = exp(w[k].x - mx); acc += v[k] * f; sum += w[k].y * f; }
+    }
+    acc /= sum;
+#else
+    // a window layer's segments start at its window (the value sums wrote no others)
+    for (uint sg = win_lo(ctl.pos + TQ0, pc.seg) / pc.seg; sg < n_seg; sg += 8u) {
         float v[8];
         for (uint k = 0u; k < 8u; k++) v[k] = part[lq * PST + (min(sg + k, n_seg - 1u) * pc.nh + h) * pc.hd + d];
         for (uint k = 0u; k < 8u; k++)
             if (sg + k < n_seg) acc += v[k];
     }
     acc *= z[tq * pc.nh + h];
+#endif
     if ((pc.flags & 1u) != 0u) acc *= sigmoid(gate[o]);
     mix[o] = acc;
 #ifdef HALF_OUT

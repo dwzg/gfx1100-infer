@@ -34,6 +34,8 @@ layout(binding = 6) readonly buffer BC { uint ucnt[]; };    // [query]
 #endif
 layout(push_constant) uniform PC { uint hd; uint stride; uint n_ctx; float scale; uint nh; uint tq0; uint page_shift; } pc;
 #include "key_cache.glsl"
+layout(constant_id = 3) const uint WIN = 0u;
+#include "window.glsl"
 // PARTS (with SCALAR_Q; attn_score1_p): the head's dimensions in SP segments, a workgroup each
 // (gl_WorkGroupID.y = key head + key heads * segment). A wave takes its query through the
 // scalar path 32 values at a time and waits for each set: 64 sets for a head of 256 with 8
@@ -61,6 +63,7 @@ void main() {
     if (e >= ucnt[tq]) return;
     t = ulist[tq * pc.n_ctx + e];
 #else
+    t += win_lo(ctl.pos + pc.tq0, 1u << pc.page_shift);   // a window layer's workgroups start at its window
     if (t > ctl.pos + tq) return;
     uint e = t;
 #endif

@@ -54,8 +54,10 @@ int cmd_run(int argc, char **argv) {
                 "                [--mtp | --no-mtp]  Qwen 4: guess the token after the next with the model's own prediction block (GPU; faster).\n"
                 "                               Default: on where the context still fits beside the block (0.55 GiB)\n"
                 "                [--near X]     report tokens whose two largest logits are closer than X\n"
-                "                [--mmproj vision.gguf --image FILE ...] [--image-tokens N]   Qwen 4: images (PNG or JPEG) before the prompt's text,\n"
-                "                               or where it writes <|image_pad|>; at most N tokens per image (default 2048)\n"
+                "                [--mmproj vision.gguf --image FILE ...] [--image-tokens N]   images (PNG or JPEG; Qwen 4, Muse Glimmer) before the prompt's "
+                "text,\n"
+                "                               or where it writes <|image_pad|> (Muse: <|patch|>); at most N tokens per image (default 2048,\n"
+                "                               Muse Glimmer 1024)\n"
                 "                [--image-min-tokens N]   smaller images are enlarged to N tokens (default 64, the model's processor)\n"
                 "                [--vision-cpu]  the vision tower on the CPU\n");
         return 2;
@@ -135,11 +137,12 @@ int cmd_run(int argc, char **argv) {
         desc.name = qdesc.name;
     } else desc = describe_model(g);
     Tokenizer tok(g);
-    if (!images.empty() && (mmproj.empty() || !qwen4)) throw std::runtime_error("--image needs a Qwen 4 model and its vision file (--mmproj)");
+    if (!images.empty() && (mmproj.empty() || !sees_images(g)))
+        throw std::runtime_error("--image needs a Qwen 4 or Muse Glimmer model and its vision file (--mmproj)");
     // Images go where the prompt writes <|image_pad|>, or else before its text.
-    if (!images.empty() && prompt.find("<|image_pad|>") == std::string::npos) {
+    if (!images.empty() && !has_image_place(prompt)) {
         std::string pads;
-        for (size_t i = 0; i < images.size(); i++) pads += "<|vision_start|><|image_pad|><|vision_end|>";
+        for (size_t i = 0; i < images.size(); i++) pads += image_markup(tok);
         prompt = pads + prompt;
     }
     if (chat && inkling) {
@@ -160,7 +163,7 @@ int cmd_run(int argc, char **argv) {
     std::unique_ptr<VisionSide> vis;
     if (!mmproj.empty()) {
         if (device != "cpu") dev = std::make_unique<Device>(device == "gpu" ? "" : device);
-        vis = load_vision(mmproj, vision_cpu ? nullptr : dev.get(), image_tokens, threads, qdesc.n_embd, image_min_tokens);
+        vis = load_vision(mmproj, vision_cpu ? nullptr : dev.get(), image_tokens, threads, qwen4 ? qdesc.n_embd : desc.n_embd, image_min_tokens);
         std::vector<int> slots;
         for (const std::string &f : images) {
             const std::vector<uint8_t> b = read_file_bytes(f);
@@ -201,6 +204,7 @@ int cmd_run(int argc, char **argv) {
         fprintf(stderr, "[reference CPU path] %s: %d layers (%d full attention), %d prompt tokens\n", desc.name.c_str(), desc.n_layer, desc.n_attn_layers(),
                 (int)ids.size());
         ref = std::make_unique<RefModel>(g, desc, n_ctx, threads);
+        if (vis) ref->set_media(vis->store.get());
         eval = [&](const int32_t *t, int n) -> const std::vector<float> & { return ref->eval(t, n); };
     } else {
         if (!dev) dev = std::make_unique<Device>(device == "gpu" ? "" : device);
@@ -466,9 +470,9 @@ int cmd_chat(int argc, char **argv) {
         std::string pending;
         int n_gen = 0;
         auto t1 = std::chrono::steady_clock::now();
-        // Inkling's reply is a series of typed messages, Mistral's marks its reasoning with control
+        // Inkling's and Muse's replies are series of messages, Mistral's marks its reasoning with control
         // tokens; show their text, with the reasoning marked.
-        const bool parsed = inkling || cf.mistral;
+        const bool parsed = inkling || cf.mistral || cf.muse;
         ReplyParser parser(tmpl, Json::array(), false);
         std::vector<ReplyEvent> events;
         auto show = [&] {
@@ -486,7 +490,7 @@ int cmd_chat(int argc, char **argv) {
             int32_t t = sampler.sample(logits);
             if (tok.is_eog(t)) break;
             if (parsed) {
-                parser.feed(tok.piece(t), events);
+                parser.feed(tmpl.family == ChatTemplate::Family::Muse && tok.is_control(t) ? ReplyParser::marked(tok.piece(t)) : tok.piece(t), events);
                 show();
             } else {
                 pending += tok.piece(t);
@@ -531,7 +535,8 @@ int cmd_serve(int argc, char **argv) {
             "                  [--lookup N]   guess the next tokens where the last N repeat something in the context (default 4, 0: off)\n"
             "                  [--mtp | --no-mtp]  Qwen 4: where lookup has no guess, the model's own prediction block gives one (faster).\n"
             "                                 Default: on where at least 40,960 tokens of context are left beside the block\n"
-            "                  [--mmproj vision.gguf] [--image-tokens N]  Qwen 4: see the images of requests (PNG, JPEG), at most N tokens each (default "
+            "                  [--mmproj vision.gguf] [--image-tokens N]  Qwen 4, Muse Glimmer: see the images of requests (PNG, JPEG), at most N tokens each "
+            "(default "
             "2048)\n"
             "                  [--vision-cpu]  the vision tower on the CPU (slower; leaves the card's memory to the context)\n");
         return 2;
@@ -609,8 +614,12 @@ int cmd_serve(int argc, char **argv) {
     Device dev(device);
     std::unique_ptr<VisionSide> vis;
     if (!mmproj.empty()) {
-        if (!is_qwen4(g) || tmpl.family != ChatTemplate::Family::Qwen4) throw std::runtime_error("--mmproj: images are read for Qwen 4 only");
-        vis = load_vision(mmproj, vision_cpu ? nullptr : &dev, image_tokens, (int)std::thread::hardware_concurrency(), describe_qwen4(g).n_embd);
+        const bool muse = tmpl.family == ChatTemplate::Family::Muse;
+        if (!sees_images(g) || (tmpl.family != ChatTemplate::Family::Qwen4 && !muse))
+            throw std::runtime_error("--mmproj: images are read for Qwen 4 and Muse Glimmer only");
+        vis = load_vision(mmproj, vision_cpu ? nullptr : &dev, image_tokens, (int)std::thread::hardware_concurrency(),
+                          muse ? describe_model(g).n_embd : describe_qwen4(g).n_embd);
+        image_tokens = vis->store->max_tokens();
         so.images = vis->store.get();
         if (vision_cpu) fprintf(stderr, "[vision: %s, up to %d tokens per image, on the CPU]\n", vis->g.get_str("general.name").c_str(), image_tokens);
         else

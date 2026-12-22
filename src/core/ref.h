@@ -9,6 +9,7 @@
 #include <vector>
 
 #include "model.h"
+#include "vision.h"
 
 namespace gfx {
 
@@ -29,6 +30,8 @@ class RefModel {
         for (auto &c : v_cache_) std::fill(c.begin(), c.end(), 0.0f);
         n_past_ = n;
     }
+    // Where image tokens are looked up (as GpuModel::set_media).
+    void set_media(MediaSource *m) { media_ = m; }
     // Process tokens at the next positions. Returns the logits for the last one.
     const std::vector<float> &eval(const int32_t *tokens, int n);
 
@@ -39,13 +42,14 @@ class RefModel {
   private:
     const float *weights(const TensorInfo *t);
     void matvec(const TensorInfo *w, const float *x, float *y, const TensorInfo *bias = nullptr);
-    void rms_norm(const float *x, const TensorInfo *w, float *y, int n, int groups = 1);
+    void rms_norm(const float *x, const TensorInfo *w, float *y, int n, int groups = 1, float eps = -1);   // eps < 0: the model's
     void rope(float *x, int n_heads, int pos) const;
     void attention(int il, int slot, const float *h, float *out);
     void linear_attention(int il, int slot, const float *h, float *out);
     void eval_one(int32_t token);
 
     ModelDesc d_;
+    MediaSource *media_ = nullptr;
     int n_ctx_, n_past_ = 0;
     bool stream_ = false;                          // decode matrix rows on use instead of keeping them (large models)
     std::unique_ptr<ThreadPool> pool_;

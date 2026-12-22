@@ -5,9 +5,11 @@
 #include <cmath>
 #include <cstring>
 #include <stdexcept>
+#include <tuple>
 
 #include "quant.h"
 #include "threads.h"
+#include "tokenizer.h"
 
 namespace gfx {
 
@@ -54,8 +56,12 @@ double bicubic_filter(double x) {
     if (x < 2.0) return (((x - 5) * x + 8) * x - 4) * a;
     return 0.0;
 }
-Coeffs precompute(int in_size, int out_size) {
-    const double support_base = 2.0, scale = (double)in_size / out_size;
+double lanczos_filter(double x) {
+    auto sinc = [](double v) { return v == 0.0 ? 1.0 : std::sin(v * 3.141592653589793) / (v * 3.141592653589793); };
+    return -3.0 <= x && x < 3.0 ? sinc(x) * sinc(x / 3) : 0.0;
+}
+Coeffs precompute(int in_size, int out_size, bool lanczos) {
+    const double support_base = lanczos ? 3.0 : 2.0, scale = (double)in_size / out_size;
     const double filterscale = std::max(1.0, scale), support = support_base * filterscale;
     Coeffs c;
     c.ksize = (int)std::ceil(support) * 2 + 1;
@@ -71,7 +77,7 @@ Coeffs precompute(int in_size, int out_size) {
         xmax -= xmin;
         double ww = 0.0;
         for (int x = 0; x < xmax; x++) {
-            const double w = bicubic_filter((x + xmin - center + 0.5) * ss);
+            const double at = (x + xmin - center + 0.5) * ss, w = lanczos ? lanczos_filter(at) : bicubic_filter(at);
             kk[x] = w;
             ww += w;
         }
@@ -95,9 +101,13 @@ bool is_vision(const GGUF &g) { return g.architecture == "clip" && g.get_int("cl
 
 VisionDesc describe_vision(const GGUF &g) {
     if (!is_vision(g)) throw std::runtime_error("not a vision file (architecture " + g.architecture + ")");
-    const std::string proj = g.get_str("clip.projector_type");
-    if (proj != "qwen3vl_merger") throw std::runtime_error("vision projector type '" + proj + "' is not supported (Qwen 4's is qwen3vl_merger)");
+    std::string proj = g.get_str("clip.projector_type");
+    if (proj.empty()) proj = g.get_str("clip.vision.projector_type");
+    const bool muse = proj == "muse-glimmer-1.5";
+    if (proj != "qwen3vl_merger" && !muse)
+        throw std::runtime_error("vision projector type '" + proj + "' is not supported (Qwen 4's is qwen3vl_merger, Muse Glimmer 1.5's muse-glimmer-1.5)");
     VisionDesc d;
+    d.muse = muse;
     d.n_embd = (int)g.get_int("clip.vision.embedding_length", 0);
     d.n_head = (int)g.get_int("clip.vision.attention.head_count", 0);
     d.n_ff = (int)g.get_int("clip.vision.feed_forward_length", 0);
@@ -126,10 +136,10 @@ VisionDesc describe_vision(const GGUF &g) {
     const int n = d.n_embd, P = d.patch;
     d.patch_w0 = need(g, "v.patch_embd.weight");
     d.patch_w1 = need(g, "v.patch_embd.weight.1");
-    d.patch_b = need(g, "v.patch_embd.bias");
+    if (!muse) d.patch_b = need(g, "v.patch_embd.bias");
     expect(d.patch_w0, {(uint64_t)P, (uint64_t)P, 3, (uint64_t)n});
     expect(d.patch_w1, {(uint64_t)P, (uint64_t)P, 3, (uint64_t)n});
-    expect(d.patch_b, {(uint64_t)n});
+    if (!muse) expect(d.patch_b, {(uint64_t)n});
     d.pos_embd = need(g, "v.position_embd.weight");
     if (d.pos_embd->dim(0) != (uint64_t)n) throw std::runtime_error("vision: position embedding of the wrong width");
     d.pos_side = (int)std::lround(std::sqrt((double)d.pos_embd->dim(1)));
@@ -137,12 +147,24 @@ VisionDesc describe_vision(const GGUF &g) {
     d.post_ln_w = need(g, "v.post_ln.weight");
     d.post_ln_b = need(g, "v.post_ln.bias");
     d.mm0_w = need(g, "mm.0.weight");
-    d.mm0_b = need(g, "mm.0.bias");
     d.mm2_w = need(g, "mm.2.weight");
-    d.mm2_b = need(g, "mm.2.bias");
     const uint64_t m = 4ull * n;
-    expect(d.mm0_w, {m, m});
-    expect(d.mm2_w, {m, (uint64_t)d.out_dim});
+    if (muse) {
+        d.window = d.pos_side;
+        d.default_tokens = 1024;
+        d.pre_ln_w = need(g, "v.pre_ln.weight");
+        d.pre_ln_b = need(g, "v.pre_ln.bias");
+        d.mm1_w = need(g, "mm.1.weight");
+        const uint64_t mid = d.mm0_w->dims.back();
+        expect(d.mm0_w, {m, mid});
+        expect(d.mm1_w, {mid, mid});
+        expect(d.mm2_w, {mid, (uint64_t)d.out_dim});
+    } else {
+        d.mm0_b = need(g, "mm.0.bias");
+        d.mm2_b = need(g, "mm.2.bias");
+        expect(d.mm0_w, {m, m});
+        expect(d.mm2_w, {m, (uint64_t)d.out_dim});
+    }
     for (int il = 0; il < d.n_layer; il++) {
         const std::string p = "v.blk." + std::to_string(il) + ".";
         VisionLayer L;
@@ -150,15 +172,23 @@ VisionDesc describe_vision(const GGUF &g) {
         L.ln1_b = need(g, p + "ln1.bias");
         L.ln2_w = need(g, p + "ln2.weight");
         L.ln2_b = need(g, p + "ln2.bias");
-        L.qkv_w = need(g, p + "attn_qkv.weight");
-        L.qkv_b = need(g, p + "attn_qkv.bias");
+        if (muse) {
+            for (auto [w, b, name] : {std::tuple{&L.q_w, &L.q_b, "attn_q"}, {&L.k_w, &L.k_b, "attn_k"}, {&L.v_w, &L.v_b, "attn_v"}}) {
+                *w = need(g, p + name + ".weight");
+                *b = need(g, p + name + ".bias");
+                expect(*w, {(uint64_t)n, (uint64_t)n});
+            }
+        } else {
+            L.qkv_w = need(g, p + "attn_qkv.weight");
+            L.qkv_b = need(g, p + "attn_qkv.bias");
+            expect(L.qkv_w, {(uint64_t)n, 3ull * n});
+        }
         L.out_w = need(g, p + "attn_out.weight");
         L.out_b = need(g, p + "attn_out.bias");
         L.up_w = need(g, p + "ffn_up.weight");
         L.up_b = need(g, p + "ffn_up.bias");
         L.down_w = need(g, p + "ffn_down.weight");
         L.down_b = need(g, p + "ffn_down.bias");
-        expect(L.qkv_w, {(uint64_t)n, 3ull * n});
         expect(L.out_w, {(uint64_t)n, (uint64_t)n});
         expect(L.up_w, {(uint64_t)n, (uint64_t)d.n_ff});
         expect(L.down_w, {(uint64_t)d.n_ff, (uint64_t)n});
@@ -167,10 +197,36 @@ VisionDesc describe_vision(const GGUF &g) {
     return d;
 }
 
+// Muse's processor (transformers' get_aspect_ratio_preserving_size): of the whole numbers of squares
+// around the image's own size, scaled down to the limit, those closest to its aspect ratio.
+static void muse_size(int f, int w, int h, int max_tokens, int &out_w, int &out_h) {
+    double nh = (double)h / f, nw = (double)w / f;
+    const double ratio = nw / nh, target = (double)h / (double)w;
+    if (nh * nw > max_tokens) {
+        nh = std::sqrt(max_tokens / ratio);
+        nw = nh * ratio;
+    }
+    int bh = -1, bw = -1;
+    double best = 0;
+    for (int a : {(int)std::floor(nh), (int)std::ceil(nh)})
+        for (int b : {(int)std::floor(nw), (int)std::ceil(nw)}) {
+            if (a < 1 || b < 1 || a * b > max_tokens) continue;
+            const double off = std::fabs((double)a / b - target);
+            if (bh < 0 || off < best || (off == best && a * b > bh * bw)) bh = a, bw = b, best = off;
+        }
+    if (bh < 0) {   // none fits
+        bh = std::clamp((int)std::lround(nh), 1, max_tokens);
+        bw = std::clamp((int)std::lround(nw), 1, max_tokens / bh);
+    }
+    out_w = bw * f;
+    out_h = bh * f;
+}
+
 void vision_size(const VisionDesc &d, int w, int h, int max_tokens, int &out_w, int &out_h) {
     if (w <= 0 || h <= 0) throw std::runtime_error("image has no pixels");
     if ((double)std::max(w, h) / std::min(w, h) > 200) throw std::runtime_error("image is too narrow (aspect ratio over 200)");
     const int f = d.unit();
+    if (d.muse) return muse_size(f, w, h, std::min(max_tokens > 0 ? max_tokens : d.default_tokens, k_media_max_tokens), out_w, out_h);
     int64_t max_pixels = d.max_pixels;
     if (max_tokens > 0) max_pixels = std::min<int64_t>(max_pixels, (int64_t)max_tokens * f * f);
     max_pixels = std::min<int64_t>(max_pixels, (int64_t)k_media_max_tokens * f * f);
@@ -190,10 +246,10 @@ void vision_size(const VisionDesc &d, int w, int h, int max_tokens, int &out_w, 
     out_h = (int)std::max<int64_t>(f, hb);
 }
 
-Image resize_bicubic(const Image &src, int w, int h) {
+Image resize_bicubic(const Image &src, int w, int h, bool lanczos) {
     if (src.w == w && src.h == h) return src;
     // Horizontal pass first, over the rows the vertical pass reads, each rounded to 8 bits.
-    const Coeffs ch = precompute(src.w, w), cv = precompute(src.h, h);
+    const Coeffs ch = precompute(src.w, w, lanczos), cv = precompute(src.h, h, lanczos);
     const int y_first = cv.bounds[0], y_last = cv.bounds[2 * (h - 1)] + cv.bounds[2 * (h - 1) + 1];
     Image mid;
     mid.w = w;
@@ -233,7 +289,7 @@ VisionInput vision_prepare(const VisionDesc &d, const Image &img, int max_tokens
     if (img.w <= 0 || img.h <= 0 || img.rgb.size() != (size_t)img.w * img.h * 3) throw std::runtime_error("image has no pixels");
     int W, H;
     vision_size(d, img.w, img.h, max_tokens, W, H);
-    const Image r = resize_bicubic(img, W, H);
+    const Image r = resize_bicubic(img, W, H, d.muse);
     VisionInput in;
     in.gw = W / d.unit();
     in.gh = H / d.unit();
@@ -271,7 +327,10 @@ std::vector<float> vision_pos_embd(const VisionDesc &d, const float *table, int 
         for (int i = 0; i < steps; i++) v[i] = i < steps / 2 ? (float)i * step : (float)(side - 1) - (float)(steps - 1 - i) * step;
         return v;
     };
-    const std::vector<float> hs = linspace(ph), ws = linspace(pw);
+    std::vector<float> hs = linspace(ph), ws = linspace(pw);
+    if (d.muse)   // pixel centres aligned, the grid's edge continued
+        for (auto [v, steps] : {std::pair{&hs, ph}, {&ws, pw}})
+            for (int i = 0; i < steps; i++) (*v)[i] = std::clamp(((float)i + 0.5f) / ((float)steps / (float)side) - 0.5f, 0.0f, (float)(side - 1));
     std::vector<float> out((size_t)pw * ph * n);
     const int gw = pw / M, gh = ph / M;
     size_t p = 0;
@@ -301,7 +360,8 @@ std::vector<float> vision_rotations(const VisionDesc &d, int pw, int ph) {
         for (int bx = 0; bx < pw / M; bx++)
             for (int dy = 0; dy < M; dy++)
                 for (int dx = 0; dx < M; dx++) {
-                    const float y = (float)(by * M + dy), x = (float)(bx * M + dx);
+                    float y = (float)(by * M + dy), x = (float)(bx * M + dx);
+                    if (d.muse) std::swap(++x, ++y);   // the column first, both from 1
                     for (int i = 0; i < half; i++) {
                         const float a = i < quarter ? y * inv[i] : x * inv[i - quarter];
                         *o++ = (float)std::cos((double)a);
@@ -309,6 +369,30 @@ std::vector<float> vision_rotations(const VisionDesc &d, int pw, int ph) {
                     }
                 }
     return out;
+}
+
+VisionWindows vision_windows(const VisionDesc &d, int gw, int gh) {
+    const int side = d.window ? d.window / d.merge : std::max(gw, gh);
+    VisionWindows w;
+    for (int wy = 0; wy < gh; wy += side)
+        for (int wx = 0; wx < gw; wx += side) {
+            const int first = (int)w.square.size();
+            for (int y = wy; y < std::min(gh, wy + side); y++)
+                for (int x = wx; x < std::min(gw, wx + side); x++) w.square.push_back(y * gw + x);
+            w.first.resize(w.square.size(), first);
+            w.last.resize(w.square.size(), (int)w.square.size());
+        }
+    return w;
+}
+void VisionWindows::apply(std::vector<float> &rows, size_t per) const {
+    std::vector<float> out(rows.size());
+    for (size_t i = 0; i < square.size(); i++) memcpy(out.data() + i * per, rows.data() + (size_t)square[i] * per, 4 * per);
+    rows.swap(out);
+}
+void VisionWindows::undo(std::vector<float> &rows, size_t per) const {
+    std::vector<float> out(rows.size());
+    for (size_t i = 0; i < square.size(); i++) memcpy(out.data() + (size_t)square[i] * per, rows.data() + i * per, 4 * per);
+    rows.swap(out);
 }
 
 // ---- The CPU reference ----
@@ -363,13 +447,29 @@ std::vector<float> VisionRef::encode(const VisionInput &in) {
     linear(d_.patch_w1, nullptr, in.patches.data(), tmp.data(), T);
     const std::vector<float> pos = vision_pos_embd(d_, full(d_.pos_embd), pw, ph);
     for (size_t i = 0; i < x.size(); i++) x[i] = (x[i] + tmp[i]) + pos[i];
+    std::vector<float> rot = vision_rotations(d_, pw, ph);
+    const VisionWindows win = vision_windows(d_, in.gw, in.gh);
+    if (d_.window) {
+        win.apply(x, 4 * (size_t)n);
+        win.apply(rot, 4 * (size_t)hd);
+    }
+    if (d_.pre_ln_w) {
+        layer_norm(x.data(), d_.pre_ln_w, d_.pre_ln_b, h.data(), T, n);
+        x = h;
+    }
     if (keep_trace_) trace_.push_back(x);
-    const std::vector<float> rot = vision_rotations(d_, pw, ph);
     const float scale = 1.0f / std::sqrt((float)hd);
     for (int il = 0; il < d_.n_layer; il++) {
         const VisionLayer &L = d_.layers[il];
         layer_norm(x.data(), L.ln1_w, L.ln1_b, h.data(), T, n);
-        linear(L.qkv_w, L.qkv_b, h.data(), qkv.data(), T);
+        if (L.q_w) {
+            int part = 0;
+            for (auto [w, b] : {std::pair{L.q_w, L.q_b}, {L.k_w, L.k_b}, {L.v_w, L.v_b}}) {
+                linear(w, b, h.data(), tmp.data(), T);
+                for (int t = 0; t < T; t++) memcpy(qkv.data() + ((size_t)t * 3 + part) * n, tmp.data() + (size_t)t * n, 4 * (size_t)n);
+                part++;
+            }
+        } else linear(L.qkv_w, L.qkv_b, h.data(), qkv.data(), T);
         // Rotate the queries and keys: pairs (i, i + half) of each head.
         pool_->run((size_t)T, [&](size_t t) {
             const float *r = rot.data() + t * half * 2;
@@ -377,26 +477,29 @@ std::vector<float> VisionRef::encode(const VisionInput &in) {
                 for (int hh = 0; hh < H; hh++) {
                     float *v = qkv.data() + t * 3 * n + (size_t)part * n + (size_t)hh * hd;
                     for (int i = 0; i < half; i++) {
-                        const float c = r[2 * i], s = r[2 * i + 1], a = v[i], b = v[i + half];
-                        v[i] = a * c - b * s;
-                        v[i + half] = b * c + a * s;
+                        const int ia = d_.muse ? 2 * i : i, ib = d_.muse ? 2 * i + 1 : i + half;
+                        const float c = r[2 * i], s = r[2 * i + 1], a = v[ia], b = v[ib];
+                        v[ia] = a * c - b * s;
+                        v[ib] = b * c + a * s;
                     }
                 }
         });
-        // Every patch attends to every patch.
+        // Every patch attends to every patch, or to those of its window.
+        const bool global = d_.global(il);
         pool_->run((size_t)T * H, [&](size_t job) {
             const int t = (int)(job / H), hh = (int)(job % H);
             const float *q = qkv.data() + (size_t)t * 3 * n + (size_t)hh * hd;
             std::vector<float> s(T);
+            const int j0 = global ? 0 : 4 * win.first[t / 4], j1 = global ? T : 4 * win.last[t / 4];
             float mx = -1e30f;
-            for (int j = 0; j < T; j++) {
+            for (int j = j0; j < j1; j++) {
                 s[j] = dot(q, qkv.data() + (size_t)j * 3 * n + n + (size_t)hh * hd, hd) * scale;
                 mx = std::max(mx, s[j]);
             }
             double sum = 0;
-            for (int j = 0; j < T; j++) sum += (s[j] = std::exp(s[j] - mx));
+            for (int j = j0; j < j1; j++) sum += (s[j] = std::exp(s[j] - mx));
             std::vector<double> o(hd, 0.0);
-            for (int j = 0; j < T; j++) {
+            for (int j = j0; j < j1; j++) {
                 const float *v = qkv.data() + (size_t)j * 3 * n + 2 * (size_t)n + (size_t)hh * hd;
                 for (int i = 0; i < hd; i++) o[i] += (double)s[j] * v[i];
             }
@@ -406,7 +509,7 @@ std::vector<float> VisionRef::encode(const VisionInput &in) {
         for (size_t i = 0; i < x.size(); i++) x[i] += tmp[i];
         layer_norm(x.data(), L.ln2_w, L.ln2_b, h.data(), T, n);
         linear(L.up_w, L.up_b, h.data(), up.data(), T);
-        for (float &v : up) v = gelu_tanh(v);
+        for (float &v : up) v = d_.muse ? gelu_erf(v) : gelu_tanh(v);
         linear(L.down_w, L.down_b, up.data(), tmp.data(), T);
         for (size_t i = 0; i < x.size(); i++) x[i] += tmp[i];
         if (keep_trace_) trace_.push_back(x);
@@ -415,6 +518,21 @@ std::vector<float> VisionRef::encode(const VisionInput &in) {
     layer_norm(x.data(), d_.post_ln_w, d_.post_ln_b, h.data(), T, n);
     const int Tm = in.n_tokens();
     std::vector<float> mid((size_t)Tm * 4 * n), out((size_t)Tm * d_.out_dim);
+    if (d_.muse) {
+        // the four values of a channel side by side
+        for (int t = 0; t < Tm; t++)
+            for (int s = 0; s < 4; s++)
+                for (int c = 0; c < n; c++) mid[(size_t)t * 4 * n + c * 4 + s] = h[((size_t)t * 4 + s) * n + c];
+        const size_t w = d_.mm0_w->dims.back();
+        std::vector<float> a((size_t)Tm * w), b((size_t)Tm * w);
+        linear(d_.mm0_w, nullptr, mid.data(), a.data(), Tm);
+        for (float &v : a) v = gelu_erf(v);
+        linear(d_.mm1_w, nullptr, a.data(), b.data(), Tm);
+        for (float &v : b) v = gelu_erf(v);
+        linear(d_.mm2_w, nullptr, b.data(), out.data(), Tm);
+        win.undo(out, d_.out_dim);
+        return out;
+    }
     linear(d_.mm0_w, d_.mm0_b, h.data(), mid.data(), Tm);
     for (float &v : mid) v = gelu_erf(v);   // the merger's GELU is the exact one, the blocks' the tanh approximation
     linear(d_.mm2_w, d_.mm2_b, mid.data(), out.data(), Tm);
@@ -506,6 +624,11 @@ std::vector<int32_t> ImageStore::tokens(int slot) const {
 bool ImageStore::kept(int slot) const {
     std::lock_guard<std::mutex> lock(mu_);
     return slot >= 0 && slot < (int)slots_.size() && (!slots_[slot].pixels.rgb.empty() || !slots_[slot].embd.empty());
+}
+
+int32_t image_pad_token(const Tokenizer &tok) {
+    const int32_t pad = tok.find("<|image_pad|>");
+    return pad >= 0 ? pad : tok.find("<|patch|>");
 }
 
 void expand_media(std::vector<int32_t> &ids, int32_t pad, const std::vector<int> &slots, const ImageStore &store) {

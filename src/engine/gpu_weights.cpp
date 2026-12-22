@@ -186,6 +186,7 @@ void GpuModel::alloc_activations() {
     a.act = scratch_vec(B * d_.n_ff);
     a.mix = scratch_vec(B * nh * hd);
     a.h_last = scratch_vec(n);
+    if (!d_.layers.empty() && d_.layers[0].attn_post_norm) a.post = scratch_vec(B * n);
     a.qfull = scratch(B * nh * qw);
     a.kraw = scratch(B * nkv * hd);
     a.vraw = scratch(B * nkv * hd);
@@ -198,10 +199,12 @@ void GpuModel::alloc_activations() {
     if (const char *e = env(Env::SCORES_BUDGET)) budget = strtoull(e, nullptr, 10);   // testing aid
     const uint64_t per_query = 4ull * nh * stride_, limit = std::min<uint64_t>(budget, dev_.caps().max_storage_range);
     q_batch_ = (int)std::max<uint64_t>(1, std::min<uint64_t>(batch_, limit / per_query));
+    // fuse_: a batch's scores and weights by chunks of pages, one query's weights over the whole context
+    const uint64_t fuse_rows = 4ull * nh * k_attn_tile * fuse_chunk_ * (page_ + k_fuse_pad);
     if (attn_wmma_) {
         // Whole tiles of queries; their scores, and the weights in half precision.
         q_batch_ = (int)k_attn_tile;
-        a.sh = dev_.alloc(2ull * nh * stride_ * q_batch_);
+        a.sh = dev_.alloc(fuse_ ? std::max<uint64_t>(fuse_rows / 2, 2ull * nh * (stride_ + k_fuse_pad)) : 2ull * nh * stride_ * q_batch_);
         dev_.fill_zero(a.sh);
         a.qh = dev_.alloc(2ull * B * nh * hd + 64);
         dev_.fill_zero(a.qh);
@@ -209,10 +212,19 @@ void GpuModel::alloc_activations() {
             dev_.fill_zero(c.first);
             dev_.fill_zero(c.second);
         }   // a tile reaches up to 15 positions past the last one written
+        for (auto &c : wcaches_) {
+            dev_.fill_zero(c.first);
+            dev_.fill_zero(c.second);
+        }
     }
     part_stride_ = (uint32_t)(std::max<uint64_t>(n_seg_max, part_segs_) * nh * hd);
-    a.scores = dev_.alloc(per_query * q_batch_);
-    a.part = dev_.alloc(4ull * part_stride_ * q_batch_);
+    a.scores = dev_.alloc(fuse_ ? fuse_rows : per_query * q_batch_);
+    if (fuse_) {
+        fuse_cap_ = (uint32_t)std::max<uint64_t>(k_fuse_sums, n_seg_max);
+        a.part = dev_.alloc(4ull * fuse_cap_ * k_attn_tile * nh * hd);
+        a.segz = dev_.alloc(8ull * fuse_cap_ * k_attn_tile * nh);
+        a.segp = dev_.alloc(8ull * nh * (stride_ / std::min(page_, 128u) + 1));
+    } else a.part = dev_.alloc(4ull * part_stride_ * q_batch_);
     if (C > 0) {
         a.mixed = scratch(B * C);
         a.z = scratch(B * HV * S);

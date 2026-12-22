@@ -9,7 +9,10 @@ layout(local_size_x = 64) in;
 layout(binding = 0) readonly buffer BX { float x[]; };
 layout(binding = 1) readonly buffer BW { float wt[]; };
 layout(binding = 2) readonly buffer BB { float bs[]; };
-layout(binding = 3) writeonly buffer BY { float16_t y[]; };
+#ifndef YT
+#define YT float16_t
+#endif
+layout(binding = 3) writeonly buffer BY { YT y[]; };
 layout(push_constant) uniform PC { uint n; uint xs; uint ys; float eps; } pc;
 shared float part[64];
 
@@ -45,6 +48,6 @@ void main() {
     const float inv = inversesqrt(total(q) / float(pc.n) + pc.eps);
     [[unroll]] for (uint k = 0; k < 32u; k++) {
         const uint i = l + 64u * k;
-        if (i < pc.n) y[t * pc.ys + i] = float16_t((v[k] - mean) * inv * wt[i] + bs[i]);
+        if (i < pc.n) y[t * pc.ys + i] = YT((v[k] - mean) * inv * wt[i] + bs[i]);
     }
 }

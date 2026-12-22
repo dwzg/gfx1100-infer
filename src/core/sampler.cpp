@@ -66,6 +66,13 @@ int32_t argmax(const LogitView &v) {
     return best;
 }
 
+float logit_of(const LogitView &v, int32_t a) {
+    if (v.all) return v.all[a];
+    for (int i = 0; i < v.n_blocks; i++)
+        if (v.block[i] == a / k_block) return v.value[i * k_block + a % k_block];
+    return -INFINITY;
+}
+
 float runner_up(const LogitView &v, int32_t a) {
     float second = -3e38f;
     if (v.all) {

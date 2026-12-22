@@ -81,6 +81,7 @@ std::unique_ptr<VisionSide> load_vision(const std::string &path, Device *dev, in
     if (min_tokens > 0) v->d.min_pixels = (int64_t)min_tokens * v->d.unit() * v->d.unit();
     if (v->d.out_dim != n_embd)
         throw std::runtime_error("the vision file makes embeddings of " + std::to_string(v->d.out_dim) + " values, the model reads " + std::to_string(n_embd));
+    if (max_tokens <= 0) max_tokens = v->d.default_tokens;
     ImageStore::Encoder enc;
     if (dev) {
         v->gpu = std::make_unique<GpuVision>(*dev, v->g, v->d, max_tokens);
@@ -94,10 +95,15 @@ std::unique_ptr<VisionSide> load_vision(const std::string &path, Device *dev, in
 }
 
 void expand_images(std::vector<int32_t> &ids, const Tokenizer &tok, const std::vector<int> &slots, const ImageStore &store) {
-    const int32_t pad = tok.find("<|image_pad|>");
-    if (pad < 0) throw std::runtime_error("this model's vocabulary has no <|image_pad|>");
+    const int32_t pad = image_pad_token(tok);
+    if (pad < 0) throw std::runtime_error("this model's vocabulary has no token for images");
     expand_media(ids, pad, slots, store);
 }
+
+std::string image_markup(const Tokenizer &tok) {
+    return tok.find("<|image_pad|>") >= 0 ? "<|vision_start|><|image_pad|><|vision_end|>" : "<|image_start|><|patch|><|image_end|>";
+}
+bool has_image_place(const std::string &prompt) { return prompt.find("<|image_pad|>") != std::string::npos || prompt.find("<|patch|>") != std::string::npos; }
 
 std::vector<uint8_t> read_file_bytes(const std::string &path) {
     FILE *f = fopen(path.c_str(), "rb");

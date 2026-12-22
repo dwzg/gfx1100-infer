@@ -24,6 +24,9 @@ layout(binding = 8) writeonly buffer BVC { uint vc[]; };
 // The caches are divided into pages of 2^page_shift positions; pt maps the pages of the token
 // stream being processed to pages of the cache.
 layout(binding = 9) readonly buffer BPT { uint pt[]; };
+#ifdef HALF_Q
+layout(binding = 10) writeonly buffer BQH { float16_t qh[]; };   // the queries in half precision as well (attn_fuse.comp)
+#endif
 #ifdef KV8
 shared int sq[gl_WorkGroupSize.x];
 #endif
@@ -85,6 +88,9 @@ void main() {
     }
     if (has_q) {
         q[qout] = qv;
+#ifdef HALF_Q
+        qh[qout] = float16_t(qv);
+#endif
         if (gated) gate[qout] = gt;
     }
 #ifdef KV8

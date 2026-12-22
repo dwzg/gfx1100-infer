@@ -258,16 +258,16 @@ int cmd_compare(int argc, char **argv) {
         desc.name = ndesc.name;
     } else desc = describe_model(g);
     Tokenizer tok(g);
-    if (!images.empty() && (!qwen4 || mmproj.empty())) throw std::runtime_error("--image needs a Qwen 4 model and --mmproj");
+    if (!images.empty() && (!sees_images(g) || mmproj.empty())) throw std::runtime_error("--image needs a Qwen 4 or Muse Glimmer model and --mmproj");
     if (!images.empty() && guess) throw std::runtime_error("--guess does not take images (guesses are sampled tokens, never an image's)");
-    if (!images.empty() && prompt.find("<|image_pad|>") == std::string::npos)
-        for (size_t i = 0; i < images.size(); i++) prompt = "<|vision_start|><|image_pad|><|vision_end|>" + prompt;
+    if (!images.empty() && !has_image_place(prompt))
+        for (size_t i = 0; i < images.size(); i++) prompt = image_markup(tok) + prompt;
     std::vector<int32_t> ids = tok.encode(prompt, true, true);
     // The images' embeddings from the CPU reference of the tower, the same for both: what is
     // compared is the language model.
     std::unique_ptr<VisionSide> vis;
     if (!mmproj.empty()) {
-        vis = load_vision(mmproj, nullptr, k_default_image_tokens, (int)std::thread::hardware_concurrency(), qdesc.n_embd);
+        vis = load_vision(mmproj, nullptr, k_default_image_tokens, (int)std::thread::hardware_concurrency(), qwen4 ? qdesc.n_embd : desc.n_embd);
         std::vector<int> slots;
         for (const std::string &f : images) {
             const std::vector<uint8_t> b = read_file_bytes(f);
@@ -289,10 +289,12 @@ int cmd_compare(int argc, char **argv) {
     std::unique_ptr<NemoRef> nref;
     if (qwen4) qref = std::make_unique<Qwen4Ref>(g, qdesc, n_ctx, (int)std::thread::hardware_concurrency());
     if (nemo) nref = std::make_unique<NemoRef>(g, ndesc, n_ctx, (int)std::thread::hardware_concurrency());
+    if (!qwen4 && !nemo) ref = std::make_unique<RefModel>(g, desc, n_ctx, (int)std::thread::hardware_concurrency());
     if (vis) {
-        qref->set_media(vis->store.get());
+        if (qref) qref->set_media(vis->store.get());
+        else if (ref) ref->set_media(vis->store.get());
         gpu.set_media(vis->store.get());
-    } else if (!nemo) ref = std::make_unique<RefModel>(g, desc, n_ctx, (int)std::thread::hardware_concurrency());
+    }
     if (skip > 0) {
         gpu.skip_to(skip);
         ref->skip_to(skip);

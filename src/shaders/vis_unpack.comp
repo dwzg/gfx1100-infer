@@ -1,0 +1,39 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+// A weight matrix of a vision tower whose weights wait in system memory (GpuVision, Muse Glimmer 1.5),
+// read over the bus and written to the card as vis_linear.comp reads it: tiles of 16 rows x 16
+// columns, row by row inside, half precision. The source is the file's rows, one after the other:
+// Q8_0 blocks of 32 values (a half-precision scale, 32 signed bytes) or half precision (F16). An
+// invocation does 32 values of one row. `r0`: where the rows start in the result; `perm` != 0: the
+// columns are 4 x perm values with a channel's four side by side, the result has the four parts
+// one after the other (the merger's input, four patches in a row).
+#include "common.glsl"
+layout(local_size_x = 64) in;
+#ifdef F16
+layout(binding = 0) readonly buffer BS { float16_t s[]; };
+#else
+layout(binding = 0) readonly buffer BS { uint16_t s[]; };
+#endif
+layout(binding = 1) writeonly buffer BW { float16_t w[]; };
+layout(push_constant) uniform PC { uint rows; uint cols; uint r0; uint perm; } pc;
+
+void main() {
+    const uint nb = pc.cols / 32u, i = gl_GlobalInvocationID.x;
+    const uint row = i / nb, block = i % nb;
+    if (row >= pc.rows) return;
+    const uint r = pc.r0 + row, to = (r / 16u) * (pc.cols / 16u);
+#ifndef F16
+    const float scale = unpackHalf2x16(uint(s[i * 17u])).x;
+#endif
+    for (uint k = 0u; k < 32u; k++) {
+        uint c = block * 32u + k;
+#ifdef F16
+        const float16_t v = s[row * pc.cols + c];
+#else
+        const uint two = uint(s[i * 17u + 1u + k / 2u]);
+        const float16_t v = float16_t(scale * float(bitfieldExtract(int(two), int(k & 1u) * 8, 8)));
+#endif
+        if (pc.perm != 0u) c = (c & 3u) * pc.perm + c / 4u;
+        w[(to + c / 16u) * 256u + (r % 16u) * 16u + c % 16u] = v;
+    }
+}

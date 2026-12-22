@@ -27,8 +27,11 @@ uint64_t GpuModel::bytes_per_token(const ModelDesc &d, bool kv8) {
     // key + value cache in every attention layer; with the half-precision cache also the scores and
     // weights of the 16 queries that a batch's attention takes at a time (attn_score_w, attn_vsum_w;
     // counted whether or not the device has the matrix instructions those need)
-    const bool attn_w = !kv8 && d.n_attn_layers() > 0 && d.head_dim % 64 == 0 && d.n_head / std::max(1, d.n_head_kv) <= 6;
-    return (uint64_t)d.n_attn_layers() * 2 * 4 * d.n_head_kv * words + (attn_w ? 6ull * 16 * d.n_head : 0);
+    const bool attn_w =
+        !kv8 && d.n_attn_layers() > 0 && d.head_dim % 64 == 0 && (d.n_head / std::max(1, d.n_head_kv) <= 6 || d.n_head / std::max(1, d.n_head_kv) % 8 == 0);
+    int n_attn = d.n_attn_layers();
+    for (const LayerDesc &l : d.layers) n_attn -= !l.recurrent && l.window > 0;   // (window layers' caches do not grow with the context)
+    return (uint64_t)n_attn * 2 * 4 * d.n_head_kv * words + (attn_w ? 6ull * 16 * d.n_head : 0);
 }
 
 GpuModel::GpuModel(Device &dev, const GGUF &g, const ModelDesc &desc, int n_ctx, bool force_fp16, bool kv8, uint64_t reserve_bytes, int batch, bool allow_wmma)
@@ -39,7 +42,13 @@ GpuModel::GpuModel(Device &dev, const GGUF &g, const ModelDesc &desc, int n_ctx,
     // Attention of a batch on the matrix instructions. The half-precision cache's values are tiles
     // as they are; the 8-bit cache's are multiplied out in shared memory (GFX_NO_ATTN_WMMA8: not for it).
     attn_wmma_ = wmma_ && !wmma_emu_ && (!kv8_ || !env(Env::NO_ATTN_WMMA8)) && d_.n_attn_layers() > 0 && d_.head_dim % 64 == 0 &&
-                 d_.n_head / d_.n_head_kv <= 6 && batch_ >= (int)k_attn_tile && !env(Env::NO_ATTN_WMMA);
+                 (d_.n_head / d_.n_head_kv <= 6 || d_.n_head / d_.n_head_kv % 8 == 0) && batch_ >= (int)k_attn_tile && !env(Env::NO_ATTN_WMMA);
+    fuse_ = attn_wmma_ && !kv8_ && d_.n_head / d_.n_head_kv == 16 && d_.head_dim == 128 && !env(Env::NO_ATTN_FUSE);
+    if (fuse_) {
+        fuse_chunk_ = k_attn_tile * 2;   // (two pages of a batch of 256: 108 MB of scores and weights)
+        for (Buffer *b : {&ind2_, &sub_}) *b = dev_.alloc_host((b == &sub_ ? 32ull : 64ull) * k_fuse_jobs);
+    }
+    if (fuse_) key_shift_ = 6;   // all 64 words of a head's key together
 
     layers_.resize(d_.n_layer);
     for (int il = 0; il < d_.n_layer; il++) {
@@ -87,8 +96,27 @@ GpuModel::GpuModel(Device &dev, const GGUF &g, const ModelDesc &desc, int n_ctx,
             state_bytes_ += l.state.size + l.hist.size;
             state_bufs_.push_back(l.state);
             state_bufs_.push_back(l.hist);
+        } else if (ld.wgate) {
+            // The output gate's rows go after each head's query rows (as Qwen 3.5 has them in its Q projection).
+            if (ld.wgate->type != ld.wq->type || ld.bq) throw std::runtime_error("an attention gate in another format than the queries is not supported yet");
+            const TypeInfo *ti = type_info(ld.wq->type);
+            const uint64_t row_bytes = ld.wq->dim(0) / ti->block_elems * ti->block_bytes, hd = (uint64_t)d_.head_dim, head = hd * row_bytes;
+            std::vector<uint8_t> both(2 * ld.wq->nbytes);
+            for (int h = 0; h < d_.n_head; h++) {
+                memcpy(&both[2 * h * head], ld.wq->data + h * head, head);
+                memcpy(&both[(2 * h + 1) * head], ld.wgate->data + h * head, head);
+            }
+            TensorInfo t = *ld.wq;
+            t.name += " + gate";
+            t.dims = {ld.wq->dim(0), 2 * ld.wq->dim(1)};
+            t.data = both.data();
+            t.nbytes = both.size();
+            t.nelems = 2 * ld.wq->nelems;
+            l.wq = load_matrix(&t);
         } else {
             l.wq = load_matrix(ld.wq, ld.bq);
+        }
+        if (!ld.recurrent) {
             l.wk = load_matrix(ld.wk, ld.bk);
             l.wv = load_matrix(ld.wv, ld.bv);
             l.wo = load_matrix(ld.wo, ld.bo);
@@ -100,20 +128,57 @@ GpuModel::GpuModel(Device &dev, const GGUF &g, const ModelDesc &desc, int n_ctx,
                 l.qk_norm = dev_.alloc(both.size() * 4);
                 dev_.upload(l.qk_norm, both.data(), both.size() * 4);
             }
+            l.window = (uint32_t)ld.window;
+            l.rope = ld.rope;
+            if (l.window && window_ && l.window != window_) throw std::runtime_error("sliding windows of different lengths are not supported");
+            if (l.window) window_ = l.window;
         }
+        if (ld.attn_post_norm) l.attn_post = load_vector(ld.attn_post_norm);
+        if (ld.ffn_post_norm) l.ffn_post = load_vector(ld.ffn_post_norm);
+    }
+    if (window_) {
+        // the window layers' workgroup counts (as ind_ and ind2_, which init_batching made)
+        indw_ = dev_.alloc_host(32ull * batch_cap_);
+        ind2w_ = dev_.alloc_host(ind2_.size);
+        subw_ = dev_.alloc_host(sub_.size);
+        ctlw_ = dev_.alloc_host(ctl_.size);
+    }
+    if (d_.embd_norm) {
+        std::vector<float> ones(d_.n_embd, 1.0f);
+        ones_ = dev_.alloc(4ull * d_.n_embd);
+        dev_.upload(ones_, ones.data(), 4ull * d_.n_embd);
     }
     output_norm_ = load_vector(d_.output_norm);
     output_ = load_matrix(d_.output);
 
-    const uint64_t fixed = 4ull * batch_cap_ * (4 * d_.n_embd + 4 * d_.n_ff + 8 * d_.n_head * d_.head_dim + 4 * d_.dn_conv_dim()) + 4ull * d_.n_vocab +
-                           2 * k_scores_budget + (16ull << 20);
-    init_context(reserve_bytes, fixed, d_.n_attn_layers());
-    size_t ci = 0;
+    // act_.post (Muse Glimmer) with its half copy: about 7 bytes an element
+    const uint64_t post_bytes = d_.layers.empty() || !d_.layers[0].attn_post_norm ? 0 : 7ull * batch_cap_ * d_.n_embd;
+    uint64_t fixed = 4ull * batch_cap_ * (4 * d_.n_embd + 4 * d_.n_ff + 8 * d_.n_head * d_.head_dim + 4 * d_.dn_conv_dim()) + post_bytes + 4ull * d_.n_vocab +
+                     2 * k_scores_budget + (16ull << 20);
+    if (fuse_) fixed += 4ull * k_fuse_sums * k_attn_tile * d_.n_head * (d_.head_dim + 2);
+    const int n_win = n_window_layers(), n_full = d_.n_attn_layers() - n_win;
+    if (n_win) {
+        // The window layers' pool, before the context gets the rest. A context that was asked for
+        // comes first: the pool then takes what is left, down to what two conversations need.
+        const uint64_t per_pos = 8ull * d_.n_head_kv * kv_words_, least = 2ull * (window_ + batch_cap_ + 3 * k_page);
+        wpool_ = k_window_pool;
+        if (n_ctx_ > 0) {
+            const uint64_t freeb = dev_.vram_free();
+            const uint64_t taken = reserve_bytes + fixed + first_use_bytes() + (uint64_t)n_ctx_ * (per_pos * n_full + attn_bytes_per_pos());
+            wpool_ = std::min<uint64_t>(wpool_, freeb > taken ? (freeb - taken) / (per_pos * n_win) : 0);
+        }
+        wpool_ = std::max(wpool_, least);
+        if (const char *e = env(Env::WINDOW_POOL)) wpool_ = strtoull(e, nullptr, 10);   // testing aid
+        fixed += (n_ctx_ > 0 ? std::min<uint64_t>(wpool_, n_ctx_) : wpool_) * per_pos * n_win;
+    }
+    init_context(reserve_bytes, fixed, n_full);
+    if (n_win) init_window_cache();
+    size_t ci = 0, wi = 0;
     for (Layer &l : layers_)
         if (!l.recurrent) {
-            l.kc = caches_[ci].first;
-            l.vc = caches_[ci].second;
-            ci++;
+            const auto &c = l.window ? wcaches_[wi++] : caches_[ci++];
+            l.kc = c.first;
+            l.vc = c.second;
         }
     alloc_activations();
     load_mark("init finished");
@@ -184,8 +249,7 @@ uint64_t GpuModel::context_fit(uint64_t freeb, uint64_t reserve_bytes, uint64_t 
     fixed += first_use_bytes();
     if (freeb <= reserve_bytes + fixed) return 0;
     // Per position: the caches, and with attention on the matrix instructions the scores and weights of 16 queries.
-    uint64_t fit = (freeb - reserve_bytes - fixed) /
-                   std::max<uint64_t>(1, 2 * per_pos_layer * n_caches + extra_per_pos + (attn_wmma_ ? 6ull * k_attn_tile * d_.n_head : 0));
+    uint64_t fit = (freeb - reserve_bytes - fixed) / std::max<uint64_t>(1, 2 * per_pos_layer * n_caches + extra_per_pos + attn_bytes_per_pos());
     if (d_.n_ctx_train > 0) fit = std::min<uint64_t>(fit, d_.n_ctx_train);
     fit = std::min(fit, limit_ctx) / 64 * 64;
     return fit >= k_page ? fit / k_page * k_page : fit;
@@ -213,7 +277,7 @@ void GpuModel::init_context(uint64_t reserve_bytes, uint64_t fixed, int n_caches
             uint64_t unit = k_page;
             while ((unit * kb) % al) unit *= 2;
             const uint64_t n = ((uint64_t)n_ctx_ + unit - 1) / unit * unit;
-            const uint64_t card_only = extra_per_pos - movable + (attn_wmma_ ? 6ull * k_attn_tile * d_.n_head : 0);
+            const uint64_t card_only = extra_per_pos - movable + attn_bytes_per_pos();
             const uint64_t move = 2 * per_pos_layer * n_caches + movable, taken = reserve_bytes + fixed + first_use_bytes() + n * card_only;
             card_ctx = freeb > taken ? std::min(n, (freeb - taken) / move / unit * unit) : 0;
             if (force) card_ctx = std::min<uint64_t>(card_ctx, std::max<uint64_t>(2 * unit, (uint64_t)atoll(force) / unit * unit));
@@ -352,8 +416,11 @@ uint32_t GpuModel::prep_batch(const int32_t *tokens, int n, uint32_t pos0) {
     float *rot = (float *)((char *)ctl_.mapped + k_ctl_header);
     for (int t = 0; t < n; t++) {
         float *row = (float *)embd_.mapped + (size_t)t * d_.n_embd;
-        if (is_media(tokens[t]) && q4_) {
-            // An image token: its row of the image's embeddings (batch_rope has checked the slot).
+        if (is_media(tokens[t]) && media_) {
+            // An image token: its row of the image's embeddings.
+            int gw = 0, gh = 0;
+            if (!media_->grid(media_slot(tokens[t]), gw, gh) || media_index(tokens[t]) >= gw * gh)
+                throw std::runtime_error("an image token of an unknown image");
             memcpy(row, media_->rows(media_slot(tokens[t])) + (size_t)media_index(tokens[t]) * d_.n_embd, 4ull * d_.n_embd);
         } else {
             if (tokens[t] < 0 || tokens[t] >= d_.n_vocab) throw std::runtime_error("token id out of range");
@@ -371,54 +438,132 @@ uint32_t GpuModel::prep_batch(const int32_t *tokens, int n, uint32_t pos0) {
             rot[(size_t)t * d_.rope_dim + 2 * i + 1] = (float)std::sin(theta);
         }
     }
-    // Group counts of the position-parallel attention kernels, per query sub-batch: enough
-    // positions for the last query of the sub-batch.
-    uint32_t *ind = (uint32_t *)ind_.mapped;
+    uint32_t subs = attn_counts(pos0, n, (uint32_t *)ind_.mapped, (uint32_t *)ind2_.mapped, (uint32_t *)sub_.mapped, false);
+    if (window_) {
+        // The window layers' positions count from the first page their kernels read.
+        const uint32_t base = win_lo(pos0), rel = pos0 - base;
+        memcpy(ctlw_.mapped, ctl_.mapped, k_ctl_header + 4ull * d_.rope_dim * n);
+        memcpy(ctlw_.mapped, &rel, 4);
+        const Seq &s = seqs_[active_];
+        uint32_t *pt = (uint32_t *)ptw_.mapped;
+        for (size_t pi = base / page_; pi < s.wpages.size(); pi++) pt[pi - base / page_] = (uint32_t)std::max(0, s.wpages[pi]);
+        subs |= attn_counts(rel, n, (uint32_t *)indw_.mapped, (uint32_t *)ind2w_.mapped, (uint32_t *)subw_.mapped, true) << 16;
+    }
+    return subs;
+}
+
+// Workgroup counts of the position-parallel attention kernels for n queries from position pos0
+// on, and how the matrix-instruction kernels divide them into sub-batches (returned: how many).
+// `windowed`: from the page of the earliest position that a sub-batch's window reaches.
+uint32_t GpuModel::attn_counts(uint32_t pos0, int n, uint32_t *ind, uint32_t *w, uint32_t *sb, bool windowed) const {
+    if (fuse_) return fused_counts(pos0, n, w, sb, windowed);
+    // One query, or without the matrix instructions: enough positions for the sub-batch's last query.
     for (uint32_t q0 = 0, sub = 0; q0 < (uint32_t)n; q0 += q_batch_, sub++) {
-        uint32_t nb = std::min<uint32_t>(q_batch_, n - q0), last_pos = pos0 + q0 + nb - 1;
+        const uint32_t nb = std::min<uint32_t>(q_batch_, n - q0), last_pos = pos0 + q0 + nb - 1, lo = windowed ? win_lo(pos0 + q0) : 0;
         // a single query's scores: a workgroup per key head and segment of its dimensions
-        uint32_t v[8] = {last_pos / 64 + 1, (uint32_t)d_.n_head_kv * (n == 1 ? score_parts_ : 1), nb, 0, last_pos / page_ + 1, (uint32_t)d_.n_head_kv, nb, 0};
+        const uint32_t v[8] = {last_pos / 64 + 1 - lo / 64,
+                               (uint32_t)d_.n_head_kv * (n == 1 ? score_parts_ : 1),
+                               nb,
+                               0,
+                               last_pos / page_ + 1 - lo / page_,
+                               (uint32_t)d_.n_head_kv * (n == 1 ? (uint32_t)(d_.n_head / d_.n_head_kv) / vsum_heads1() : 1),
+                               nb,
+                               0};
         memcpy(ind + 8 * sub, v, sizeof v);
     }
-    uint32_t attn_subs = 0;
-    if (attn_wmma_ && n >= (int)wmma_min_) {
-        // Sub-batches of the matrix-instruction attention kernels. The score and partial-sum
-        // buffers hold 16 queries at the full context; a batch that reaches only to position P
-        // needs rows of P, so that many more queries fit and are taken together.
-        const uint32_t P = pos0 + (uint32_t)n, row = (P + 31) / 32 * 32, segs = (P - 1) / page_ + 1, n_seg_max = (uint32_t)n_ctx_ / page_;
-        const uint32_t tiles_max = (uint32_t)std::max<uint64_t>(
-                           1, std::min<uint64_t>((uint64_t)attn_cap_tiles_ * stride_ / row, (uint64_t)attn_cap_tiles_ * n_seg_max / segs)),
-                       per_sub = tiles_max * k_attn_tile;
-        const uint32_t Gq = (uint32_t)(d_.n_head / d_.n_head_kv), n_hg = (Gq + k_attn_hpw - 1) / k_attn_hpw;
-        uint32_t *sb = (uint32_t *)sub_.mapped, *w = (uint32_t *)ind2_.mapped;
-        // The pass is recorded once for each number of sub-batches that comes up (at most 8 for 128 tokens).
-        attn_subs = ((uint32_t)n + per_sub - 1) / per_sub;
-        for (uint32_t s = 0; s < attn_subs; s++, sb += 4, w += 16) {
-            const uint32_t tq0 = s * per_sub, nq = tq0 < (uint32_t)n ? std::min(per_sub, (uint32_t)n - tq0) : 0, tiles = (nq + k_attn_tile - 1) / k_attn_tile;
-            const uint32_t last = pos0 + tq0 + (nq ? nq - 1 : 0);
-            const uint32_t v[4] = {tq0, nq, row, segs * (uint32_t)(d_.n_head * d_.head_dim)};
-            memcpy(sb, v, sizeof v);
-            // workgroups of: attn_score_w (32 positions, key head, 16 queries); attn_vsum_w (head group and 64 dimensions, page, 16 queries); attn_soft_h and attn_combine_h (head, query)
-            const uint32_t c[16] = {nq ? last / 32 + 1 : 0,
-                                    (uint32_t)d_.n_head_kv,
-                                    tiles,
-                                    0,
-                                    nq ? (uint32_t)(d_.n_head_kv * n_hg * (d_.head_dim / 64)) : 0,
-                                    last / page_ + 1,
-                                    tiles,
-                                    0,
-                                    nq ? (uint32_t)d_.n_head : 0,
-                                    nq,
-                                    1,
-                                    0,
-                                    nq ? (uint32_t)d_.n_head : 0,
-                                    nq,
-                                    1,
-                                    0};
-            memcpy(w, c, sizeof c);
-        }
+    if (!attn_wmma_ || n < (int)wmma_min_) return 0;
+    // Sub-batches of the matrix-instruction attention kernels. The score and partial-sum
+    // buffers hold 16 queries at the full context; a batch that reaches only to position P
+    // needs rows of P, so that many more queries fit and are taken together.
+    const uint32_t P = pos0 + (uint32_t)n, row = (P + 31) / 32 * 32, segs = (P - 1) / page_ + 1, n_seg_max = (uint32_t)n_ctx_ / page_;
+    const uint32_t tiles_max = (uint32_t)std::max<uint64_t>(
+                       1, std::min<uint64_t>((uint64_t)attn_cap_tiles_ * stride_ / row, (uint64_t)attn_cap_tiles_ * n_seg_max / segs)),
+                   per_sub = tiles_max * k_attn_tile;
+    const uint32_t Gq = (uint32_t)(d_.n_head / d_.n_head_kv), n_hg = (Gq + k_attn_hpw - 1) / k_attn_hpw;
+    // The pass is recorded once for each number of sub-batches that comes up (at most 8 for 128 tokens).
+    const uint32_t attn_subs = ((uint32_t)n + per_sub - 1) / per_sub;
+    for (uint32_t s = 0; s < attn_subs; s++, sb += 4, w += 16) {
+        const uint32_t tq0 = s * per_sub, nq = tq0 < (uint32_t)n ? std::min(per_sub, (uint32_t)n - tq0) : 0, tiles = (nq + k_attn_tile - 1) / k_attn_tile;
+        const uint32_t last = pos0 + tq0 + (nq ? nq - 1 : 0), lo = windowed ? win_lo(pos0 + tq0) : 0;
+        const uint32_t v[4] = {tq0, nq, row, segs * (uint32_t)(d_.n_head * d_.head_dim)};
+        memcpy(sb, v, sizeof v);
+        // workgroups of: attn_score_w (32 positions, key head and group of query heads, 16 queries); attn_vsum_w (head group and 64 dimensions, page, 16 queries); attn_soft_h and attn_combine_h (head, query)
+        const uint32_t c[16] = {nq ? last / 32 + 1 - lo / 32 : 0,
+                                (uint32_t)d_.n_head_kv * (Gq / attn_heads_w()),
+                                tiles,
+                                0,
+                                nq ? (uint32_t)(d_.n_head_kv * n_hg * (d_.head_dim / 64)) : 0,
+                                last / page_ + 1 - lo / page_,
+                                tiles,
+                                0,
+                                nq ? (uint32_t)d_.n_head : 0,
+                                nq,
+                                1,
+                                0,
+                                nq ? (uint32_t)d_.n_head : 0,
+                                nq,
+                                1,
+                                0};
+        memcpy(w, c, sizeof c);
     }
     return attn_subs;
+}
+
+// The same for record_attention_fused's kernels.
+uint32_t GpuModel::fused_counts(uint32_t pos0, int n, uint32_t *w, uint32_t *sb, bool windowed) const {
+    const uint32_t nh = (uint32_t)d_.n_head, nkv = (uint32_t)d_.n_head_kv, row_part = nh * (uint32_t)d_.head_dim, N = (uint32_t)n;
+    if (n == 1) {
+        const uint32_t lo = windowed ? win_lo(pos0) : 0, segs = pos0 / page_ + 1 - lo / page_;
+        const uint32_t v[4] = {0, 1, stride_ + k_fuse_pad, (pos0 / page_ + 1) * row_part};
+        // workgroups of attn_weigh1 (a piece of 128 positions), attn_vsum1_s (32 dimensions, page), -, attn_combine_s
+        const uint32_t piece = std::min(page_, 128u);
+        const uint32_t c[16] = {(pos0 - lo) / piece + 1, nkv, 1, 0, nkv * ((uint32_t)d_.head_dim / (16 * k_fuse_dims)), segs, 1, 0, 0, 0, 0, 0, nh, 1, 1, 0};
+        memcpy(sb, v, sizeof v);
+        memcpy(w, c, sizeof c);
+        return 0;
+    }
+    // Sub-batches: as many queries as the partial sums have room for at this depth; each in chunks
+    // of as many pages as the scores have room for. A pass is recorded per number of chunks, so
+    // beyond eight that is rounded up, and the chunks there are none of have no workgroups.
+    const uint32_t segs = (pos0 + N - 1) / page_ + 1, first = windowed ? win_lo(pos0) / page_ : 0;
+    const uint32_t tiles_sub = std::min(std::max(1u, fuse_cap_ / segs), (N + k_attn_tile - 1) / k_attn_tile), per_sub = tiles_sub * k_attn_tile;
+    const uint32_t subs = (N + per_sub - 1) / per_sub, pages = std::max(1u, fuse_chunk_ / tiles_sub);
+    uint32_t chunks = (segs - first + pages - 1) / pages;
+    if (chunks > 8) chunks = (chunks + 7) / 8 * 8;
+    if (subs * chunks > k_fuse_jobs) throw std::runtime_error("internal: too many chunks of attention in a pass");
+    const uint32_t Gq = nh / nkv;
+    for (uint32_t s = 0; s < subs; s++)
+        for (uint32_t c = 0; c < chunks; c++, sb += 8, w += 16) {
+            const uint32_t tq0 = s * per_sub, nq = std::min(per_sub, N - tq0), tiles = (nq + k_attn_tile - 1) / k_attn_tile;
+            const uint32_t end = pos0 + tq0 + nq, sg0 = first + c * pages, sg1 = std::min(sg0 + pages, (end - 1) / page_ + 1);
+            const uint32_t n_seg = sg1 > sg0 ? sg1 - sg0 : 0, n_pos = n_seg ? std::min(end, sg1 * page_) - sg0 * page_ : 0;
+            const uint32_t v[8] = {tq0, nq, pages * page_ + k_fuse_pad, segs * row_part, sg0, 0, 0, 0};
+            const uint32_t cnt[16] = {(n_pos + 31) / 32,
+                                      nkv * (Gq / attn_heads_w()),
+                                      tiles,
+                                      0,
+                                      nkv * ((Gq + k_attn_hpw - 1) / k_attn_hpw) * ((uint32_t)d_.head_dim / 64),
+                                      n_seg,
+                                      tiles,
+                                      0,
+                                      nh,
+                                      nq,
+                                      n_seg,
+                                      0,
+                                      nh,
+                                      nq,
+                                      1,
+                                      0};
+            memcpy(sb, v, sizeof v);
+            memcpy(w, cnt, sizeof cnt);
+        }
+    return subs | chunks << 5;
+}
+
+uint64_t GpuModel::attn_bytes_per_pos() const {
+    if (!attn_wmma_) return 0;
+    if (fuse_) return 2ull * d_.n_head + 8ull * d_.n_head / 64;   // one query's weights, their pieces' sums; the rest is part of what is fixed
+    return 6ull * k_attn_tile * d_.n_head;
 }
 
 int GpuModel::batch_limit(int n_past) const {
@@ -432,9 +577,10 @@ int GpuModel::batch_limit(int n_past) const {
     // A pass of more than 128 of its tokens goes to the card in four parts (record_inkling).
     // (A Qwen 4 token of a batch is 0.3 to 0.4 ms, and its attention 20 ns per token and position,
     // measured over a 5,476-token text; its passes of more than 128 tokens go in four parts too.)
-    const double per_token = ink_  ? 0.8e-3 + (n_past + batch_) * 20e-9
-                             : q4_ ? 0.6e-3 + (n_past + batch_) * 40e-9
-                                   : 1.5e-3 + (n_past + batch_) * (attn_wmma_ ? 25e-9 : per_pos / 400e9);
+    const double per_token = ink_    ? 0.8e-3 + (n_past + batch_) * 20e-9
+                             : q4_   ? 0.6e-3 + (n_past + batch_) * 40e-9
+                             : fuse_ ? 1.0e-3 + (n_past + batch_) * 8e-9   // (Muse Glimmer; measured: 0.75 ms, 7 ns)
+                                     : 1.5e-3 + (n_past + batch_) * (attn_wmma_ ? 25e-9 : per_pos / 400e9);
     int limit = (int)std::min<double>(batch_, 0.6 / per_token), n = 1;
     // Mistral 5 Nano: a layer per submission (see gpu_nemochonk.cpp), whose experts a batch reads
     // once each: a layer of 1,024 tokens is about 50 ms.

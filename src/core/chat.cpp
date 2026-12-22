@@ -4,6 +4,8 @@
 #include "json.h"
 
 #include <algorithm>
+#include <cctype>
+#include <ctime>
 #include <stdexcept>
 #include <vector>
 
@@ -36,6 +38,21 @@ ChatFormat detect_chat_format(const std::string &t) {
         f.name = "mistral";
         f.mistral = true;
         f.effort = true;
+    } else if (t.find("<|start|>") != std::string::npos && t.find("<|message|>") != std::string::npos && t.find("<atem:function_calls>") != std::string::npos) {
+        f.supported = true;
+        f.name = "muse";
+        f.muse = true;
+        f.effort = true;
+        // the template's identity line and knowledge cutoff, as it writes them
+        auto quoted_after = [&](const std::string &key) {
+            size_t a = t.find(key);
+            if (a == std::string::npos) return std::string();
+            a += key.size();
+            const size_t b = t.find('\'', a);
+            return b == std::string::npos ? std::string() : t.substr(a, b - a);
+        };
+        f.identity = quoted_after("namespace(parts=['");
+        f.cutoff = quoted_after("cutoff_date | default('");
     } else {
         f.name = t.empty() ? "none" : "unrecognised";
     }
@@ -137,7 +154,46 @@ void check_effort(const std::string &effort) {
         throw std::runtime_error("unknown reasoning effort '" + effort + "' (xhigh, high, low or off)");
 }
 
+std::string muse_system(const ChatFormat &f, const std::string &system, const std::string &tool_defs, const std::string &first_tool, bool thinking,
+                        const std::string &effort) {
+    std::vector<std::string> parts;
+    if (!f.identity.empty()) parts.push_back(f.identity);
+    if (!f.cutoff.empty()) parts.push_back("Knowledge cutoff: " + f.cutoff + ".");
+    {
+        char date[32];
+        const std::time_t now = std::time(nullptr);
+        std::tm tm{};
+        localtime_r(&now, &tm);
+        std::strftime(date, sizeof date, "%Y-%m-%d", &tm);
+        parts.push_back(std::string("Current date: ") + date + ".");
+    }
+    if (!system.empty()) parts.push_back(system);
+    if (!tool_defs.empty()) parts.push_back(tool_defs);
+    std::string lower = system;
+    for (char &c : lower) c = (char)std::tolower((unsigned char)c);
+    if (lower.find("reasoning strength:") == std::string::npos) {
+        const char *n = !thinking || effort == "low" || effort == "off" ? "8" : effort == "medium" ? "32" : effort == "high" ? "256" : "512";
+        parts.push_back(std::string("Reasoning strength: ") + n + ".");
+    }
+    std::string r = "Use the appropriate recipient for each message:\n\n"
+                    "- \"self\": private reasoning and tool planning.\n"
+                    "- \"commentary\": user-visible intermediate updates while the assistant will continue working, including messages sent to the "
+                    "user before or between tool calls.\n";
+    std::string list = "\"self\", \"commentary\", ";
+    if (!tool_defs.empty()) {
+        r += "- \"tool\" or \"[tool name]\": the name of the tool to call.\n";
+        list += "\"[func_name] (e.g., " + first_tool + ")\", ";
+    }
+    r += "- \"user\": messages that end the assistant turn, such as a completed response or clarification question that waits for the user's "
+         "reply; do not use for pre-tool updates or partial responses.\n";
+    parts.push_back(r + "\n# Valid recipients: " + list + "\"user\".");
+    std::string out;
+    for (size_t i = 0; i < parts.size(); i++) out += (i ? "\n\n" : "") + parts[i];
+    return out;
+}
+
 std::string ChatFormat::start(const std::string &system, bool thinking, const std::string &level) const {
+    if (muse) return "<|start|>system<|message|>" + muse_system(*this, system, "", "", thinking, level) + "<|eot|>";
     if (mistral) {
         // no level without reasoning: the least
         const char *l = !thinking || level == "low" || level == "off" ? "low" : level == "xhigh" ? "max" : "high";
@@ -150,17 +206,19 @@ std::string ChatFormat::start(const std::string &system, bool thinking, const st
     return s;
 }
 std::string ChatFormat::message(const std::string &role, const std::string &content) const {
+    if (muse) return role == "assistant" ? content + "<|eot|>" : "<|start|>" + role + "<|message|>" + content + "<|eot|>";
     if (mistral)
         return role == "system" ? "[SYSTEM_PROMPT]" + content + "[/SYSTEM_PROMPT]" : role == "assistant" ? content + "</s>" : "[INST]" + content + "[/INST]";
     return "<|im_start|>" + role + "\n" + content + "<|im_end|>\n";
 }
 std::string ChatFormat::reply_start(bool thinking) const {
+    if (muse) return "<|start|>assistant";   // the model writes its recipient: "self" to reason
     if (mistral) return "";
     std::string s = "<|im_start|>assistant\n";
     if (effort) s += thinking ? "<think>" : "<think></think>";
     else if (think_tag) s += thinking ? "<think>\n" : "<think>\n\n</think>\n\n";
     return s;
 }
-std::string ChatFormat::reply_end() const { return mistral ? "</s>" : "<|im_end|>\n"; }
+std::string ChatFormat::reply_end() const { return muse ? "<|eot|>" : mistral ? "</s>" : "<|im_end|>\n"; }
 
 }  // namespace gfx

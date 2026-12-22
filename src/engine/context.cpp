@@ -174,7 +174,9 @@ ContextCache::Result ContextCache::prepare(const std::vector<int32_t> &prompt, c
         while (common < lim && prompt[common] == c->tokens[common]) common++;
         if (!recurrent_) {
             // Any position works; the last prompt token is processed again for its logits.
-            consider(c, std::min(common, n - 1), nullptr, c == cur_ && common == (int)c->tokens.size() && common < n);
+            // (a model with sliding-window layers: any that their caches still reach back from)
+            const int at = m_.seq_resumable(c->seq, std::min(common, n - 1));
+            consider(c, at, nullptr, c == cur_ && at == (int)c->tokens.size());
             continue;
         }
         if (c == cur_ && common == (int)c->tokens.size()) consider(c, common, nullptr, true);
@@ -270,6 +272,7 @@ ContextCache::Result ContextCache::prepare(const std::vector<int32_t> &prompt, c
         done = upto;
         if (next_mark < stops.size() && stops[next_mark] == done) {
             if (recurrent_) checkpoint(*cur_, true);
+            m_.seq_keep();
             // Images are tokens of this process only (core/vision.h): nothing with one goes to disk.
             if (!o_.store_dir.empty() && done - last_stored >= o_.store_min_tokens &&
                 std::none_of(prompt.begin(), prompt.begin() + done, [](int32_t t) { return t < 0; })) {
