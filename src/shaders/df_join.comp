@@ -1,0 +1,29 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+// The pieces of df_attn.comp put together: a query head's softmax over all of them and its value
+// sum, with the sums over blocks of 16 the output projection reads. x = query head, y = token.
+#include "common.glsl"
+layout(local_size_x = 32) in;
+layout(binding = 0) readonly buffer BP { vec4 part[]; };
+layout(binding = 1) writeonly buffer BY { vec4 y[]; };
+layout(binding = 2) writeonly buffer BS { float s[]; };
+layout(push_constant) uniform PC { uint nh; uint pieces; } pc;
+shared float sums[32];
+void main() {
+    const uint h = gl_WorkGroupID.x, t = gl_WorkGroupID.y, l = gl_LocalInvocationID.x, from = (t * pc.nh + h) * pc.pieces * 33u;
+    float m = -1e30, z = 0.0;
+    for (uint c = 0u; c < pc.pieces; c++) m = max(m, part[from + c * 33u].x);
+    vec4 a = vec4(0.0);
+    for (uint c = 0u; c < pc.pieces; c++) {
+        const vec2 e = part[from + c * 33u].xy;
+        const float f = exp(e.x - m);
+        z += f * e.y;
+        a += f * part[from + c * 33u + 1u + l];
+    }
+    a /= z;
+    const uint at = (t * pc.nh + h) * 32u + l;
+    y[at] = a;
+    sums[l] = a.x + a.y + a.z + a.w;
+    barrier();
+    if ((l & 3u) == 0u) s[at >> 2] = sums[l] + sums[l + 1u] + sums[l + 2u] + sums[l + 3u];
+}

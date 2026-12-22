@@ -221,10 +221,10 @@ void GpuModel::init_window_cache() {
     wpage_ref_.assign(pages, 0);
     for (uint32_t i = 0; i < pages; i++) wfree_.push_back((uint32_t)pages - 1 - i);
     ptw_ = dev_.alloc_host(pt_.size);
-    const uint64_t planes = (uint64_t)d_.n_head_kv * kv_words_, group = 1ull << key_shift_;
-    const uint64_t kbytes = 4ull * ((planes + group - 1) / group * group) * wstride_, vbytes = 4ull * planes * wstride_;
     const bool host = env(Env::KV_HOST) != nullptr;
-    for (int i = 0; i < n_window_layers(); i++) {
+    for (int i = 0; i < n_window_layers() + df_layers(); i++) {
+        const uint64_t planes = (uint64_t)window_heads(i) * kv_words_, group = 1ull << key_shift_;
+        const uint64_t kbytes = 4ull * ((planes + group - 1) / group * group) * wstride_, vbytes = 4ull * planes * wstride_;
         if (host) wcaches_.emplace_back(dev_.alloc_host(kbytes), dev_.alloc_host(vbytes));
         else wcaches_.emplace_back(dev_.alloc(kbytes), dev_.alloc(vbytes));
         state_bytes_ += kbytes + vbytes;
@@ -373,22 +373,24 @@ void GpuModel::copy_page(uint32_t from, uint32_t to) {
 void GpuModel::copy_cache_page(const std::vector<std::pair<Buffer, Buffer>> &caches, uint32_t stride, uint32_t from, uint32_t to) {
     if (caches.empty()) return;
     Program p(dev_);
-    // a page of the keys: its positions in every group of 2^key_shift_ interleaved planes
-    const uint64_t planes = (uint64_t)d_.n_head_kv * kv_words_, pb = 4ull * page_, groups = (planes + (1ull << key_shift_) - 1) >> key_shift_;
-    std::vector<VkBufferCopy> rk(groups);
-    for (uint64_t g = 0; g < groups; g++)
-        rk[g] = {((g * stride + (uint64_t)from * page_) * 4) << key_shift_, ((g * stride + (uint64_t)to * page_) * 4) << key_shift_, pb << key_shift_};
-    for (const auto &c : caches) {
-        p.copy_many(c.first, c.first, rk);
-        p.copy_many(c.second, c.second, {{from * pb * planes, to * pb * planes, pb * planes}});
+    const uint64_t pb = 4ull * page_;
+    for (size_t i = 0; i < caches.size(); i++) {
+        // a page of the keys: its positions in every group of 2^key_shift_ interleaved planes
+        const uint64_t planes = (uint64_t)(&caches == &wcaches_ ? window_heads(i) : d_.n_head_kv) * kv_words_,
+                       groups = (planes + (1ull << key_shift_) - 1) >> key_shift_;
+        std::vector<VkBufferCopy> rk(groups);
+        for (uint64_t g = 0; g < groups; g++)
+            rk[g] = {((g * stride + (uint64_t)from * page_) * 4) << key_shift_, ((g * stride + (uint64_t)to * page_) * 4) << key_shift_, pb << key_shift_};
+        p.copy_many(caches[i].first, caches[i].first, rk);
+        p.copy_many(caches[i].second, caches[i].second, {{from * pb * planes, to * pb * planes, pb * planes}});
     }
     p.run();
 }
 
 // The parts of a key / value cache that hold the first n positions of a sequence, in order.
-GpuModel::Regions GpuModel::key_regions(const Seq &s, int n, bool window) const {
+GpuModel::Regions GpuModel::key_regions(const Seq &s, int n, bool window, uint32_t heads) const {
     Regions r;
-    const uint64_t planes = (uint64_t)d_.n_head_kv * kv_words_, groups = (planes + (1ull << key_shift_) - 1) >> key_shift_;
+    const uint64_t planes = (uint64_t)(heads ? heads : d_.n_head_kv) * kv_words_, groups = (planes + (1ull << key_shift_) - 1) >> key_shift_;
     const uint64_t stride = window ? wstride_ : stride_, first = window ? win_lo((uint32_t)n) / page_ : 0;
     for (uint64_t g = 0; g < groups; g++)
         for (uint64_t pi = first; pi * page_ < (uint64_t)n; pi++) {
@@ -398,8 +400,8 @@ GpuModel::Regions GpuModel::key_regions(const Seq &s, int n, bool window) const 
     return r;
 }
 
-GpuModel::Regions GpuModel::value_regions(const Seq &s, int n, bool window) const {
-    const uint64_t row = 4ull * d_.n_head_kv * kv_words_;
+GpuModel::Regions GpuModel::value_regions(const Seq &s, int n, bool window, uint32_t heads) const {
+    const uint64_t row = 4ull * (heads ? heads : d_.n_head_kv) * kv_words_;
     if (!window) return row_regions(s, n, row);
     Regions r;
     for (uint64_t pi = win_lo((uint32_t)n) / page_; pi * page_ < (uint64_t)n; pi++)
@@ -553,8 +555,9 @@ void GpuModel::save_state(const std::string &path, const std::vector<int32_t> &t
         f.write(buf.data(), buf.size());
     }
     if (window_) {
-        const Regions wk = key_regions(sq, sq.len, true), wv = value_regions(sq, sq.len, true);
-        for (const auto &c : wcaches_) {
+        for (size_t i = 0; i < wcaches_.size(); i++) {
+            const auto &c = wcaches_[i];
+            const Regions wk = key_regions(sq, sq.len, true, window_heads(i)), wv = value_regions(sq, sq.len, true, window_heads(i));
             read_regions(c.first, wk, buf);
             f.write(buf.data(), buf.size());
             read_regions(c.second, wv, buf);
@@ -625,8 +628,9 @@ std::vector<int32_t> GpuModel::load_state(const std::string &path) {
         restore(c.second, vr);
     }
     if (window_) {
-        const Regions wk = key_regions(sq, (int)h.n_past, true), wv = value_regions(sq, (int)h.n_past, true);
-        for (const auto &c : wcaches_) {
+        for (size_t i = 0; i < wcaches_.size(); i++) {
+            const auto &c = wcaches_[i];
+            const Regions wk = key_regions(sq, (int)h.n_past, true, window_heads(i)), wv = value_regions(sq, (int)h.n_past, true, window_heads(i));
             restore(c.first, wk);
             restore(c.second, wv);
         }

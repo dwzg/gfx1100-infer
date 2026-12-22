@@ -1,0 +1,29 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+// A drafter's input (gpu_dflash.cpp): the residual stream before one of the model's layers copied
+// into its place in rows of `n_taps` such vectors side by side, one row per token, as the matrix
+// kernels read them: single precision with sums over blocks of 16 (flags 0), or half precision
+// with H_PAD unused elements after each row (flags 1). x = block of 1,024 elements, y = token.
+#include "common.glsl"
+layout(local_size_x = 64) in;
+layout(binding = 0) readonly buffer BX { vec4 x[]; };
+layout(binding = 1) writeonly buffer BY { vec4 y[]; };
+layout(binding = 2) writeonly buffer BS { float s[]; };
+layout(binding = 3) writeonly buffer BH { uvec4 yh[]; };
+layout(push_constant) uniform PC { uint n; uint n_taps; uint tap; uint flags; } pc;
+#include "half.glsl"
+void main() {
+    const uint b = gl_GlobalInvocationID.x * 16u, t = gl_WorkGroupID.y;
+    if (b >= pc.n) return;
+    const uint from = (t * pc.n + b) >> 2, row = pc.n * pc.n_taps, at = t * row + pc.tap * pc.n + b;
+    const vec4 v0 = x[from], v1 = x[from + 1u], v2 = x[from + 2u], v3 = x[from + 3u];
+    if ((pc.flags & 1u) != 0u) {
+        const uint h = (at + t * H_PAD) >> 3;
+        yh[h] = uvec4(halves(v0), halves(v1));
+        yh[h + 1u] = uvec4(halves(v2), halves(v3));
+        return;
+    }
+    y[at >> 2] = v0; y[(at >> 2) + 1u] = v1; y[(at >> 2) + 2u] = v2; y[(at >> 2) + 3u] = v3;
+    const vec4 a = v0 + v1 + v2 + v3;
+    s[at >> 4] = a.x + a.y + a.z + a.w;
+}

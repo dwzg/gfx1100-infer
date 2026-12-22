@@ -78,7 +78,7 @@ double report(const char *what, const std::vector<float> &a, const std::vector<f
 }  // namespace
 
 int cmd_test_vision(int argc, char **argv) {
-    std::string path, image, pixels, ref, device, save;
+    std::string path, image, second, pixels, ref, device, save;
     double tol = 0;   // > 0: fail if the device's embeddings differ from the CPU's by more (relative rms)
     int W = 0, H = 0, tokens = 2048, threads = (int)std::max(1u, std::thread::hardware_concurrency());
     bool cpu = true, gpu = true;
@@ -92,6 +92,7 @@ int cmd_test_vision(int argc, char **argv) {
         } else if (a == "--ref" && i + 1 < argc) ref = argv[++i];
         else if (a == "--tokens" && i + 1 < argc) tokens = atoi(argv[++i]);
         else if (a == "--threads" && i + 1 < argc) threads = atoi(argv[++i]);
+        else if (a == "--second" && i + 1 < argc) second = argv[++i];
         else if (a == "--device" && i + 1 < argc) device = argv[++i];
         else if (a == "--no-cpu") cpu = false;
         else if (a == "--no-gpu") gpu = false;
@@ -105,13 +106,13 @@ int cmd_test_vision(int argc, char **argv) {
         }
     }
     if (path.empty() || image.empty() == pixels.empty()) {
-        fprintf(
-            stderr,
-            "usage: gfxi test-vision <vision.gguf> (--image FILE | --pixels FILE WxH) [--ref FILE] [--tokens N] [--no-cpu] [--no-gpu] [--save FILE] [--tol T]\n"
-            "  --tol: fail if the device's embeddings differ from the CPU's by more than T (relative rms)\n"
-            "  --save: write the embeddings (the CPU's, or the device's with --no-cpu) as n_tokens x width floats\n"
-            "  --pixels: 3 planes of W x H normalised floats, as resized by another program\n"
-            "  --ref: embeddings to compare with, n_tokens x width floats\n");
+        fprintf(stderr, "usage: gfxi test-vision <vision.gguf> (--image FILE [--second FILE] | --pixels FILE WxH) [--ref FILE] [--tokens N] [--no-cpu] "
+                        "[--no-gpu] [--save FILE] [--tol T]\n"
+                        "  --tol: fail if the device's embeddings differ from the CPU's by more than T (relative rms)\n"
+                        "  --save: write the embeddings (the CPU's, or the device's with --no-cpu) as n_tokens x width floats\n"
+                        "  --second: the image and this one as two frames of a video (Muse Glimmer)\n"
+                        "  --pixels: 3 planes of W x H normalised floats, as resized by another program\n"
+                        "  --ref: embeddings to compare with, n_tokens x width floats\n");
         return 2;
     }
     GGUF g;
@@ -122,8 +123,12 @@ int cmd_test_vision(int argc, char **argv) {
     else {
         const std::vector<uint8_t> bytes = read_file(image);
         const Image img = decode_image(bytes.data(), bytes.size());
-        in = vision_prepare(d, img, tokens);
-        printf("image %d x %d, resized to %d x %d\n", img.w, img.h, in.gw * d.unit(), in.gh * d.unit());
+        if (second.empty()) in = vision_prepare(d, img, tokens);
+        else {
+            const std::vector<uint8_t> b2 = read_file(second);
+            in = vision_prepare_pair(d, img, decode_image(b2.data(), b2.size()), tokens);
+        }
+        printf("image %d x %d, resized to %d x %d\n", img.w, img.h, in.gw * d.unit() * in.pool, in.gh * d.unit() * in.pool);
     }
     printf("%d x %d tokens (%d patches)\n", in.gw, in.gh, in.n_patches(d.merge));
     std::vector<float> on_cpu, on_gpu;
@@ -138,9 +143,9 @@ int cmd_test_vision(int argc, char **argv) {
     if (gpu) {
         Device dev(device);
         auto t0 = std::chrono::steady_clock::now();
-        GpuVision v(dev, g, d, std::max(tokens, in.n_tokens()));
+        GpuVision v(dev, g, d, std::max(tokens, in.n_patches(d.merge) / (d.merge * d.merge)));
         printf("device %s: loaded in %.2f s, %.0f MiB\n", dev.caps().name.c_str(), seconds_since(t0),
-               GpuVision::card_bytes(d, std::max(tokens, in.n_tokens())) / 1048576.0);
+               GpuVision::card_bytes(d, std::max(tokens, in.n_patches(d.merge) / (d.merge * d.merge))) / 1048576.0);
         for (int run = 0; run < 2; run++) {   // the first run compiles the kernels
             t0 = std::chrono::steady_clock::now();
             on_gpu = trace > -2 ? v.trace(in, trace) : v.encode(in);

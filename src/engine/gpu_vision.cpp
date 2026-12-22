@@ -138,7 +138,8 @@ GpuVision::GpuVision(Device &dev, const GGUF &g, const VisionDesc &d, int max_to
         room_b_ = dev_.alloc(r.b);
         no_bias_ = dev_.alloc(64ull * d.out_dim);
         range_ = dev_.alloc(16 * s.T);
-        for (const Buffer *b : {&room_, &room_b_, &no_bias_, &range_}) dev_.fill_zero(*b);
+        pool_ix_ = dev_.alloc(4 * s.T);
+        for (const Buffer *b : {&room_, &room_b_, &no_bias_, &range_, &pool_ix_}) dev_.fill_zero(*b);
     } else {
         mm0_ = load(d.mm0_w, d.mm0_b, 4 * n);
         mm2_ = load(d.mm2_w, d.mm2_b, 4 * n);
@@ -302,20 +303,27 @@ GpuVision::Lin GpuVision::fetch(Program &p, std::initializer_list<const Waiting 
 std::vector<float> GpuVision::run_muse(const VisionInput &in, int stop) {
     const VisionDesc &d = d_;
     const uint32_t n = d.n_embd, hd = d.head_dim, pv = d.patch_values(), P = in.n_patches(d.merge), heads = d.n_head, ff = d.n_ff;
-    if (in.n_tokens() > max_tokens_)
-        throw std::runtime_error("image of " + std::to_string(in.n_tokens()) + " tokens, more than the " + std::to_string(max_tokens_) + " allowed");
-    if (in.patches.size() != (size_t)P * pv) throw std::runtime_error("vision input of the wrong size");
+    const int tokens = (int)P / (d.merge * d.merge);   // what it would be as a still image
+    if (tokens > max_tokens_)
+        throw std::runtime_error("image of " + std::to_string(tokens) + " tokens, more than the " + std::to_string(max_tokens_) + " allowed");
+    if (in.patches.size() != (size_t)P * pv || (!in.second.empty() && in.second.size() != in.patches.size()))
+        throw std::runtime_error("vision input of the wrong size");
     load_waiting();
-    const Sizes s = sizes(d, in.n_tokens());
-    const uint32_t T = (uint32_t)s.T, Tm = (uint32_t)s.Tm, pw = in.gw * d.merge, ph = in.gh * d.merge;
-    const VisionWindows win = vision_windows(d, in.gw, in.gh);
+    const Sizes s = sizes(d, tokens);
+    const uint32_t T = (uint32_t)s.T, Tm = up(in.n_tokens(), k_tile), pw = in.gw * d.merge * in.pool, ph = in.gh * d.merge * in.pool;
+    const VisionWindows win = vision_windows(d, in.gw * in.pool, in.gh * in.pool);
     {
-        std::vector<float> px = in.patches;
+        std::vector<float> px = in.patches, px2 = in.second;
         win.apply(px, 4 * (size_t)pv);
+        if (!px2.empty()) win.apply(px2, 4 * (size_t)pv);
+        const std::vector<float> &other = px2.empty() ? px : px2;
         const uint32_t cols = patch_.cols_p;
         std::vector<uint16_t> x((size_t)T * cols, 0);
         for (uint32_t t = 0; t < P; t++)
-            for (uint32_t i = 0; i < pv; i++) x[(size_t)t * cols + i] = x[(size_t)t * cols + pv + i] = fp32_to_fp16(px[(size_t)t * pv + i]);
+            for (uint32_t i = 0; i < pv; i++) {
+                x[(size_t)t * cols + i] = fp32_to_fp16(px[(size_t)t * pv + i]);
+                x[(size_t)t * cols + pv + i] = fp32_to_fp16(other[(size_t)t * pv + i]);
+            }
         dev_.upload(big_, x.data(), 2ull * x.size());
         std::vector<float> pos = vision_pos_embd(d, pos_table_.data(), pw, ph);
         win.apply(pos, 4 * (size_t)n);
@@ -335,6 +343,12 @@ std::vector<float> GpuVision::run_muse(const VisionInput &in, int stop) {
             range[t * 4 + 3] = 4 * win.last[end / 4];
         }
         dev_.upload(range_, range.data(), 4ull * range.size());
+        if (in.pool > 1) {
+            std::vector<uint32_t> place(win.square.size()), ix;   // the squares are kept window by window
+            for (size_t i = 0; i < place.size(); i++) place[win.square[i]] = (uint32_t)i;
+            for (int q : vision_pool_order(in)) ix.push_back(place[q]);
+            dev_.upload(pool_ix_, ix.data(), 4ull * ix.size());
+        }
     }
     const Buffer q = heads_.sub(0, 2ull * T * n), k = heads_.sub(2ull * T * n, 2ull * T * n), v = heads_.sub(4ull * T * n, 2ull * T * n);
     struct {
@@ -383,7 +397,8 @@ std::vector<float> GpuVision::run_muse(const VisionInput &in, int stop) {
     uint64_t at = 0;
     const Lin a = fetch(p, {&wmm_[0]}, at);
     p.dispatch(dev_.pipeline("vis_norm"), {R(x32_), R(post_w_), R(post_b_), W(h16_)}, &pn, sizeof pn, T);
-    linear(p, a, h16_, 4 * n, Tm, 0, 2, big_, dummy_, mid);
+    if (in.pool > 1) p.dispatch(dev_.pipeline("vis_pool"), {R(h16_), R(pool_ix_), W(heads_)}, &n, sizeof n, (n + 63) / 64, 4 * in.n_tokens());
+    linear(p, a, in.pool > 1 ? heads_ : h16_, 4 * n, Tm, 0, 2, big_, dummy_, mid);
     p.split();
     at = 0;
     const Lin b = fetch(p, {&wmm_[1]}, at);
@@ -396,7 +411,7 @@ std::vector<float> GpuVision::run_muse(const VisionInput &in, int stop) {
     p.run();
     std::vector<float> out((size_t)in.n_tokens() * d.out_dim);
     dev_.download(heads_, out.data(), 4ull * out.size());
-    win.undo(out, d.out_dim);
+    if (in.pool == 1) win.undo(out, d.out_dim);
     return out;
 }
 

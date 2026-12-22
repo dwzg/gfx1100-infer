@@ -46,6 +46,26 @@ Muse Glimmer's images take at most 1,024 tokens each unless `--image-tokens` say
 small ones are not enlarged. Its vision model is large (1.9 billion weights), so it stays in system
 memory, 2 GB with the `Q8_0` file, read at the first image; the card keeps 0.22 GiB of room for it.
 
+Muse Glimmer 1.5 also reads videos, with `ffmpeg` and `ffprobe` installed:
+
+```sh
+build/gfxi run muse.gguf --mmproj mmproj-Q8_0.gguf --video clip.mp4 --chat -p "What happens here?" -n 400
+```
+
+It sees two frames a second (at most 600, spread over the whole length) and no sound. Two frames
+together are up to 256 tokens, so a minute of video is about 16,000 tokens and takes 40 s of the
+card. A smaller `--image-tokens` N lowers that to N / 4 tokens a pair. In requests to the server a
+video is a content block like an image's, an addition of this server to the Messages API:
+`{"type": "video", "source": {"type": "base64", "media_type": "video/mp4", "data": "..."}}`.
+The usual containers are read (MP4, MOV, MKV, WebM, AVI, MPEG, FLV, Ogg, ASF, GIF); playlists and
+other files that point to files are refused.
+
+`--draft FILE` (`run`, `serve`) guesses tokens with a DFlash2 drafter, a small model made for the
+large one (`dflash-*.gguf` beside Muse Glimmer 1.5). The text is the same as without it, at about
+twice the speed or more ([performance](performance.md#muse-glimmer-15)). It takes the room of 128,000
+tokens of context, and it needs the half-precision cache. The server still guesses by lookup where the last 12 tokens
+(instead of 4) repeat something, since the drafter sees only the last 2,048 positions.
+
 `run` defaults to greedy decoding; add `--temp 0.7 --top-k 20 --top-p 0.8` to sample.
 `--device cpu` uses the slow scalar reference path. `GFX_DEVICE=<index|name>` picks a Vulkan device.
 

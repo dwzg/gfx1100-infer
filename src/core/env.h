@@ -51,6 +51,10 @@ namespace gfx {
     X(NORM_OLD,          "fallback", "the first normalisation kernel") \
     X(DN_OLD,            "fallback", "the delta-net update with its state in memory") \
     X(DN_GATE_PSUM,      "fallback", "the delta-net gates' partial results summed in steps of their own") \
+    X(DRAFT_CAP,         "testing", "the drafter's logits with the model's scale and cap") \
+    X(DRAFT_BLOCK,       "tuning", "tokens in a drafter's shorter block, the one known included") \
+    X(DRAFT_LOG,         "testing", "a line per draft: its tokens' probabilities and how many are checked") \
+    X(DRAFT_LEN,         "testing", "check so many of a drafter's tokens, whatever it thinks of them") \
     X(GUESS_REDO,        "fallback", "a wrong guess is taken back by processing the kept tokens again") \
     X(SCORES_BUDGET,     "testing",  "bytes of attention score scratch (bounds how many queries are scored together)") \
     X(VSUM_REPEAT,       "testing",  "run the attention value sum this many times (measurement)") \

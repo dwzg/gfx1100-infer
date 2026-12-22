@@ -9,6 +9,7 @@
 #include <string>
 #include <vector>
 
+#include "core/dflash.h"
 #include "core/env.h"
 #include "core/inkling.h"
 #include "core/model.h"
@@ -29,7 +30,7 @@ class GpuModel {
     //      weights (capped at the model's trained context), keeping `reserve_bytes` unallocated.
     // batch: how many prompt tokens are processed together (1 disables batching).
     GpuModel(Device &dev, const GGUF &g, const ModelDesc &desc, int n_ctx, bool force_fp16 = false, bool kv8 = false, uint64_t reserve_bytes = 256ull << 20,
-             int batch = k_default_batch, bool allow_wmma = true);
+             int batch = k_default_batch, bool allow_wmma = true, const DflashDesc *drafter = nullptr);
     // Inkling 2 models. `want_expert`, a testing aid, limits which experts are uploaded (the rest
     // of each layer's expert buffer is left unwritten), for machines that cannot hold them all.
     using ExpertFilter = std::function<bool(int layer, int expert)>;
@@ -174,6 +175,14 @@ class GpuModel {
     // choice}. The block has caches of its own and runs over every position along with the
     // trunk, so this is one layer and the output projection, 0.9 ms.
     bool has_draft() const { return mtp_; }
+    // A DFlash2 drafter was given to the constructor (gpu_dflash.cpp): draft_tokens writes up to
+    // `max` guesses at what follows `first`, which is pushed next, and returns how many of them
+    // are worth checking (eval_guess), perhaps none; draft_result says how it went. draft_lattice: what they are chosen from.
+    bool has_drafter() const;
+    int draft_tokens(int32_t first, int32_t *out, int max);
+    void draft_result(int right, int checked);   // how many of the tokens checked were right
+    DflashLattice draft_lattice(int32_t first, bool brief = false);   // brief: of a shorter block (k_draft_short)
+    std::vector<float> draft_rows(int n);   // test aid: what the drafter was given of the last pass, of n tokens (fewer than guess_max())
     // The block's `mtp` argument. k_mtp_auto: loaded if the context asked for still fits beside
     // it, or, of a context that fills the card, at least k_mtp_min_ctx tokens are left with it
     // (the block is 0.55 GiB and one more cache; it makes generation a third faster).
@@ -210,7 +219,10 @@ class GpuModel {
     size_t dispatches_per_token() const;
     size_t barriers_per_token() const;
     // Forget the recorded forward passes; they are recorded again on use (after switching profiling on or off).
-    void clear_programs() { programs_.clear(); }
+    void clear_programs() {
+        programs_.clear();
+        df_clear();
+    }
 
     static constexpr int k_default_batch =
         256;                 // tokens per prompt batch: two passes of the matrix kernels; 1,219 tok/s against 1,157 at 128 (27B model, stock 7900 XTX)
@@ -267,6 +279,8 @@ class GpuModel {
         Buffer attn_post, ffn_post;   // norms of the attention's and the feed-forward part's results (Muse Glimmer)
     };
     Matrix load_matrix(const TensorInfo *w, const TensorInfo *bias = nullptr);
+    Matrix load_pair(const TensorInfo *gate, const TensorInfo *up);   // their rows interleaved; empty if there is no kernel for that
+    Buffer load_qk_norm(const TensorInfo *q, const TensorInfo *k);
     Buffer load_vector(const TensorInfo *t);
     Buffer load_transposed(const TensorInfo *t);
     Buffer scratch(uint64_t n_floats);
@@ -344,6 +358,14 @@ class GpuModel {
     std::shared_ptr<Q4> q4_;
     struct Nm;   // everything specific to Mistral 5 Nano (gpu_nemochonk.cpp)
     std::shared_ptr<Nm> nm_;
+    struct Df;   // a drafter (gpu_dflash.cpp)
+    std::shared_ptr<Df> df_;
+    void df_load(const DflashDesc &d);
+    std::unique_ptr<Program> df_record(uint32_t B);
+    void df_clear();
+    int df_layers() const;
+    uint32_t window_heads(size_t cache) const;   // key heads of a cache in the window layers' pool, whose last ones are the drafter's
+    uint64_t window_bytes_per_pos() const;
     struct Q4Mix;
     bool dn_sigmoid_ = false;   // the delta-net read-out's gate is a sigmoid (Qwen 4), not SiLU
     Buffer mask_sel_;   // the sparse attention's choice of blocks, per query (q4_idx_select.comp)
@@ -380,6 +402,8 @@ class GpuModel {
     const Buffer &part_out() const { return act_.post.v.valid() ? act_.post.v : act_.a; }
     void record_post_norm(Pass &pass, const Buffer &w);
     void record_logit_cap(Program &p, const Buffer &y, uint64_t n);
+    void df_tap(Pass &pass, int il);
+    void df_inject(Pass &pass);
     void record_delta_net(Pass &pass, Layer &l);
     void record_attention(Pass &pass, Layer &l);
     void record_ffn(Pass &pass, Layer &l);
@@ -475,7 +499,7 @@ class GpuModel {
     void release_window_pages(Seq &s, size_t keep);
     uint32_t free_window_page(uint32_t pos0);
     void init_window_cache();
-    uint32_t window_layout() const { return window_ ? page_ | key_shift_ << 24 : 0; }   // of a saved context's caches
+    uint32_t window_layout() const { return window_ ? page_ | key_shift_ << 24 | (df_ ? 1u << 31 : 0) : 0; }   // of a saved context's caches
     void copy_cache_page(const std::vector<std::pair<Buffer, Buffer>> &caches, uint32_t stride, uint32_t from, uint32_t to);
     int n_window_layers() const {
         int n = 0;
@@ -487,8 +511,8 @@ class GpuModel {
     void read_regions(const Buffer &b, const Regions &r, std::vector<uint8_t> &out);
     void write_regions(const Buffer &b, const Regions &r, const uint8_t *data);
     // (window: of the window layers' caches, from the page where the window of position n starts)
-    Regions key_regions(const Seq &s, int n, bool window = false) const;
-    Regions value_regions(const Seq &s, int n, bool window = false) const;
+    Regions key_regions(const Seq &s, int n, bool window = false, uint32_t heads = 0) const;   // heads: key heads, 0: the model's
+    Regions value_regions(const Seq &s, int n, bool window = false, uint32_t heads = 0) const;
     Regions row_regions(const Seq &s, int n, uint64_t row) const;   // a cache with `row` bytes per position, page after page
 
     Device &dev_;
@@ -550,6 +574,9 @@ class GpuModel {
     uint32_t wstride_ = 0;   // positions the window layers' caches hold
     uint64_t wpool_ = 0, seq_clock_ = 0;   // the same as wanted before the context is sized
     static constexpr uint32_t k_window_pool = 48 * 1024;   // that many by default: a dozen conversations' windows, or older pages
+    static constexpr uint32_t k_window_pool_df =
+        32 * 1024;   // with a drafter, whose caches are half as large as all of Muse Glimmer's window layers': the same memory
+    static constexpr uint32_t k_draft_short = 8;
     static constexpr int k_window_keep = 65536;   // a sequence keeps a window each so many positions (a place to branch off)
     Buffer indw_, ind2w_;
     uint32_t win_lo(uint32_t first_pos) const { return window_ == 0 || first_pos + 1 <= window_ ? 0 : (first_pos + 1 - window_) / page_ * page_; }

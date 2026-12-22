@@ -15,6 +15,8 @@
 #include <string>
 #include <vector>
 
+#include <unistd.h>
+
 #include "core/env.h"
 #include "core/chat.h"
 #include "core/gguf.h"
@@ -1174,6 +1176,124 @@ int cmd_test_guess(int argc, char **argv) {
     printf("%s %d tokens in %d groups, %d with a wrong guess: worst relative logit error against one token at a time %.2e (tolerance %.0e)\n",
            failed || worst > tol ? "FAIL" : "ok  ", n_tok, groups, wrong, worst, tol);
     return failed || worst > tol ? 1 : 0;
+}
+
+// A DFlash2 drafter on the card against the plain version on the CPU, both given the card's rows
+// of the model: the candidates of a block, their logits and the selector's gates, at several
+// places in a text. Then the whole text in one pass (the matrix instructions) against the same.
+int cmd_test_draft(int argc, char **argv) {
+    if (argc < 1) {
+        fprintf(stderr, "usage: gfxi test-draft <model.gguf> --draft F [-p TEXT|@FILE] [--tokens N] [--places N] [--device name]\n");
+        return 2;
+    }
+    std::string text = "The quick brown fox jumps over the lazy dog.", file, device;
+    int n_tok = 96, places = 3;
+    for (int i = 1; i < argc; i++) {
+        std::string a = argv[i];
+        if (a == "--draft" && i + 1 < argc) file = argv[++i];
+        else if (a == "-p" && i + 1 < argc) text = read_arg_text(argv[++i]);
+        else if (a == "--tokens" && i + 1 < argc) n_tok = std::max(1, atoi(argv[++i]));
+        else if (a == "--places" && i + 1 < argc) places = std::max(1, atoi(argv[++i]));
+        else if (a == "--device" && i + 1 < argc) device = argv[++i];
+        else throw std::runtime_error("unknown option " + a);
+    }
+    if (file.empty()) throw std::runtime_error("--draft is missing");
+    GGUF g, dg;
+    g.open(argv[0]);
+    dg.open(file);
+    const ModelDesc md = describe_model(g);
+    const DflashDesc dd = describe_dflash(dg, md);
+    Tokenizer tok(g);
+    const std::vector<int32_t> ids = tok.encode(text, true, true);
+    n_tok = std::min(n_tok, (int)ids.size() - 1);
+    Device dev(device);
+    std::unique_ptr<GpuModel> gpu = make_engine(dev, g, (2 * n_tok + 1024) / 256 * 256, false, 0.25, 0, true, 0, &dg);
+    DflashRef ref(dd, md, (int)std::thread::hardware_concurrency());
+    // relative differences of two lattices: the logits (of the candidates both have) and the gates
+    auto compare = [&](const DflashLattice &a, const DflashLattice &b, int &shared, double &lg, double &gate) {
+        double e = 0, s = 0, ge = 0, gs = 0;
+        shared = 0;
+        for (int t = 0; t < b.n; t++)
+            for (int i = 0; i < dd.top_k; i++)
+                for (int j = 0; j < dd.top_k; j++)
+                    if (a.ids[(size_t)t * dd.top_k + i] == b.ids[(size_t)t * dd.top_k + j]) {
+                        const double x = a.logit[(size_t)t * dd.top_k + i], y = b.logit[(size_t)t * dd.top_k + j];
+                        shared++;
+                        e += (x - y) * (x - y);
+                        s += y * y;
+                    }
+        for (size_t i = 0; i < b.gate.size(); i++) {
+            ge += ((double)a.gate[i] - b.gate[i]) * ((double)a.gate[i] - b.gate[i]);
+            gs += (double)b.gate[i] * b.gate[i];
+        }
+        lg = std::sqrt(e / std::max(s, 1e-30));
+        gate = std::sqrt(ge / std::max(gs, 1e-30));
+    };
+    auto show = [&](const DflashLattice &l, int32_t first) {
+        std::string s;
+        for (const DflashGuess &x : dflash_walk(dd, l, first)) s += tok.piece(x.token);
+        for (char &c : s)
+            if (c == '\n') c = '~';
+        return s;
+    };
+    bool ok = true;
+    auto report = [&](const char *what, int at, const DflashLattice &a, const DflashLattice &b) {
+        int shared;
+        double lg, gate;
+        compare(a, b, shared, lg, gate);
+        const bool good = shared >= b.n * dd.top_k * 9 / 10 && lg < 2e-2 && gate < 5e-2;
+        ok = ok && good;
+        printf("%s after %d tokens, %s: %d of %d candidates the same, logits %.1e apart, gates %.1e\n  card  %s\n  other %s\n", good ? "ok  " : "FAIL", at,
+               what, shared, b.n * dd.top_k, lg, gate, show(a, ids[at]).c_str(), show(b, ids[at]).c_str());
+    };
+    const int step = std::min(8, gpu->guess_max());
+    DflashLattice last;
+    for (int at = 0, place = 1; at < n_tok;) {
+        const int n = std::min(step, n_tok - at);
+        gpu->eval(&ids[at], n);
+        ref.inject(gpu->draft_rows(n).data(), n);
+        at += n;
+        if (at < (int64_t)n_tok * place / places) continue;
+        place++;
+        last = gpu->draft_lattice(ids[at]);
+        report("the CPU's version", at, last, ref.draft(ids[at], last.n + 1));
+    }
+    const DflashLattice brief = gpu->draft_lattice(ids[n_tok], true);
+    report("a shorter block against the CPU's", n_tok, brief, ref.draft(ids[n_tok], brief.n + 1));
+    gpu->reset();
+    gpu->eval(ids.data(), n_tok);
+    const DflashLattice whole = gpu->draft_lattice(ids[n_tok]);
+    report("one pass over them against steps", n_tok, whole, last);
+    // The drafter's caches follow the conversation's: the same guess, to the bit, from a branch
+    // whose origin went on, from a saved context, and about the same after wrong guesses.
+    auto same = [&](const char *what, const DflashLattice &l) {
+        const bool good = l.ids == whole.ids && l.logit == whole.logit && l.gate == whole.gate;
+        ok = ok && good;
+        printf("%s %s: %s\n", good ? "ok  " : "FAIL", what, good ? "the same guess" : "another guess");
+    };
+    const int branch = gpu->seq_fork(gpu->seq_selected(), n_tok);
+    gpu->eval(ids.data(), std::min(n_tok, 200));
+    gpu->seq_select(branch);
+    same("a branch, after its origin went on", gpu->draft_lattice(ids[n_tok]));
+    const std::string path = "/tmp/gfxi-test-draft-" + std::to_string(getpid());
+    gpu->save_state(path, std::vector<int32_t>(ids.begin(), ids.begin() + n_tok));
+    gpu->reset();
+    gpu->eval(ids.data() + 1, std::min(n_tok, 300));
+    gpu->load_state(path);
+    unlink(path.c_str());
+    same("a saved context, read again", gpu->draft_lattice(ids[n_tok]));
+    if (n_tok > 40) {
+        gpu->seq_truncate(n_tok - 40);
+        for (int at = n_tok - 40; at < n_tok;) {
+            std::vector<int32_t> g(ids.begin() + at, ids.begin() + std::min(n_tok, at + 5)), out;
+            const int right = (int)g.size();
+            while ((int)g.size() < 8) g.push_back(ids[0]);   // wrong from here on
+            int k = at;
+            at += gpu->eval_guess(g.data(), (int)g.size(), [&](const LogitView &) { return ++k < at + right ? ids[k] : -1; }, out);
+        }
+        report("going back 40 tokens and wrong guesses on the way", n_tok, gpu->draft_lattice(ids[n_tok]), whole);
+    }
+    return ok ? 0 : 1;
 }
 
 // The same batch from an empty context, several times in one process: every run must leave the

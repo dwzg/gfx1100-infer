@@ -1,0 +1,66 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_EXT_control_flow_attributes : require
+// Attention of a drafter's block (gpu_dflash.cpp): its tokens see the last `window` positions of
+// the context and the whole block, itself, before and after them. A workgroup, one wave of 32,
+// takes 32 keys (a lane each, key and value in registers) for one query head and goes through the
+// block's queries: the softmax over its keys, relative to their largest score, and the sum of
+// their values. df_join.comp puts the pieces together. x = piece (the last one: the block's own
+// keys), y = query head.
+#include "common.glsl"
+layout(local_size_x = 32) in;
+layout(binding = 0) readonly buffer BQ { uvec4 q[]; };       // half precision, [token][head][hd]
+layout(binding = 1) readonly buffer BKC { uvec4 kc[]; };     // the context's keys: [kv head][position][hd / 2 words] (key_cache.glsl, 64 planes together)
+layout(binding = 2) readonly buffer BVC { uvec4 vc[]; };     // values: [position][kv head][hd / 2]
+layout(binding = 3) readonly buffer BPT { uint pt[]; };
+layout(binding = 4) readonly buffer BCTL { uint pos; uint n_rel; uint first; } ctl;   // the context's end and the first piece's first position, both from the table's first page
+layout(binding = 5) readonly buffer BKB { uvec4 kb[]; };     // the same for the block, room for 64 positions
+layout(binding = 6) readonly buffer BVB { uvec4 vb[]; };
+layout(binding = 7) writeonly buffer BO { vec4 part[]; };    // [token][head][piece][33]: (largest score, sum), 128 sums
+layout(push_constant) uniform PC { uint n; uint nh; uint nkv; uint stride; uint page_shift; uint window; float scale; } pc;
+#define W 16u   // uvec4 per head of 128 halves
+
+vec4 lo(uvec4 a) { return vec4(unpackHalf2x16(a.x), unpackHalf2x16(a.y)); }
+vec4 hi(uvec4 a) { return vec4(unpackHalf2x16(a.z), unpackHalf2x16(a.w)); }
+
+void main() {
+    const uint C = gl_NumWorkGroups.x, c = gl_WorkGroupID.x, h = gl_WorkGroupID.y, g = h / (pc.nh / pc.nkv), l = gl_LocalInvocationID.x;
+    const bool own = c == C - 1u;
+    const uint rel = ctl.first + c * 32u + l;
+    const bool there = own ? l < pc.n : rel < ctl.n_rel;
+    vec4 k[2u * W], v[2u * W];
+    [[unroll]] for (uint i = 0u; i < 2u * W; i++) { k[i] = vec4(0.0); v[i] = vec4(0.0); }
+    if (there) {
+        if (own) {
+            const uint ka = (g * 64u + l) * W, va = (l * pc.nkv + g) * W;
+            [[unroll]] for (uint i = 0u; i < W; i++) {
+                const uvec4 a = kb[ka + i], b = vb[va + i];
+                k[2u * i] = lo(a); k[2u * i + 1u] = hi(a); v[2u * i] = lo(b); v[2u * i + 1u] = hi(b);
+            }
+        } else {
+            const uint at = (pt[rel >> pc.page_shift] << pc.page_shift) | (rel & ((1u << pc.page_shift) - 1u));
+            const uint ka = (g * pc.stride + at) * W, va = (at * pc.nkv + g) * W;
+            [[unroll]] for (uint i = 0u; i < W; i++) {
+                const uvec4 a = kc[ka + i], b = vc[va + i];
+                k[2u * i] = lo(a); k[2u * i + 1u] = hi(a); v[2u * i] = lo(b); v[2u * i + 1u] = hi(b);
+            }
+        }
+    }
+    for (uint t = 0u; t < pc.n; t++) {
+        const bool seen = there && (own || ctl.n_rel + t < rel + pc.window);
+        float d = 0.0;
+        [[unroll]] for (uint i = 0u; i < W; i++) {
+            const uvec4 a = q[(t * pc.nh + h) * W + i];
+            d += dot(lo(a), k[2u * i]) + dot(hi(a), k[2u * i + 1u]);
+        }
+        const float s = seen ? d * pc.scale : -1e30, m = subgroupMax(s), w = seen ? exp(s - m) : 0.0, sum = subgroupAdd(w);
+        const uint o = ((t * pc.nh + h) * C + c) * (2u * W + 1u);
+        if (l == 0u) part[o] = vec4(m, sum, 0.0, 0.0);
+        [[unroll]] for (uint i = 0u; i < 2u * W; i++) {
+            const vec4 r = subgroupAdd(w * v[i]);
+            if (l == 0u) part[o + 1u + i] = r;
+        }
+    }
+}

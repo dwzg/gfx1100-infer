@@ -28,6 +28,7 @@
 #include "core/ref.h"
 #include "core/sampler.h"
 #include "core/unicode.h"
+#include "core/video.h"
 #include "engine/context.h"
 #include "engine/gpu_model.h"
 #include "engine/gpu_vision.h"
@@ -53,11 +54,14 @@ int cmd_run(int argc, char **argv) {
                 "text)\n"
                 "                [--mtp | --no-mtp]  Qwen 4: guess the token after the next with the model's own prediction block (GPU; faster).\n"
                 "                               Default: on where the context still fits beside the block (0.55 GiB)\n"
+                "                [--draft F]    guess with a DFlash2 drafter, a small model of its own (Muse Glimmer; GPU; same output, faster)\n"
                 "                [--near X]     report tokens whose two largest logits are closer than X\n"
                 "                [--mmproj vision.gguf --image FILE ...] [--image-tokens N]   images (PNG or JPEG; Qwen 4, Muse Glimmer) before the prompt's "
                 "text,\n"
                 "                               or where it writes <|image_pad|> (Muse: <|patch|>); at most N tokens per image (default 2048,\n"
                 "                               Muse Glimmer 1024)\n"
+                "                [--video FILE ...]   videos (Muse Glimmer; needs ffmpeg): two frames a second, up to 256 tokens a second; before the text,\n"
+                "                               or, after the images, where it writes <|vid_start|><|patch|><|vid_end|>\n"
                 "                [--image-min-tokens N]   smaller images are enlarged to N tokens (default 64, the model's processor)\n"
                 "                [--vision-cpu]  the vision tower on the CPU\n");
         return 2;
@@ -68,9 +72,10 @@ int cmd_run(int argc, char **argv) {
     float near = 0;
     bool chat = false, kv8 = false, ctx_max = false;
     std::string mmproj;
-    std::vector<std::string> images;
+    std::vector<std::string> images, videos;
     int image_tokens = k_default_image_tokens, image_min_tokens = 0;
     bool vision_cpu = false;
+    std::string draft_file;
     double reserve_gib = 0.25;
     int batch = 0, lookup_n = 0;
     int mtp = GpuModel::k_mtp_auto;   // guesses from the model's own multi-token-prediction block (Qwen 4): where the memory allows, unless told
@@ -108,19 +113,22 @@ int cmd_run(int argc, char **argv) {
         else if (a == "--save-state") save_path = next();
         else if (a == "--load-state") load_path = next();
         else if (a == "--lookup") lookup_n = atoi(next());
+        else if (a == "--draft") draft_file = next();
         else if (a == "--near") near = (float)atof(next());   // report tokens whose two largest logits are closer than this
         else if (a == "--mtp") mtp = GpuModel::k_mtp_on;
         else if (a == "--no-mtp") mtp = GpuModel::k_mtp_off;
         else if (a == "--mmproj") mmproj = next();
         else if (a == "--image") images.push_back(next());
+        else if (a == "--video") videos.push_back(next());
         else if (a == "--image-tokens") image_tokens = atoi(next());
         else if (a == "--image-min-tokens") image_min_tokens = atoi(next());
         else if (a == "--vision-cpu") vision_cpu = true;
         else throw std::runtime_error("unknown option " + a);
     }
     if ((!save_path.empty() || !load_path.empty()) && device == "cpu") throw std::runtime_error("saved contexts need the GPU path");
-    GGUF g;
+    GGUF g, draft_g;
     g.open(argv[0]);
+    if (!draft_file.empty()) draft_g.open(draft_file);
     const bool inkling = is_inkling(g), qwen4 = is_qwen4(g), nemo = is_nemochonk(g);
     ModelDesc desc;
     InklingDesc idesc;
@@ -139,10 +147,13 @@ int cmd_run(int argc, char **argv) {
     Tokenizer tok(g);
     if (!images.empty() && (mmproj.empty() || !sees_images(g)))
         throw std::runtime_error("--image needs a Qwen 4 or Muse Glimmer model and its vision file (--mmproj)");
+    if (!videos.empty() && (mmproj.empty() || g.architecture != "muse-glimmer"))
+        throw std::runtime_error("--video needs a Muse Glimmer model and its vision file (--mmproj)");
     // Images go where the prompt writes <|image_pad|>, or else before its text.
-    if (!images.empty() && !has_image_place(prompt)) {
+    if ((!images.empty() || !videos.empty()) && !has_image_place(prompt)) {
         std::string pads;
         for (size_t i = 0; i < images.size(); i++) pads += image_markup(tok);
+        for (size_t i = 0; i < videos.size(); i++) pads += "<|vid_start|><|patch|><|vid_end|>";
         prompt = pads + prompt;
     }
     if (chat && inkling) {
@@ -164,15 +175,23 @@ int cmd_run(int argc, char **argv) {
     if (!mmproj.empty()) {
         if (device != "cpu") dev = std::make_unique<Device>(device == "gpu" ? "" : device);
         vis = load_vision(mmproj, vision_cpu ? nullptr : dev.get(), image_tokens, threads, qwen4 ? qdesc.n_embd : desc.n_embd, image_min_tokens);
-        std::vector<int> slots;
+        std::vector<std::vector<int32_t>> media;
         for (const std::string &f : images) {
             const std::vector<uint8_t> b = read_file_bytes(f);
-            slots.push_back(vis->store->add(b.data(), b.size()));
+            const int slot = vis->store->add(b.data(), b.size());
+            media.push_back(vis->store->tokens(slot));
             int gw, gh;
-            vis->store->grid(slots.back(), gw, gh);
+            vis->store->grid(slot, gw, gh);
             fprintf(stderr, "[image %s: %d x %d tokens]\n", f.c_str(), gw, gh);
         }
-        expand_images(ids, tok, slots, *vis->store);
+        for (const std::string &f : videos) {
+            const auto tv = std::chrono::steady_clock::now();
+            media.push_back(video_tokens(f, tok, *vis->store));
+            fprintf(stderr, "[video %s: %zu tokens, read in %.2f s]\n", f.c_str(), media.back().size(), seconds_since(tv));
+        }
+        const int32_t pad = image_pad_token(tok);
+        if (pad < 0) throw std::runtime_error("this model's vocabulary has no token for images");
+        expand_media(ids, pad, media);
     }
     if (n_ctx <= 0 && !load_path.empty()) ctx_max = true;
     if (n_ctx <= 0) n_ctx = (int)ids.size() + n_predict + 1;
@@ -209,7 +228,7 @@ int cmd_run(int argc, char **argv) {
     } else {
         if (!dev) dev = std::make_unique<Device>(device == "gpu" ? "" : device);
         fprintf(stderr, "[%s] loading %s ...\n", dev->caps().name.c_str(), desc.name.c_str());
-        gpu = make_engine(*dev, g, ctx_max ? 0 : n_ctx, kv8, reserve_gib, batch, true, mtp);
+        gpu = make_engine(*dev, g, ctx_max ? 0 : n_ctx, kv8, reserve_gib, batch, true, mtp, draft_file.empty() ? nullptr : &draft_g);
         if (vis) gpu->set_media(vis->store.get());
         if (mtp == GpuModel::k_mtp_on && !gpu->has_draft()) fprintf(stderr, "[--mtp: this model has no multi-token-prediction block]\n");
         if (!gpu->draft_note().empty()) fprintf(stderr, "[%s]\n", gpu->draft_note().c_str());
@@ -249,7 +268,7 @@ int cmd_run(int argc, char **argv) {
     auto t0 = std::chrono::steady_clock::now();
     const LogitView first = ids.empty() ? gpu->view() : eval_view(ids.data(), (int)ids.size());
     auto t1 = std::chrono::steady_clock::now();
-    if (vis && !images.empty()) fprintf(stderr, "[images encoded in %.2f s, part of the prompt's time]\n", vis->store->encode_seconds());
+    if (vis && !(images.empty() && videos.empty())) fprintf(stderr, "[images encoded in %.2f s, part of the prompt's time]\n", vis->store->encode_seconds());
     if (!save_path.empty()) {
         history.insert(history.end(), ids.begin(), ids.end());
         gpu->save_state(save_path, history);
@@ -283,7 +302,9 @@ int cmd_run(int argc, char **argv) {
     // The same with the model's own guess, where lookup has none: the prediction block's first
     // choice for the token after the one just sampled, checked together with it.
     const bool drafting = gpu && gpu->has_draft() && gpu->guess_max() > 1;
-    int n_drafts = 0, n_drafts_right = 0;
+    // Or with a drafter's guess, of several tokens, of which it says how many are worth checking.
+    const bool drafter = gpu && gpu->has_drafter();
+    int n_drafts = 0, n_drafts_right = 0, n_drafted = 0;
     int run_len = 4;   // tokens per guess: 4, then twice as many after every guess that held, up to what the engine takes
     // --near: where a text can go another way. A pass of several tokens rounds differently from a
     // pass of one, and of two logits this close either can be the larger.
@@ -325,6 +346,12 @@ int cmd_run(int argc, char **argv) {
                 from_block = true;
             }
         }
+        if (n == 1 && drafter && n_gen + 1 <= n_predict && gpu->n_past() + 2 <= gpu->n_ctx()) {
+            n += gpu->draft_tokens(t, group + 1, std::min(n_predict - n_gen, gpu->n_ctx() - gpu->n_past() - 1));
+            for (int i = 1; i < n; i++)
+                if (tok.is_eog(group[i])) n = i;
+            from_block = n > 1;
+        }
         if (n == 1) {
             t = pick(eval_view(&t, 1));
             continue;
@@ -333,10 +360,12 @@ int cmd_run(int argc, char **argv) {
         const int kept = gpu->eval_guess(group, n, pick, out);
         if (from_block) {
             n_drafts++;
+            n_drafted += n - 1;
+            if (drafter) gpu->draft_result(kept - 1, n - 1);
             n_drafts_right += kept - 1;
-            if (kept > 1) {
-                emit(group[1]);
-                lookup.push(group[1]);
+            for (int i = 1; i < kept; i++) {
+                emit(group[i]);
+                lookup.push(group[i]);
             }
             t = out[kept - 1];
             continue;
@@ -353,6 +382,7 @@ int cmd_run(int argc, char **argv) {
         t = out[kept - 1];
     }
     if (guessing) fprintf(stderr, "[lookup: %d guesses of %d tokens in all, %d right]\n", n_guesses, n_guessed, n_right);
+    if (drafter) fprintf(stderr, "[draft: %d guesses of %d tokens in all, %d right]\n", n_drafts, n_drafted, n_drafts_right);
     if (drafting) fprintf(stderr, "[mtp: %d guesses, %d right]\n", n_drafts, n_drafts_right);
     fwrite(pending.data(), 1, pending.size(), stdout);
     printf("\n");
@@ -532,12 +562,13 @@ int cmd_serve(int argc, char **argv) {
             "                  [--repeat-note N] [--repeat-stop N]  tool calls repeated with the same results at the end of a conversation:\n"
             "                                 from N times on the model is told (default 3), at N times the server answers in its place (default 10); 0: not\n"
             "                  [--idle-exit S]  exit after S seconds without a connection, to give the card back (for a service started on demand)\n"
-            "                  [--lookup N]   guess the next tokens where the last N repeat something in the context (default 4, 0: off)\n"
+            "                  [--lookup N]   guess the next tokens where the last N repeat something in the context (default 4, with --draft 12; 0: off)\n"
             "                  [--mtp | --no-mtp]  Qwen 4: where lookup has no guess, the model's own prediction block gives one (faster).\n"
             "                                 Default: on where at least 40,960 tokens of context are left beside the block\n"
             "                  [--mmproj vision.gguf] [--image-tokens N]  Qwen 4, Muse Glimmer: see the images of requests (PNG, JPEG), at most N tokens each "
             "(default "
             "2048)\n"
+            "                  [--draft F]  guess with a DFlash2 drafter where lookup has no guess (Muse Glimmer; faster; about 1.7 GiB of the card)\n"
             "                  [--vision-cpu]  the vision tower on the CPU (slower; leaves the card's memory to the context)\n");
         return 2;
     }
@@ -549,7 +580,7 @@ int cmd_serve(int argc, char **argv) {
     int n_ctx = 0, batch = 0, mtp = GpuModel::k_mtp_auto;
     bool kv8 = false;
     double reserve_gib = 0.25;
-    std::string mmproj;
+    std::string mmproj, draft_file;
     int image_tokens = k_default_image_tokens;
     bool vision_cpu = false;
     for (int i = 1; i < argc; i++) {
@@ -594,13 +625,15 @@ int cmd_serve(int argc, char **argv) {
         else if (a == "--lookup") so.lookup = std::max(0, atoi(next()));
         else if (a == "--mtp") mtp = GpuModel::k_mtp_on;
         else if (a == "--no-mtp") mtp = GpuModel::k_mtp_off;
+        else if (a == "--draft") draft_file = next();
         else if (a == "--mmproj") mmproj = next();
         else if (a == "--image-tokens") image_tokens = atoi(next());
         else if (a == "--vision-cpu") vision_cpu = true;
         else throw std::runtime_error("unknown option " + a);
     }
-    GGUF g;
+    GGUF g, draft_g;
     g.open(argv[0]);
+    if (!draft_file.empty()) draft_g.open(draft_file);
     const std::string model_name = g.get_str("general.name");
     Tokenizer tok(g);
     ChatTemplate tmpl = ChatTemplate::detect(g);
@@ -627,9 +660,11 @@ int cmd_serve(int argc, char **argv) {
                     GpuVision::card_bytes(vis->d, image_tokens) / 1073741824.0);
     }
     fprintf(stderr, "[%s] loading %s ...\n", dev.caps().name.c_str(), model_name.c_str());
-    std::unique_ptr<GpuModel> engine = make_engine(dev, g, n_ctx, kv8, reserve_gib, batch, true, mtp);
+    std::unique_ptr<GpuModel> engine = make_engine(dev, g, n_ctx, kv8, reserve_gib, batch, true, mtp, draft_file.empty() ? nullptr : &draft_g);
     if (vis) engine->set_media(vis->store.get());
     so.mtp = engine->has_draft();
+    so.drafter = engine->has_drafter();
+    if (so.lookup < 0) so.lookup = so.drafter ? 12 : 4;
     GpuModel &gpu = *engine;
     if (dev.caps().coop_matrix)
         fprintf(stderr, "[matrix instructions verified for: %s]\n", gpu.wmma_report().empty() ? "(disabled)" : gpu.wmma_report().c_str());

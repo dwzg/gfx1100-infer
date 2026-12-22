@@ -38,6 +38,7 @@ const Command k_commands[] = {
     {"test-take", cmd_test_take},
     {"test-wmma-zero", cmd_test_wmma_zero},
     {"test-mtp", cmd_test_mtp},
+    {"test-draft", cmd_test_draft},
     {"test-repeat", cmd_test_repeat},
     {"test-vision", cmd_test_vision},
 };

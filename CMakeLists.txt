@@ -35,11 +35,13 @@ add_library(gfxcore STATIC
   src/core/qwen4.cpp
   src/core/nemochonk.cpp
   src/core/ref.cpp
+  src/core/dflash.cpp
   src/core/regex.cpp
   src/core/safetensors.cpp
   src/core/sampler.cpp
   src/core/tokenizer.cpp
   src/core/unicode.cpp
+  src/core/video.cpp
   src/core/vision.cpp)
 target_include_directories(gfxcore PUBLIC src)
 target_link_libraries(gfxcore PUBLIC Threads::Threads)
@@ -134,6 +136,11 @@ gfx_shader(attn_soft_h attn_soft.comp HALF_OUT)
 gfx_shader(attn_vsum_w attn_vsum_w.comp)
 gfx_shader(attn_vsum_w_kv8 attn_vsum_w.comp KV8)
 gfx_shader(attn_vsum_w_ring attn_vsum_w.comp RING)
+
+# A DFlash2 drafter (gpu_dflash.cpp)
+foreach(k rows conv attn join)
+  gfx_shader(df_${k} df_${k}.comp)
+endforeach()
 
 # Delta-net layers
 gfx_shader(dn_prep dn_prep.comp)
@@ -293,6 +300,7 @@ gfx_shader(vis_norm_f32 vis_norm.comp YT=float)
 gfx_shader(vis_rope_pairs vis_rope.comp PAIRS)
 gfx_shader(vis_attn_96 vis_attn.comp HD=96)
 gfx_shader(vis_attn_96_win vis_attn.comp HD=96 WINDOWS)
+gfx_shader(vis_pool vis_pool.comp)
 gfx_shader(vis_unpack_q8 vis_unpack.comp)
 gfx_shader(vis_unpack_f16 vis_unpack.comp F16)
 gfx_shader(vid_peak_f16 vid_peak.comp ELEM=float16_t SUM=float)
@@ -314,7 +322,7 @@ gfx_shaders_finish()
 
 add_library(gfxgpu STATIC
   src/engine/gpu_model.cpp src/engine/gpu_cache.cpp src/engine/gpu_weights.cpp src/engine/gpu_matmul.cpp
-  src/engine/gpu_program.cpp src/engine/gpu_inkling.cpp src/engine/gpu_qwen4.cpp src/engine/gpu_nemochonk.cpp src/engine/cpu_experts.cpp src/engine/gpu_vision.cpp
+  src/engine/gpu_program.cpp src/engine/gpu_inkling.cpp src/engine/gpu_qwen4.cpp src/engine/gpu_nemochonk.cpp src/engine/gpu_dflash.cpp src/engine/cpu_experts.cpp src/engine/gpu_vision.cpp
   src/engine/context.cpp src/engine/pack.cpp
   src/vk/vk.cpp
   src/vk/shaders.cpp)
