@@ -466,9 +466,9 @@ int cmd_chat(int argc, char **argv) {
         std::string pending;
         int n_gen = 0;
         auto t1 = std::chrono::steady_clock::now();
-        // Inkling's reply is a series of typed messages, Mistral's marks its reasoning with control
+        // Inkling's and Muse's replies are series of messages, Mistral's marks its reasoning with control
         // tokens; show their text, with the reasoning marked.
-        const bool parsed = inkling || cf.mistral;
+        const bool parsed = inkling || cf.mistral || cf.muse;
         ReplyParser parser(tmpl, Json::array(), false);
         std::vector<ReplyEvent> events;
         auto show = [&] {

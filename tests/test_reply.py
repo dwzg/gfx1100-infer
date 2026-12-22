@@ -6,7 +6,7 @@ multi-byte characters get split everywhere) and must always produce the same blo
 events that adds up to those blocks, and - parsed and written back - the text it started as.
 
     tests/test_reply.py <gfxi> <model with <function=...> tool calls> [<model with JSON tool calls> [<Inkling model>]] [--qwen4 <Qwen 4 model>]
-                        [--mistral <Mistral 5 Nano model>]
+                        [--mistral <Mistral 5 Nano model>] [--muse <Muse Glimmer model>]
 """
 import json, os, subprocess, sys, tempfile
 
@@ -83,6 +83,37 @@ MISTRAL = [
     ('cut off inside a call', 'Go.[TOOL_CALLS]Read[ARGS]{"file_pa', ['--cut'], [('text', 'Go.'), ('tool_use', ('Read', {}))], False),
 ]
 
+# Muse Glimmer: messages [<|start|>assistant] to=recipient<|message|>...<|eom|>, a call an <atem:function_calls> block.
+U_CALL = (' to=Read<|message|><atem:function_calls>\n<atem:invoke name="Read">\n<atem:parameter name="file_path">/src/main.cpp</atem:parameter>\n'
+          '<atem:parameter name="limit">40</atem:parameter>\n</atem:invoke>\n</atem:function_calls>')
+U_EDIT = ('<|start|>assistant to=Edit<|message|><atem:function_calls>\n<atem:invoke name="Edit">\n<atem:parameter name="file_path">/a b.c</atem:parameter>\n'
+          '<atem:parameter name="edits">[{"old": "x", "new": "y"}]</atem:parameter>\n<atem:parameter name="replace_all">true</atem:parameter>\n'
+          '<atem:parameter name="new_string">' + CODE + '</atem:parameter>\n</atem:invoke>\n</atem:function_calls>')
+
+
+def literal(text):
+    return text.replace('{', '{{').replace('}', '}}')
+
+
+MUSE = [
+    ('reasoning, text, call', ' to=self<|message|>Let me think.<|eom|><|start|>assistant to=commentary<|message|>I will read it.<|eom|><|start|>assistant' + U_CALL, [],
+     [('thinking', 'Let me think.'), ('text', 'I will read it.'), ('tool_use', ('Read', {'file_path': '/src/main.cpp', 'limit': 40}))],
+     literal(' to=self<|message|>Let me think.<|eom|><|start|>assistant to=commentary<|message|>I will read it.<|eom|><|start|>assistant' + U_CALL + '<|eot|>')),
+    ('answer only', ' to=user<|message|>Plain answer — with “quotes” and 你好.', [], [('text', 'Plain answer — with “quotes” and 你好.')],
+     ' to=user<|message|>Plain answer — with “quotes” and 你好.<|eot|>'),
+    ('two calls, typed arguments, special tokens in a value', ' to=commentary<|message|>Fixing.<|eom|><|start|>assistant' + U_CALL + '<|eom|>' + U_EDIT, [],
+     [('text', 'Fixing.'), ('tool_use', ('Read', {'file_path': '/src/main.cpp', 'limit': 40})),
+      ('tool_use', ('Edit', {'file_path': '/a b.c', 'edits': [{'old': 'x', 'new': 'y'}], 'replace_all': True, 'new_string': CODE}))], False),
+    ('reasoning never closed', ' to=self<|message|>Still thinking', [], [('thinking', 'Still thinking')], False),
+    ('cut off inside a call', ' to=commentary<|message|>Go.<|eom|><|start|>assistant to=Read<|message|><atem:function_calls>\n<atem:invoke name="Read">\n'
+     '<atem:parameter name="file_pa', ['--cut'], [('text', 'Go.'), ('tool_use', ('Read', {}))], False),
+    ('no header', 'Just text.', [], [('text', 'Just text.')], False),
+    ('a value that contains the tags of a call', ' to=Edit<|message|><atem:function_calls>\n<atem:invoke name="Edit">\n<atem:parameter name="new_string">a</atem:invoke>\n'
+     '<atem:parameter name="x">b\n</atem:function_calls></atem:parameter>\n<atem:parameter name="replace_all">false</atem:parameter>\n</atem:invoke>\n</atem:function_calls>', [],
+     [('tool_use', ('Edit', {'new_string': 'a</atem:invoke>\n<atem:parameter name="x">b\n</atem:function_calls>', 'replace_all': False}))], False),
+    ('cut off inside a header', ' to=self<|message|>Hm.<|eom|><|start|>assistant to=us', ['--cut'], [('thinking', 'Hm.')], False),
+]
+
 
 def run(gfxi, model, req, text, flags, chunk):
     with tempfile.NamedTemporaryFile('w', suffix='.json', delete=False) as f: json.dump(req, f)
@@ -143,6 +174,11 @@ def main():
         k = args.index('--mistral')
         mistral = args[k + 1]
         del args[k:k + 2]
+    muse = None
+    if '--muse' in args:
+        k = args.index('--muse')
+        muse = args[k + 1]
+        del args[k:k + 2]
     gfxi = args[0]
     failed = total = 0
     if len(args) > 1:
@@ -155,6 +191,8 @@ def main():
         f, t = check(gfxi, qwen4, QWEN4); failed += f; total += t
     if mistral:
         f, t = check(gfxi, mistral, MISTRAL); failed += f; total += t
+    if muse:
+        f, t = check(gfxi, muse, MUSE, ' to=user<|message|>'); failed += f; total += t
     print(f'{total - failed}/{total} reply cases passed')
     sys.exit(1 if failed else 0)
 

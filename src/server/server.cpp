@@ -260,7 +260,7 @@ class Service {
         : tok_(tok), tmpl_(tmpl), opt_(opt), cache_(model, opt.cache) {
         if (!tmpl.body_end.empty()) body_end_ids_ = tok.encode(tmpl.body_end, false, true);
         const bool mistral = tmpl.family == ChatTemplate::Family::Mistral;
-        if (tmpl.reasoning && tmpl.family != ChatTemplate::Family::Inkling) think_close_ids_ = tok.encode(mistral ? "[/THINK]" : "</think>", false, true);
+        if (tmpl.reasoning && tmpl.family != ChatTemplate::Family::Inkling) think_close_ids_ = tok.encode(tmpl.think_end, false, true);
         if (const auto ids = tok.encode(mistral ? "[TOOL_CALLS]" : "<tool_call>", false, true); ids.size() == 1 && tmpl.family != ChatTemplate::Family::Inkling)
             call_open_id_ = ids[0];
         if (opt.images && tmpl.family == ChatTemplate::Family::Qwen4) image_pad_ = tok.find("<|image_pad|>");
@@ -631,7 +631,7 @@ class Service {
             int run_len = 4, n_guesses = 0, n_guessed = 0, n_right = 0, n_drafts = 0, n_drafts_right = 0;
             std::vector<int32_t> followed;
             if (!canned.empty()) {
-                parser.feed((parser.reasoning() ? (tmpl_.family == ChatTemplate::Family::Mistral ? "[/THINK]" : "</think>") : "") + canned, events);
+                parser.feed((parser.reasoning() ? tmpl_.think_end : std::string()) + tmpl_.text_open + canned, events);
                 deliver();
                 complete = true;
                 n_out = (int)tok_.encode(canned, false, false).size();

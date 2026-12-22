@@ -46,6 +46,11 @@ ReplyParser::ReplyParser(const ChatTemplate &t, const Json &tools, bool in_reaso
     if (inkling_) xml_ = false;
     mistral_ = t.family == ChatTemplate::Family::Mistral;
     if (mistral_) xml_ = false;
+    muse_ = t.family == ChatTemplate::Family::Muse;
+    if (muse_) {
+        xml_ = false;
+        msg_ = Msg::Header;   // the prompt ends with "<|start|>assistant": the model writes the rest of the header
+    }
     think_open_ = mistral_ ? "[THINK]" : k_think_open;
     think_close_ = mistral_ ? "[/THINK]" : k_think_close;
     call_open_ = mistral_ ? "[TOOL_CALLS]" : k_call_open;
@@ -121,7 +126,7 @@ bool ReplyParser::step_mistral_call(std::vector<ReplyEvent> &out, bool final) {
     } catch (const std::exception &) { return not_a_call(end); }
 }
 
-bool ReplyParser::reasoning() const { return state_ == State::Reasoning; }
+bool ReplyParser::reasoning() const { return muse_ ? msg_ == Msg::Thinking : state_ == State::Reasoning; }
 
 void ReplyParser::feed(std::string_view text, std::vector<ReplyEvent> &out) {
     if (stopped_) return;
@@ -440,7 +445,165 @@ void ReplyParser::step_inkling(std::vector<ReplyEvent> &out, bool final) {
     }
 }
 
+// Muse: the <atem:function_calls> block of a message to a tool, one or more <atem:invoke name="...">
+// with an <atem:parameter name="...">value</atem:parameter> per argument. Returns false if the
+// body is not such a block.
+static std::string muse_unescape(std::string_view s) {
+    static const std::pair<std::string_view, char> k_entities[] = {{"&quot;", '"'}, {"&#39;", '\''}, {"&lt;", '<'}, {"&gt;", '>'}, {"&amp;", '&'}};
+    std::string out;
+    for (size_t i = 0; i < s.size(); i++) {
+        bool done = false;
+        if (s[i] == '&')
+            for (auto [e, c] : k_entities)
+                if (s.substr(i, e.size()) == e) {
+                    out += c;
+                    i += e.size() - 1;
+                    done = true;
+                    break;
+                }
+        if (!done) out += s[i];
+    }
+    return out;
+}
+bool ReplyParser::muse_call(std::string_view body, std::vector<ReplyEvent> &out) {
+    static const std::string_view k_inv = "<atem:invoke name=\"", k_par = "<atem:parameter name=\"", k_par_end = "</atem:parameter>";
+    size_t at = body.find("<atem:function_calls>");
+    if (at == std::string_view::npos || (at = body.find(k_inv, at)) == std::string_view::npos) return false;
+    while (at != std::string_view::npos) {
+        at += k_inv.size();
+        const size_t q = body.find("\">", at);
+        if (q == std::string_view::npos) break;
+        start_tool(muse_unescape(body.substr(at, q - at)), out);
+        std::string json = "{";
+        // One parameter after the other: a value is text as it is and may itself contain any tag
+        // but the one that closes it, so the end of the call is only looked for between them.
+        for (at = q + 2;;) {
+            at = std::min(body.find_first_not_of(k_ws, at), body.size());
+            if (!starts_with(body.substr(at), k_par)) break;
+            at += k_par.size();
+            const size_t pq = body.find("\">", at);
+            if (pq == std::string_view::npos) break;
+            arg_name_ = muse_unescape(body.substr(at, pq - at));
+            const size_t end = body.find(k_par_end, pq + 2);   // without one the turn ended inside the value: what is there
+            Json v = typed_value(arg_name_, body.substr(pq + 2, std::min(end, body.size()) - pq - 2));
+            if (n_args_++) json += ",";
+            json_quote(json, arg_name_);
+            json += ":";
+            v.dump_to(json, false);
+            tool_input_.set(arg_name_, std::move(v));
+            at = end == std::string_view::npos ? body.size() : end + k_par_end.size();
+        }
+        tool_delta(json + "}", out);
+        end_tool(true, out);
+        at = body.find(k_inv, at);
+    }
+    return true;
+}
+
+// Muse: the reply is a series of messages, [<|start|>assistant] to=RECIPIENT<|message|> ... <|eom|>
+// (the first header's start is in the prompt; <|eot|> ends the turn and is not seen here). "self"
+// is reasoning, "commentary" and "user" are text, anything else is a tool and the message a call.
+void ReplyParser::step_muse(std::vector<ReplyEvent> &out, bool final) {
+    static const std::string_view k_start = "<|start|>", k_msg = "<|message|>", k_eom = "<|eom|>", k_eot = "<|eot|>";
+    for (;;) {
+        if (stopped_) return;
+        if (msg_ == Msg::Outside) {
+            size_t at = buf_.find(k_start);
+            // Anything outside a message is ordinary text (the model should not write any).
+            size_t n = at != std::string::npos ? at : buf_.size() - (final ? 0 : partial_tail(buf_, k_start));
+            if (at == std::string::npos && !final) n = utf8_complete_prefix(std::string_view(buf_).substr(0, n));
+            if (n > 0) {
+                emit_text(State::Content, std::string_view(buf_).substr(0, n), out);
+                buf_.erase(0, n);
+            }
+            if (at == std::string::npos) return;
+            close_block(out);
+            buf_.erase(0, k_start.size());
+            msg_ = Msg::Header;
+        } else if (msg_ == Msg::Header) {
+            const size_t at = buf_.find(k_msg);
+            if (at == std::string::npos) {
+                // A reply cut off inside a header has nothing more to show.
+                const std::string_view h = strip(buf_);
+                if (final && (is_prefix_of(h, "assistant") || starts_with(h, "assistant") || is_prefix_of(h, "to=") || starts_with(h, "to="))) buf_.clear();
+                // A header is short: past that, or at the end, what there is was not one.
+                if (final || buf_.size() > 512) {
+                    msg_ = Msg::Text;
+                    msg_name_ = "user";
+                    continue;
+                }
+                return;
+            }
+            std::string_view h = strip(std::string_view(buf_).substr(0, at));
+            if (starts_with(h, "assistant")) h = strip(h.substr(9));
+            if (starts_with(h, "to=")) h = h.substr(3);
+            msg_name_ = std::string(h.substr(0, std::min(h.find_first_of(k_ws), h.size())));
+            buf_.erase(0, at + k_msg.size());
+            msg_ = msg_name_ == "self" ? Msg::Thinking : msg_name_ == "commentary" || msg_name_ == "user" || msg_name_.empty() ? Msg::Text : Msg::Tool;
+        } else if (msg_ == Msg::Tool) {
+            const size_t end = std::min(buf_.find(k_eom), buf_.find(k_eot));
+            if (end == std::string::npos && !final) return;
+            const std::string body = buf_.substr(0, std::min(end, buf_.size()));
+            buf_.erase(0, end == std::string::npos ? buf_.size() : end + (buf_.compare(end, k_eom.size(), k_eom) == 0 ? k_eom.size() : k_eot.size()));
+            msg_ = Msg::Outside;
+            close_block(out);
+            if (end == std::string::npos && cut_) {
+                // cut off inside the call: its input stays unterminated, as upstream does, so that
+                // no client runs it with half its arguments
+                start_tool(msg_name_, out);
+                tool_delta("{", out);
+                end_tool(false, out);
+                continue;
+            }
+            if (!muse_call(body, out) && !strip(body).empty()) {
+                emit_text(State::Content, body, out);   // not a call after all
+                close_block(out);
+            }
+        } else {
+            const State st = msg_ == Msg::Thinking ? State::Reasoning : State::Content;
+            size_t at = std::min(buf_.find(k_eom), buf_.find(k_eot)), stop_index = 0;
+            bool is_stop = false;
+            if (msg_ == Msg::Text)
+                for (size_t i = 0; i < stops_.size(); i++) {
+                    size_t p = buf_.find(stops_[i]);
+                    if (p < at) {
+                        at = p;
+                        is_stop = true;
+                        stop_index = i;
+                    }
+                }
+            if (at == std::string::npos) {
+                size_t keep = final ? 0 : std::max(partial_tail(buf_, k_eom), partial_tail(buf_, k_eot));
+                if (!final && msg_ == Msg::Text)
+                    for (const std::string &s : stops_) keep = std::max(keep, partial_tail(buf_, s));
+                size_t n = buf_.size() - keep;
+                if (!final) n = utf8_complete_prefix(std::string_view(buf_).substr(0, n));
+                if (n > 0) {
+                    emit_text(st, std::string_view(buf_).substr(0, n), out);
+                    buf_.erase(0, n);
+                }
+                return;
+            }
+            emit_text(st, std::string_view(buf_).substr(0, at), out);
+            if (is_stop) {
+                close_block(out);
+                stopped_ = true;
+                stop_hit_ = stops_[stop_index];
+                buf_.clear();
+                return;
+            }
+            buf_.erase(0, at + (buf_.compare(at, k_eom.size(), k_eom) == 0 ? k_eom.size() : k_eot.size()));
+            close_block(out);
+            msg_ = Msg::Outside;
+        }
+    }
+}
+
 void ReplyParser::step(std::vector<ReplyEvent> &out, bool final) {
+    if (muse_) {
+        step_muse(out, final);
+        return;
+    }
     if (inkling_) {
         step_inkling(out, final);
         return;
@@ -539,6 +702,7 @@ void ReplyParser::step(std::vector<ReplyEvent> &out, bool final) {
 }
 
 void ReplyParser::finish(bool complete, std::vector<ReplyEvent> &out) {
+    cut_ = !complete;
     step(out, true);
     if (state_ == State::Tool && tool_open_) {
         if (complete && sub_ == Sub::Value) {

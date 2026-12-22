@@ -82,6 +82,13 @@ Write a haiku.<|im_end|>
 <|im_start|>assistant
 <think>" "The capital of France is"
 
+# 6d. Muse Glimmer: prompt formatting and reply parsing, and the GPU engine against its CPU
+#     reference, with a window of 4 positions so that the short prompt reaches past it.
+muse_model=; for g in "${big[@]}"; do case "$(basename "$g")" in Muse-Glimmer*) muse_model=$g;; esac; done
+[ -n "$muse_model" ] && "$PY" -c "import jinja2" 2>/dev/null && run "$PY" "$(dirname "$0")/test_chat.py" "$GFXI" "$muse_model"
+[ -n "$muse_model" ] && run "$PY" "$(dirname "$0")/test_reply.py" "$GFXI" --muse "$muse_model"
+[ -n "$muse_model" ] && run env GFX_WINDOW=4 "$GFXI" compare "$muse_model" -p "<|start|>user<|message|>Name a prime.<|eot|><|start|>assistant" -n 2 --batch 8 --tol 0.02
+
 # 7. Server end to end through the Anthropic SDK (optional: needs `pip install anthropic`).
 if [ -n "$xml_model" ] && "$PY" -c "import anthropic" 2>/dev/null; then
   port=${GFX_TEST_PORT:-18181}

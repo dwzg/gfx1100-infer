@@ -39,6 +39,8 @@ class ReplyParser {
     void step(std::vector<ReplyEvent> &out, bool final);
     bool step_tool(std::vector<ReplyEvent> &out, bool final);
     void step_inkling(std::vector<ReplyEvent> &out, bool final);
+    void step_muse(std::vector<ReplyEvent> &out, bool final);
+    bool muse_call(std::string_view body, std::vector<ReplyEvent> &out);
     void emit_text(State st, std::string_view text, std::vector<ReplyEvent> &out);
     void close_block(std::vector<ReplyEvent> &out);
     void start_tool(const std::string &name, std::vector<ReplyEvent> &out);
@@ -48,6 +50,8 @@ class ReplyParser {
 
     bool xml_;
     bool inkling_ = false;       // Inkling's typed messages instead of ChatML text with tags
+    bool muse_ = false;          // Muse: messages <|start|>assistant to=recipient<|message|>...<|eom|>
+    bool cut_ = false;           // finish(): the reply was cut off
     bool mistral_ = false;       // Mistral: [THINK]...[/THINK], calls [TOOL_CALLS]name[ARGS]{...} with no closing tag
     std::string_view think_open_, think_close_, call_open_;   // the markers of the format
     bool step_mistral_call(std::vector<ReplyEvent> &out, bool final);
