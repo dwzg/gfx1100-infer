@@ -41,6 +41,7 @@ add_library(gfxcore STATIC
   src/core/sampler.cpp
   src/core/tokenizer.cpp
   src/core/unicode.cpp
+  src/core/video.cpp
   src/core/vision.cpp)
 target_include_directories(gfxcore PUBLIC src)
 target_link_libraries(gfxcore PUBLIC Threads::Threads)
@@ -299,6 +300,7 @@ gfx_shader(vis_norm_f32 vis_norm.comp YT=float)
 gfx_shader(vis_rope_pairs vis_rope.comp PAIRS)
 gfx_shader(vis_attn_96 vis_attn.comp HD=96)
 gfx_shader(vis_attn_96_win vis_attn.comp HD=96 WINDOWS)
+gfx_shader(vis_pool vis_pool.comp)
 gfx_shader(vis_unpack_q8 vis_unpack.comp)
 gfx_shader(vis_unpack_f16 vis_unpack.comp F16)
 gfx_shader(vid_peak_f16 vid_peak.comp ELEM=float16_t SUM=float)

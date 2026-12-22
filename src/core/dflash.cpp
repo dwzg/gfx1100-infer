@@ -37,10 +37,12 @@ DflashDesc describe_dflash(const GGUF &g, const ModelDesc &t) {
     d.mask = (int32_t)g.get_int("tokenizer.ggml.mask_token_id", -1);
     if (const MetaValue *v = g.find("dflash.target_layers"); v && v->type == M_ARR)
         for (uint64_t i = 0; i < v->count; i++) d.taps.push_back((int)v->arr_int(i));
-    if (!d.group || !d.rank || !d.top_k || u32("conv_kernel_size", 0) != DflashDesc::k_taps) fail("only DFlash2 is supported (a convolution over two tokens and a selector)");
+    if (!d.group || !d.rank || !d.top_k || u32("conv_kernel_size", 0) != DflashDesc::k_taps)
+        fail("only DFlash2 is supported (a convolution over two tokens and a selector)");
     if (d.n_embd != t.n_embd) fail("made for a model with rows of " + std::to_string(d.n_embd) + " values, this one has " + std::to_string(t.n_embd));
     if (d.mask < 0 || d.mask >= t.n_vocab) fail("no mask token");
-    if (d.taps.empty() || !std::is_sorted(d.taps.begin(), d.taps.end()) || d.taps.front() < 1 || d.taps.back() >= t.n_layer) fail("its target layers are not this model's");
+    if (d.taps.empty() || !std::is_sorted(d.taps.begin(), d.taps.end()) || d.taps.front() < 1 || d.taps.back() >= t.n_layer)
+        fail("its target layers are not this model's");
     if (d.block < 2 || d.n_embd % d.group || d.n_head % d.n_head_kv) fail("unsupported sizes");
     auto get = [&](const std::string &name, std::vector<int64_t> dims) {
         const TensorInfo *w = g.tensor(name);
@@ -82,7 +84,8 @@ DflashDesc describe_dflash(const GGUF &g, const ModelDesc &t) {
 static void decode_row(const TensorInfo *w, int64_t r, float *out) {
     const int64_t n = (int64_t)w->dim(0);
     const TypeInfo *ti = type_info(w->type);
-    if (!dequantize(w->type, w->data + (uint64_t)r * (n / ti->block_elems) * ti->block_bytes, out, n)) throw std::runtime_error("no decoder for tensor " + w->name);
+    if (!dequantize(w->type, w->data + (uint64_t)r * (n / ti->block_elems) * ti->block_bytes, out, n))
+        throw std::runtime_error("no decoder for tensor " + w->name);
 }
 
 std::vector<DflashGuess> dflash_walk(const DflashDesc &d, const DflashLattice &l, int32_t first) {
@@ -191,7 +194,8 @@ DflashLattice DflashRef::draft(int32_t first, int B) {
         for (int t = 0; t < B; t++)
             for (int tap = 0; tap < DflashDesc::k_taps && tap <= t; tap++)
                 for (int i = 0; i < n; i++)
-                    out[t][i] += (dyn[t][(side * DflashDesc::k_taps + tap) * G + i / d_.group] + b[(size_t)(side * DflashDesc::k_taps + tap) * n + i]) * in[t - tap][i];
+                    out[t][i] +=
+                        (dyn[t][(side * DflashDesc::k_taps + tap) * G + i / d_.group] + b[(size_t)(side * DflashDesc::k_taps + tap) * n + i]) * in[t - tap][i];
         return out;
     };
     auto project = [&](const TensorInfo *w, const Rows &in) {

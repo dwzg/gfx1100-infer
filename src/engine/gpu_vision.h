@@ -71,7 +71,7 @@ class GpuVision {
     };
     std::vector<WaitingLayer> waiting_;
     Waiting wmm_[3];
-    Buffer room_, room_b_, no_bias_, range_, pre_w_, pre_b_;
+    Buffer pool_ix_, room_, room_b_, no_bias_, range_, pre_w_, pre_b_;
     Buffer post_w_, post_b_;
     std::vector<float> pos_table_;   // the learned position grid, resampled per image on the host
     // Activations: the residual stream (x32), a norm's output that is also the attention's (h16),

@@ -58,8 +58,10 @@ uint64_t GpuModel::window_bytes_per_pos() const {
 
 void GpuModel::df_load(const DflashDesc &d) {
     if (kv8_) throw std::runtime_error("a drafter needs the half-precision cache (no --kv8)");
-    if (!fuse_ || !window_ || (int)window_ != d.window || d.head_dim != d_.head_dim || d.head_dim != 128 || d.rope_base != d_.rope_base || d_.rope_dim != d_.head_dim)
-        throw std::runtime_error("this model and drafter do not fit together (sliding window, head size or rotation), or the device has no matrix instructions");
+    if (!fuse_ || !window_ || (int)window_ != d.window || d.head_dim != d_.head_dim || d.head_dim != 128 || d.rope_base != d_.rope_base ||
+        d_.rope_dim != d_.head_dim)
+        throw std::runtime_error(
+            "this model and drafter do not fit together (sliding window, head size or rotation), or the device has no matrix instructions");
     if (d.group != 16 || d.n_ff % 16 || d.n_embd > 8192) throw std::runtime_error("the drafter's sizes have no kernel");
     df_ = std::make_shared<Df>();
     const bool half_native = half_native_;
@@ -136,11 +138,12 @@ void GpuModel::df_tap(Pass &pass, int il) {
     const std::vector<int> &taps = df_->d.taps;
     const auto at = std::find(taps.begin(), taps.end(), il);
     if (at == taps.end()) return;
-    if (pass.N >= wmma_min_ && !use_wmma(df_->fc, pass.N)) throw std::runtime_error("the drafter's weights are in a format the matrix instructions do not cover here");
+    if (pass.N >= wmma_min_ && !use_wmma(df_->fc, pass.N))
+        throw std::runtime_error("the drafter's weights are in a format the matrix instructions do not cover here");
     pass.p.label("drafter");
     const uint32_t pc[4] = {(uint32_t)d_.n_embd, (uint32_t)taps.size(), (uint32_t)(at - taps.begin()), use_wmma(df_->fc, pass.N) ? 1u : 0u};
-    pass.p.dispatch(dev_.pipeline("df_rows"), {R(act_.x), W(pc[3] ? dummy_ : df_->rows.v), W(pc[3] ? dummy_ : df_->rows.s), W(pc[3] ? df_->rows.h : dummy_)}, pc,
-                    sizeof pc, (pc[0] / 16 + 63) / 64, pass.N);
+    pass.p.dispatch(dev_.pipeline("df_rows"), {R(act_.x), W(pc[3] ? dummy_ : df_->rows.v), W(pc[3] ? dummy_ : df_->rows.s), W(pc[3] ? df_->rows.h : dummy_)},
+                    pc, sizeof pc, (pc[0] / 16 + 63) / 64, pass.N);
 }
 
 // After the model's layers: the drafter's keys and values of the pass's tokens.
@@ -151,13 +154,15 @@ void GpuModel::df_inject(Pass &pass) {
     p.label("drafter");
     matmul(p, f.fc, f.rows, act_.a, pass.N);
     flush_sums(p);
-    if (!record_norm(pass, act_.a, Buffer{}, f.fc_norm, Buffer{}, f.g, d_.n_embd, pass.N, pass.halves, f.d.eps) && pass.halves) to_half(p, f.g, d_.n_embd, pass.n16);
+    if (!record_norm(pass, act_.a, Buffer{}, f.fc_norm, Buffer{}, f.g, d_.n_embd, pass.N, pass.halves, f.d.eps) && pass.halves)
+        to_half(p, f.g, d_.n_embd, pass.n16);
     for (int il = 0; il < f.d.n_layer; il++) {
         matmul(p, f.layers[il].wk, f.g, f.k, pass.N);
         matmul(p, f.layers[il].wv, f.g, f.v, pass.N);
         flush_sums(p);
         const auto &c = wcaches_[n_window_layers() + il];
-        PcAttnPrep pp{(uint32_t)f.d.head_dim, 0, (uint32_t)f.d.n_head_kv, (uint32_t)f.d.head_dim, (uint32_t)f.d.head_dim, 1u | 4u, f.d.eps, wstride_, page_shift_};
+        PcAttnPrep pp{
+            (uint32_t)f.d.head_dim, 0, (uint32_t)f.d.n_head_kv, (uint32_t)f.d.head_dim, (uint32_t)f.d.head_dim, 1u | 4u, f.d.eps, wstride_, page_shift_};
         p.dispatch(dev_.pipeline("attn_prep", {(uint32_t)f.d.head_dim, key_shift_}),
                    {R(dummy_), R(f.k), R(f.v), R(f.layers[il].qk_norm), R(ctlw_), W(dummy_), W(dummy_), W(c.first), W(c.second), R(ptw_)}, &pp, sizeof pp,
                    (uint32_t)f.d.n_head_kv, pass.N);
@@ -198,7 +203,8 @@ std::unique_ptr<Program> GpuModel::df_record(uint32_t B) {
             uint32_t n, nh, nkv, stride, page_shift, window;
             float scale;
         } pa{B, nh, nkv, wstride_, page_shift_, (uint32_t)f.d.window, 1.0f / std::sqrt((float)hd)};
-        p.dispatch(dev_.pipeline("df_attn", {}, 32), {R(f.qh), R(c.first), R(c.second), R(ptw_), R(f.ctl), R(f.kb), R(f.vb), W(f.part)}, &pa, sizeof pa, f.pieces, nh);
+        p.dispatch(dev_.pipeline("df_attn", {}, 32), {R(f.qh), R(c.first), R(c.second), R(ptw_), R(f.ctl), R(f.kb), R(f.vb), W(f.part)}, &pa, sizeof pa,
+                   f.pieces, nh);
         const uint32_t pj[2] = {nh, f.pieces};
         p.dispatch(dev_.pipeline("df_join"), {R(f.part), W(f.mix.v), W(f.mix.s)}, pj, sizeof pj, nh, B);
         matmul(p, l.wo, f.mix, f.a, B);
@@ -281,7 +287,8 @@ DflashLattice GpuModel::draft_lattice(int32_t first, bool brief) {
     l.n = (int)B - 1;
     const int K = f.d.top_k;
     const uint32_t *blk = (const uint32_t *)f.host.mapped;
-    const float *val = (const float *)((const char *)f.host.mapped + f.blk.size), *gate = (const float *)((const char *)f.host.mapped + f.blk.size + f.val.size);
+    const float *val = (const float *)((const char *)f.host.mapped + f.blk.size),
+                *gate = (const float *)((const char *)f.host.mapped + f.blk.size + f.val.size);
     l.gate.assign(gate, gate + (size_t)l.n * f.d.rank);
     std::vector<std::pair<float, int32_t>> c;
     for (int t = 0; t < l.n; t++) {

@@ -25,6 +25,7 @@
 
 #include "core/chat.h"
 #include "core/lookup.h"
+#include "core/video.h"
 #include "core/tokenizer.h"
 #include "core/image.h"
 #include "core/vision.h"
@@ -360,10 +361,10 @@ class Service {
             }
             std::vector<int32_t> ids = encode(piece.text);
             if (!piece.images.empty()) {
-                std::vector<int> slots;
-                for (const Json *img : piece.images) slots.push_back(image_slot(*img));
+                std::vector<std::vector<int32_t>> media;
+                for (const Json *m : piece.images) media.push_back((*m)["type"].str() == "video" ? video_of(*m) : opt_.images->tokens(image_slot(*m)));
                 try {
-                    expand_media(ids, image_pad_, slots, *opt_.images);
+                    expand_media(ids, image_pad_, media);
                 } catch (const std::exception &e) { throw HttpError{400, "invalid_request_error", std::string("images: ") + e.what()}; }
             }
             if (i == 0 && b.prompt.has_system) {
@@ -387,12 +388,47 @@ class Service {
         return b;
     }
 
+    // The tokens of a video block. Known again by its text, as images are; if the store has let go
+    // of some of its frames since, they are read again.
+    std::vector<int32_t> video_of(const Json &block) {
+        const std::string &data = block["source"]["data"].str();
+        if (videos_.size() > 1024) videos_.clear();
+        std::vector<int32_t> &known = videos_[text_key(data)];
+        bool kept = !known.empty();
+        for (int32_t t : known) kept = kept && (!is_media(t) || opt_.images->kept(media_slot(t)));
+        if (kept) return known;
+        try {
+            const std::vector<uint8_t> bytes = base64_decode(data);
+            const char *dir = getenv("TMPDIR");
+            std::string path = std::string(dir && *dir ? dir : "/tmp") + "/gfxi-video-XXXXXX";
+            const int fd = mkstemp(path.data());
+            if (fd < 0) throw std::runtime_error("cannot write a temporary file");
+            struct Remove {
+                const std::string &p;
+                ~Remove() { unlink(p.c_str()); }
+            } remove{path};
+            FILE *f = fdopen(fd, "wb");
+            const bool whole = fwrite(bytes.data(), 1, bytes.size(), f) == bytes.size();
+            if (fclose(f) != 0 || !whole) throw std::runtime_error("cannot write a temporary file");
+            known = video_tokens(path, tok_, *opt_.images, known);
+        } catch (const std::exception &e) {
+            videos_.erase(text_key(data));
+            throw HttpError{400, "invalid_request_error", std::string("video: ") + e.what()};
+        }
+        return known;
+    }
+
+    static uint64_t text_key(const std::string &data) {
+        uint64_t key = 0xcbf29ce484222325ull ^ (uint64_t)data.size() * 0x9e3779b97f4a7c15ull;
+        for (unsigned char ch : data) key = (key ^ ch) * 0x100000001b3ull;
+        return key;
+    }
+
     // The store's slot of an image block (base64 PNG or JPEG). A conversation sends its images
     // again with every request: they are known by their text, and decoded only the first time.
     int image_slot(const Json &block) {
         const std::string &data = block["source"]["data"].str();
-        uint64_t key = 0xcbf29ce484222325ull ^ (uint64_t)data.size() * 0x9e3779b97f4a7c15ull;
-        for (unsigned char ch : data) key = (key ^ ch) * 0x100000001b3ull;
+        const uint64_t key = text_key(data);
         if (auto it = image_slots_.find(key); it != image_slots_.end() && opt_.images->kept(it->second)) return it->second;
         int slot;
         try {
@@ -784,6 +820,7 @@ class Service {
     int32_t call_open_id_ = -1;   // "<tool_call>" where it is one token
     int32_t image_pad_ = -1;   // "<|image_pad|>" where the model sees images
     std::unordered_map<uint64_t, int> image_slots_;   // image blocks by their text (under tok_mu_)
+    std::unordered_map<uint64_t, std::vector<int32_t>> videos_;   // the same for videos: their tokens
 };
 
 void serve_connection(Service &svc, int fd) {

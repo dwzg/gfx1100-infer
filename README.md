@@ -50,7 +50,8 @@ prompts, and level at batches of 2 to 8 tokens:
 | **Muse Glimmer 1.5 30B** (`UD-Q4_K_XL`, 13.9 GiB of weights) | | |
 | Generation, at the start / 65,536 / 262,144 tokens in | 54.5 / 50.2 / 41.5 | 51.1 / 48.0 / 40.9 |
 | Prompt of 512 tokens, at the same depths | 1,314 / 852 / 422 | 1,057 / 714 / 369 |
-| Default context on the 24 GB card | 559,104 tokens | not measured |
+| Generation with its drafter: a Python class / a story / an explanation | 123 / 117 / 105.5 | 91 / 104 / 105.5 (the better of two settings) |
+| Default context on the 24 GB card | 559,104 tokens (431,104 with the drafter) | not measured |
 
 llama.cpp is build b12930 (b13004 for Qwen 4, which older builds do not load; 517de4b and a1798ca from its master branch for Mistral 5 Nano and Muse Glimmer), except the load of the first model (b11541). All rows, how they were measured, and the ones at other batch sizes and depths are
 in [Performance](docs/performance.md).
@@ -80,7 +81,8 @@ Two things to know before relying on it:
   card's memory allows, and **speculative decoding by lookup**: where a reply repeats text
   from its context, up to 16 tokens are guessed and checked in one pass. Qwen 4 can guess
   with its own multi-token-prediction block as well, and does where the context still fits
-  beside it (227 to 251 tok/s instead of 190; `--no-mtp` for the context instead).
+  beside it (227 to 251 tok/s instead of 190; `--no-mtp` for the context instead). Muse Glimmer 1.5
+  runs with its drafter, a small model of its own (`--draft`), at twice the speed or more.
 - **Long contexts:** a half-precision or 8-bit attention cache, sized automatically
   (`--ctx max`: over 200,000 tokens for the 27B model with the 8-bit cache), saved to and
   restored from disk, and shared between conversations in the server. Qwen 4, whose
@@ -91,7 +93,7 @@ Two things to know before relying on it:
   which drives the Claude Code CLI.
 - **Images** for Qwen 4 and Muse Glimmer 1.5, with the vision tower from the model's mmproj file (`--mmproj`): PNG and
   JPEG in `gfxi run` and in requests to the server, also as a tool's result. A 2,000-token
-  picture takes 0.7 s on the card.
+  picture takes 0.7 s on the card. Muse Glimmer reads **videos** too (`--video`, through ffmpeg).
 - **Not yet:** chat templates other than ChatML, Inkling's, Mistral's and Muse's, YaRN context extension,
   SentencePiece vocabularies, images for the other models.
 

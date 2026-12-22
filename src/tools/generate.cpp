@@ -28,6 +28,7 @@
 #include "core/ref.h"
 #include "core/sampler.h"
 #include "core/unicode.h"
+#include "core/video.h"
 #include "engine/context.h"
 #include "engine/gpu_model.h"
 #include "engine/gpu_vision.h"
@@ -59,6 +60,8 @@ int cmd_run(int argc, char **argv) {
                 "text,\n"
                 "                               or where it writes <|image_pad|> (Muse: <|patch|>); at most N tokens per image (default 2048,\n"
                 "                               Muse Glimmer 1024)\n"
+                "                [--video FILE ...]   videos (Muse Glimmer; needs ffmpeg): two frames a second, up to 256 tokens a second; before the text,\n"
+                "                               or, after the images, where it writes <|vid_start|><|patch|><|vid_end|>\n"
                 "                [--image-min-tokens N]   smaller images are enlarged to N tokens (default 64, the model's processor)\n"
                 "                [--vision-cpu]  the vision tower on the CPU\n");
         return 2;
@@ -69,7 +72,7 @@ int cmd_run(int argc, char **argv) {
     float near = 0;
     bool chat = false, kv8 = false, ctx_max = false;
     std::string mmproj;
-    std::vector<std::string> images;
+    std::vector<std::string> images, videos;
     int image_tokens = k_default_image_tokens, image_min_tokens = 0;
     bool vision_cpu = false;
     std::string draft_file;
@@ -116,6 +119,7 @@ int cmd_run(int argc, char **argv) {
         else if (a == "--no-mtp") mtp = GpuModel::k_mtp_off;
         else if (a == "--mmproj") mmproj = next();
         else if (a == "--image") images.push_back(next());
+        else if (a == "--video") videos.push_back(next());
         else if (a == "--image-tokens") image_tokens = atoi(next());
         else if (a == "--image-min-tokens") image_min_tokens = atoi(next());
         else if (a == "--vision-cpu") vision_cpu = true;
@@ -143,10 +147,13 @@ int cmd_run(int argc, char **argv) {
     Tokenizer tok(g);
     if (!images.empty() && (mmproj.empty() || !sees_images(g)))
         throw std::runtime_error("--image needs a Qwen 4 or Muse Glimmer model and its vision file (--mmproj)");
+    if (!videos.empty() && (mmproj.empty() || g.architecture != "muse-glimmer"))
+        throw std::runtime_error("--video needs a Muse Glimmer model and its vision file (--mmproj)");
     // Images go where the prompt writes <|image_pad|>, or else before its text.
-    if (!images.empty() && !has_image_place(prompt)) {
+    if ((!images.empty() || !videos.empty()) && !has_image_place(prompt)) {
         std::string pads;
         for (size_t i = 0; i < images.size(); i++) pads += image_markup(tok);
+        for (size_t i = 0; i < videos.size(); i++) pads += "<|vid_start|><|patch|><|vid_end|>";
         prompt = pads + prompt;
     }
     if (chat && inkling) {
@@ -168,15 +175,23 @@ int cmd_run(int argc, char **argv) {
     if (!mmproj.empty()) {
         if (device != "cpu") dev = std::make_unique<Device>(device == "gpu" ? "" : device);
         vis = load_vision(mmproj, vision_cpu ? nullptr : dev.get(), image_tokens, threads, qwen4 ? qdesc.n_embd : desc.n_embd, image_min_tokens);
-        std::vector<int> slots;
+        std::vector<std::vector<int32_t>> media;
         for (const std::string &f : images) {
             const std::vector<uint8_t> b = read_file_bytes(f);
-            slots.push_back(vis->store->add(b.data(), b.size()));
+            const int slot = vis->store->add(b.data(), b.size());
+            media.push_back(vis->store->tokens(slot));
             int gw, gh;
-            vis->store->grid(slots.back(), gw, gh);
+            vis->store->grid(slot, gw, gh);
             fprintf(stderr, "[image %s: %d x %d tokens]\n", f.c_str(), gw, gh);
         }
-        expand_images(ids, tok, slots, *vis->store);
+        for (const std::string &f : videos) {
+            const auto tv = std::chrono::steady_clock::now();
+            media.push_back(video_tokens(f, tok, *vis->store));
+            fprintf(stderr, "[video %s: %zu tokens, read in %.2f s]\n", f.c_str(), media.back().size(), seconds_since(tv));
+        }
+        const int32_t pad = image_pad_token(tok);
+        if (pad < 0) throw std::runtime_error("this model's vocabulary has no token for images");
+        expand_media(ids, pad, media);
     }
     if (n_ctx <= 0 && !load_path.empty()) ctx_max = true;
     if (n_ctx <= 0) n_ctx = (int)ids.size() + n_predict + 1;
@@ -253,7 +268,7 @@ int cmd_run(int argc, char **argv) {
     auto t0 = std::chrono::steady_clock::now();
     const LogitView first = ids.empty() ? gpu->view() : eval_view(ids.data(), (int)ids.size());
     auto t1 = std::chrono::steady_clock::now();
-    if (vis && !images.empty()) fprintf(stderr, "[images encoded in %.2f s, part of the prompt's time]\n", vis->store->encode_seconds());
+    if (vis && !(images.empty() && videos.empty())) fprintf(stderr, "[images encoded in %.2f s, part of the prompt's time]\n", vis->store->encode_seconds());
     if (!save_path.empty()) {
         history.insert(history.end(), ids.begin(), ids.end());
         gpu->save_state(save_path, history);

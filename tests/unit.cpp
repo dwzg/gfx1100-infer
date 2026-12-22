@@ -16,6 +16,7 @@
 #include "core/sampler.h"
 #include "core/gguf.h"
 #include "core/image.h"
+#include "core/video.h"
 #include "core/vision.h"
 #include "core/safetensors.h"
 
@@ -561,6 +562,36 @@ void test_vision() {
     CHECK(there != before && there[32] == 42.0f);
     vw.undo(there, 2);
     CHECK(there == before);
+
+    // Videos: whole squares of 56 pixels, at most 256; the averaged squares in the merger's order.
+    vision_size(u, 1280, 720, 0, w, h, 2);
+    CHECK(w % 56 == 0 && h % 56 == 0 && (w / 56) * (h / 56) <= 256 && (w / 56) * (h / 56) > 200);
+    vision_size(u, 1280, 720, 400, w, h, 2);
+    CHECK((w / 56) * (h / 56) <= 100);
+    VisionInput vi;
+    vi.gw = 3, vi.gh = 2, vi.pool = 2;
+    const std::vector<int> po = vision_pool_order(vi);
+    CHECK(po.size() == 24 && po[0] == 0 && po[1] == 1 && po[2] == 6 && po[3] == 7 && po[4] == 2 && po[12] == 12 && po[23] == 23);
+    CHECK(video_frames(1, 30) == std::vector<int>({0}) && video_frames(2, 30) == std::vector<int>({0, 1}));
+    CHECK(video_frames(300, 30).size() == 20 && video_frames(300, 30).back() == 299 && video_frames(300, 30)[1] == 15 && video_frames(300, 30)[2] == 31);
+    CHECK(video_frames(100000, 25).size() == 600 && video_frames(90, 30).size() == 6 && video_frames(110, 30).size() == 6);
+    {
+        VisionDesc t = u;
+        t.n_embd = 4;
+        int pairs = 0;
+        ImageStore vs(
+            t,
+            [&](const VisionInput &in) {
+                pairs += in.pool == 2 && !in.second.empty() && in.patches != in.second;
+                return std::vector<float>((size_t)in.n_tokens() * t.out_dim);
+            },
+            1024);
+        const Image black{112, 56, std::vector<uint8_t>(112 * 56 * 3, 0)}, white{112, 56, std::vector<uint8_t>(112 * 56 * 3, 255)};
+        const int slot = vs.add_pair(black, white);
+        CHECK(vs.tokens(slot).size() == 2 && vs.add_pair(black, white) != slot && vs.add_pair(white, black, slot) == slot);
+        vs.rows(slot);
+        CHECK(pairs == 1);
+    }
 
     int encoded = 0;
     auto fake = [&](const VisionInput &in) {

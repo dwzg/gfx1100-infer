@@ -18,7 +18,10 @@ What is open, roughly in the order it would be taken up.
      starts from the last place kept (every 65,536 positions, while the pool has room). The
      pages could go to system memory instead.
    - The 8-bit cache still takes the older kernels.
-   - Its drafter (DFlash2, blocks of 16 tokens by diffusion).
+   - A pass over 9 to 16 tokens takes 49 ms, one over 8 takes 25.7: kernels for sizes in
+     between would let the drafter's longer guesses pay off more often.
+   - A video's frame pairs go through the vision model one at a time, 0.65 s each, about
+     0.1 of it the weights' way over the bus, which several pairs could share.
 3. Qwen 4 (Qwen4-35B-A3B, December 2026) runs on the card, with guessed tokens and prompt
    batches on the matrix instructions ([item 25](lab-notes.md#item-25),
    [performance](performance.md#qwen-4)). What is open there:

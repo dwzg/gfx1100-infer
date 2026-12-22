@@ -1,0 +1,16 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+// A video's frames in Muse Glimmer 1.5's tower (GpuVision::run_muse): every 2 x 2 patches, four
+// rows in a row, averaged to one, in the order the merger reads them (ix: which four a row is
+// made of). x = block of 64 channels, y = row.
+#include "common.glsl"
+layout(local_size_x = 64) in;
+layout(binding = 0) readonly buffer BX { float16_t x[]; };
+layout(binding = 1) readonly buffer BI { uint ix[]; };
+layout(binding = 2) writeonly buffer BY { float16_t y[]; };
+layout(push_constant) uniform PC { uint n; } pc;
+void main() {
+    const uint c = gl_GlobalInvocationID.x, r = gl_WorkGroupID.y, from = 4u * ix[r] * pc.n + c;
+    if (c >= pc.n) return;
+    y[r * pc.n + c] = float16_t(0.25 * (float(x[from]) + float(x[from + pc.n]) + float(x[from + 2u * pc.n]) + float(x[from + 3u * pc.n])));
+}

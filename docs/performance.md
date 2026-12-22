@@ -187,6 +187,30 @@ nothing in system memory): the 39 window layers share a pool of 49,152 positions
 take 13 KB a token ([item 41](lab-notes.md#item-41)). A real first request of Claude Code
 (15,367 tokens) was read in 13.3 s, and 44,973 tokens on top of it in 47.2 s.
 
+### With its drafter
+
+Generation through the server's API at temperature 0 with reasoning on, from the first token on,
+400 tokens (1,200 for the copies), `--draft` with the drafter's `Q4_K_M` file, 2026-12-22.
+llama.cpp (a1798ca) with the same file at 7 and at 4 guessed tokens a step, its better one per
+row in bold. The texts of the two engines are not the same to the token.
+
+| | gfxi, lookup only | gfxi with the drafter | llama.cpp, 7 | llama.cpp, 4 |
+|---|---|---|---|---|
+| A Python class | 59 tok/s | 123 | **91** | 85 |
+| A story | 69 | 117 | 68 | **104** |
+| An explanation | 55 | 105.5 | 79 | **105.5** |
+| Repeating a short function | 114 | 207 | **187** | 150 |
+| Copying a file of 1,600 tokens, a variable renamed | 276 | 290 | **230** | 168 |
+| The same with a file of 3,700 tokens | 290 | 294 | **162** | 144 |
+
+Without either, every row is 54 tok/s. With the server's
+usual sampling (temperature 0.6), drafter against lookup alone: 116 against 62 tok/s, 139 against 75,
+99.5 against 56, 177 against 118, and 293 against 279 and 289 for the copies.
+
+A block of eight takes 4.1 ms, one of sixteen 7.6. Checking 2, 4, 8 and 16 tokens takes 19.1,
+20.4, 25.7 and 49 ms, one token 18.3. A prompt goes in 2 % slower, since the drafter reads it
+too. The largest context is 431,104 tokens instead of 559,104.
+
 ## Where the limits are
 
 Generation cannot be much faster on this card with any engine: every token reads all 16.5 GB of

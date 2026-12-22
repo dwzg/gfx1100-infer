@@ -28,6 +28,9 @@
 //   - The position embedding is a 32 x 32 grid, resampled with pixel centres aligned.
 //   - The merger puts the four patches' values of a channel side by side, and has three maps
 //     without a bias.
+//   - Two frames of a video are one input of the patch convolution (core/video.h). They are resized
+//     to whole squares of 56 pixels, at most 256 of them, and after the blocks each 2 x 2 patches
+//     are averaged, so that a token covers 4 x 4.
 //   - An image's tokens are ordinary positions of the text (<|image_start|>, tokens, <|image_end|>).
 // The towers keep its patches window by window (vision_windows), so a window's are consecutive.
 //
@@ -80,6 +83,7 @@ struct VisionDesc {
     std::vector<VisionLayer> layers;
 
     int patch_values() const { return 3 * patch * patch; }    // a patch's inputs, per frame
+    static constexpr int k_video_tokens = 256, k_video_pool = 2;   // Muse: most tokens per pair of frames; patches averaged, each way
     int unit() const { return patch * merge; }                 // the side of the square one token covers, in pixels
 };
 
@@ -90,17 +94,21 @@ VisionDesc describe_vision(const GGUF &g);
 // The size an image is resized to (smart_resize of the model's image processor): both sides
 // multiples of desc.unit(), the aspect ratio about the same, the pixel count within the limits.
 // max_tokens > 0 lowers the upper limit to that many tokens.
-void vision_size(const VisionDesc &d, int w, int h, int max_tokens, int &out_w, int &out_h);
+void vision_size(const VisionDesc &d, int w, int h, int max_tokens, int &out_w, int &out_h, int pool = 1);
 
 // An image made ready for the tower.
 struct VisionInput {
-    int gw = 0, gh = 0;              // tokens across and down; the patches are (merge * gw) x (merge * gh)
+    int gw = 0, gh = 0;              // tokens across and down; the patches are (merge * pool * gw) x (merge * pool * gh)
+    int pool = 1;                    // a video's: 2 x 2 patches are averaged before the merger
     std::vector<float> patches;      // [n_patches()][patch_values()], in the merger's order; channel, row, column within
+    std::vector<float> second;       // the second frame's (empty: a still image, which is both)
     int n_tokens() const { return gw * gh; }
-    int n_patches(int merge) const { return n_tokens() * merge * merge; }
+    int n_patches(int merge) const { return n_tokens() * merge * merge * pool * pool; }
 };
 // Resize (bicubic, Muse: Lanczos, as PIL resamples), normalise and cut into patches.
 VisionInput vision_prepare(const VisionDesc &d, const Image &img, int max_tokens);
+// The same for two frames of a video of the same size (Muse).
+VisionInput vision_prepare_pair(const VisionDesc &d, const Image &first, const Image &second, int max_tokens);
 // Bicubic (or Lanczos) resampling of 8-bit RGB as PIL does it (its fixed-point coefficients, horizontal pass
 // first, each pass rounded to 8 bits); exposed for tests.
 Image resize_bicubic(const Image &src, int w, int h, bool lanczos = false);
@@ -120,6 +128,8 @@ struct VisionWindows {
     void undo(std::vector<float> &rows, size_t per) const;
 };
 VisionWindows vision_windows(const VisionDesc &d, int gw, int gh);
+// A video's averaged patches in the merger's order: which 2 x 2 square each is the average of.
+std::vector<int> vision_pool_order(const VisionInput &in);
 
 // The tower on the CPU: scalar, single precision, for checking the GPU's (and for machines
 // without one). Weights are decoded from the file once, on first use.
@@ -186,6 +196,8 @@ class ImageStore : public MediaSource {
     // The slot of an image file's bytes (PNG or JPEG): decoded and resized the first time only.
     // Throws std::runtime_error if it cannot be decoded.
     int add(const uint8_t *data, size_t n);
+    // Two frames of a video, which are one input; slot >= 0: the pixels of that one again.
+    int add_pair(const Image &first, const Image &second, int slot = -1);
     int add(const Image &img);   // pixels that did not come from a file: a slot of their own every time
     // The tokens that stand for the image in a token stream (media_token).
     std::vector<int32_t> tokens(int slot) const;
@@ -198,11 +210,12 @@ class ImageStore : public MediaSource {
   private:
     struct Entry {
         int gw = 0, gh = 0;
-        Image pixels;               // resized; empty once let go
+        Image pixels, second;       // resized; empty once let go; second: a pair's
+        size_t bytes() const { return pixels.rgb.size() + second.rgb.size(); }
         std::vector<float> embd;    // empty until asked for, or once let go
         uint64_t used = 0;
     };
-    int put(Image resized, uint64_t key, bool keyed);
+    int put(Image resized, uint64_t key, bool keyed, Image second = {});
     void trim(int keep);
 
     VisionDesc d_;
@@ -220,6 +233,7 @@ class Tokenizer;
 int32_t image_pad_token(const Tokenizer &tok);
 // Each `pad` of ids, in order, becomes the tokens of the next of `slots`; throws if the counts differ.
 void expand_media(std::vector<int32_t> &ids, int32_t pad, const std::vector<int> &slots, const ImageStore &store);
+void expand_media(std::vector<int32_t> &ids, int32_t pad, const std::vector<std::vector<int32_t>> &media);   // the same with the tokens of each
 
 // The three rotary positions of a token (time, row, column).
 struct RopePos {

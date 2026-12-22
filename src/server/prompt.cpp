@@ -69,6 +69,8 @@ const char *k_qwen4_tail = "</tools>\n\nIf you choose to call a function, use ex
 const char *unseen(const std::string &type) {
     if (type == "image")
         return "[An image is attached here. This model cannot see images, so what it shows is unknown: say that, and do not describe or guess it.]";
+    if (type == "video")
+        return "[A video is attached here. This model cannot see videos, so what it shows is unknown: say that, and do not describe or guess it.]";
     if (type == "document")
         return "[A document is attached here (a PDF, for example). This model cannot read attached documents, so its content is unknown: say that, and do not "
                "guess it.]";
@@ -111,7 +113,7 @@ std::string plain_text(const Json &content, const char *sep) {
     for (const Json &b : content.items()) {
         const std::string &type = b["type"].str();
         if (type == "text") add(b["text"].str());
-        else if (type == "image" || type == "document") add(unseen(type));
+        else if (type == "image" || type == "document" || type == "video") add(unseen(type));
     }
     return out;
 }
@@ -126,7 +128,7 @@ std::string tool_definition(const Json &tool) {
 }
 
 const char *k_image_markup = "<|vision_start|><|image_pad|><|vision_end|>";
-const char *k_muse_image_markup = "<|image_start|><|patch|><|image_end|>";
+const char *k_muse_image_markup = "<|image_start|><|patch|><|image_end|>", *k_muse_video_markup = "<|vid_start|><|patch|><|vid_end|>";
 
 // Content blocks as the model reads them: text blocks a line apart, as quoted text, and with
 // `images` an image where it is (the official encoding puts it between the texts as it is,
@@ -157,7 +159,11 @@ struct ContentWriter {
                      (src["type"].str() == "base64" ? "in a format this server cannot read (" + (mt.empty() ? std::string("unnamed") : mt) + ")"
                                                     : std::string("by URL, which this server does not fetch")) +
                      ", so what it shows is unknown: say that, and do not describe or guess it.]");
-        } else if (type == "image" || type == "document") text(unseen(type));
+        } else if (type == "video" && images && markup == k_muse_image_markup && b["source"]["type"].str() == "base64") {
+            out.markup(k_muse_video_markup);   // an addition to the Messages API, which has no videos
+            images->push_back(&b);
+            text_last = false;
+        } else if (type == "image" || type == "document" || type == "video") text(unseen(type));
     }
 };
 
@@ -172,7 +178,7 @@ MarkedText result_marked(const Json &content, const Json &tools, std::vector<con
     auto add = [&](std::string_view t) { w.text(t); };
     for (const Json &b : content.items()) {
         const std::string &type = b["type"].str();
-        if (type == "text" || type == "image" || type == "document") w.block(b);
+        if (type == "text" || type == "image" || type == "document" || type == "video") w.block(b);
         else if (type == "tool_reference") {
             bool found = false;
             for (const Json &tool : tools.items())
@@ -583,7 +589,7 @@ static Prompt render_inkling(const ChatTemplate &t, const Json &req, const Rende
                                               .quote(result_text(b["content"], req["tools"]))
                                               .markup("<|end_message|>"),
                                           false});
-                else if (type == "text" || type == "image" || type == "document")
+                else if (type == "text" || type == "image" || type == "document" || type == "video")
                     out.pieces.push_back({MarkedText().markup(open).quote(type == "text" ? b["text"].str() : unseen(type)).markup("<|end_message|>"), false});
             }
         } else throw std::runtime_error("messages." + std::to_string(i) + ".role: expected \"user\" or \"assistant\"");
@@ -700,7 +706,7 @@ static Prompt render_qwen4(const ChatTemplate &t, const Json &req, const RenderO
                         }
                     known &= found;
                     results.emplace_back(at, &b);
-                } else if (type == "text" || type == "image" || type == "document") {
+                } else if (type == "text" || type == "image" || type == "document" || type == "video") {
                     if (type == "text" && b["text"].str().empty()) continue;
                     rest.block(b);
                 }
@@ -807,7 +813,7 @@ static Prompt render_mistral(const ChatTemplate &t, const Json &req, const Rende
                             }
                         known &= found;
                         results.emplace_back(at, &b);
-                    } else if (type == "text" || type == "image" || type == "document") {
+                    } else if (type == "text" || type == "image" || type == "document" || type == "video") {
                         // a line between texts, as the other formats write them
                         const std::string piece = type == "text" ? b["text"].str() : unseen(type);
                         if (piece.empty()) continue;
@@ -967,7 +973,7 @@ static Prompt render_muse(const ChatTemplate &t, const Json &req, const RenderOp
                         piece.text = std::move(r);
                         out.pieces.push_back(std::move(piece));
                         results = true;
-                    } else if (type == "text" || type == "image" || type == "document") {
+                    } else if (type == "text" || type == "image" || type == "document" || type == "video") {
                         if (type != "text" || !b["text"].str().empty()) text.block(b);
                     }
                 }

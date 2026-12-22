@@ -222,10 +222,11 @@ static void muse_size(int f, int w, int h, int max_tokens, int &out_w, int &out_
     out_h = bh * f;
 }
 
-void vision_size(const VisionDesc &d, int w, int h, int max_tokens, int &out_w, int &out_h) {
+void vision_size(const VisionDesc &d, int w, int h, int max_tokens, int &out_w, int &out_h, int pool) {
     if (w <= 0 || h <= 0) throw std::runtime_error("image has no pixels");
     if ((double)std::max(w, h) / std::min(w, h) > 200) throw std::runtime_error("image is too narrow (aspect ratio over 200)");
     const int f = d.unit();
+    if (pool > 1) return muse_size(f * pool, w, h, std::min(d.k_video_tokens, (max_tokens > 0 ? max_tokens : d.default_tokens) / (pool * pool)), out_w, out_h);
     if (d.muse) return muse_size(f, w, h, std::min(max_tokens > 0 ? max_tokens : d.default_tokens, k_media_max_tokens), out_w, out_h);
     int64_t max_pixels = d.max_pixels;
     if (max_tokens > 0) max_pixels = std::min<int64_t>(max_pixels, (int64_t)max_tokens * f * f);
@@ -285,25 +286,19 @@ Image resize_bicubic(const Image &src, int w, int h, bool lanczos) {
     return dst;
 }
 
-VisionInput vision_prepare(const VisionDesc &d, const Image &img, int max_tokens) {
-    if (img.w <= 0 || img.h <= 0 || img.rgb.size() != (size_t)img.w * img.h * 3) throw std::runtime_error("image has no pixels");
-    int W, H;
-    vision_size(d, img.w, img.h, max_tokens, W, H);
-    const Image r = resize_bicubic(img, W, H, d.muse);
-    VisionInput in;
-    in.gw = W / d.unit();
-    in.gh = H / d.unit();
-    const int P = d.patch, M = d.merge, pv = d.patch_values();
-    in.patches.resize((size_t)in.n_patches(M) * pv);
+// An image of the tower's size, normalised and cut into patches in the merger's order.
+static std::vector<float> cut_patches(const VisionDesc &d, const Image &r) {
+    const int P = d.patch, M = d.merge, W = r.w, gw = W / d.unit(), gh = r.h / d.unit();
+    std::vector<float> out((size_t)gw * gh * M * M * d.patch_values());
     // The image processor rescales by 1/255 and normalises in one step: (v - 255 mean) / (255 std).
     float off[3], div[3];
     for (int c = 0; c < 3; c++) {
         off[c] = d.mean[c] * 255.0f;
         div[c] = d.std[c] * 255.0f;
     }
-    float *o = in.patches.data();
-    for (int by = 0; by < in.gh; by++)
-        for (int bx = 0; bx < in.gw; bx++)
+    float *o = out.data();
+    for (int by = 0; by < gh; by++)
+        for (int bx = 0; bx < gw; bx++)
             for (int dy = 0; dy < M; dy++)
                 for (int dx = 0; dx < M; dx++) {
                     const int py = (by * M + dy) * P, px = (bx * M + dx) * P;
@@ -311,6 +306,35 @@ VisionInput vision_prepare(const VisionDesc &d, const Image &img, int max_tokens
                         for (int y = 0; y < P; y++)
                             for (int x = 0; x < P; x++) *o++ = ((float)r.rgb[((size_t)(py + y) * W + px + x) * 3 + c] - off[c]) / div[c];
                 }
+    return out;
+}
+
+static Image fit(const VisionDesc &d, const Image &img, int max_tokens, int pool = 1) {
+    if (img.w <= 0 || img.h <= 0 || img.rgb.size() != (size_t)img.w * img.h * 3) throw std::runtime_error("image has no pixels");
+    int w, h;
+    vision_size(d, img.w, img.h, max_tokens, w, h, pool);
+    return resize_bicubic(img, w, h, d.muse);
+}
+
+VisionInput vision_prepare(const VisionDesc &d, const Image &img, int max_tokens) {
+    const Image r = fit(d, img, max_tokens);
+    VisionInput in;
+    in.gw = r.w / d.unit();
+    in.gh = r.h / d.unit();
+    in.patches = cut_patches(d, r);
+    return in;
+}
+
+VisionInput vision_prepare_pair(const VisionDesc &d, const Image &first, const Image &second, int max_tokens) {
+    if (!d.muse) throw std::runtime_error("this vision tower does not read videos here");
+    if (first.w != second.w || first.h != second.h) throw std::runtime_error("the frames of a video differ in size");
+    const Image a = fit(d, first, max_tokens, d.k_video_pool), b = fit(d, second, max_tokens, d.k_video_pool);
+    VisionInput in;
+    in.pool = d.k_video_pool;
+    in.gw = a.w / (d.unit() * in.pool);
+    in.gh = a.h / (d.unit() * in.pool);
+    in.patches = cut_patches(d, a);
+    in.second = cut_patches(d, b);
     return in;
 }
 
@@ -395,6 +419,14 @@ void VisionWindows::undo(std::vector<float> &rows, size_t per) const {
     rows.swap(out);
 }
 
+std::vector<int> vision_pool_order(const VisionInput &in) {
+    std::vector<int> ix;
+    for (int y = 0; y < in.gh; y++)
+        for (int x = 0; x < in.gw; x++)
+            for (int s = 0; s < 4; s++) ix.push_back((2 * y + s / 2) * 2 * in.gw + 2 * x + s % 2);
+    return ix;
+}
+
 // ---- The CPU reference ----
 
 VisionRef::VisionRef(const GGUF &, const VisionDesc &d, int n_threads) : d_(d), pool_(std::make_unique<ThreadPool>(std::max(1, n_threads))) {}
@@ -438,17 +470,18 @@ void VisionRef::layer_norm(const float *x, const TensorInfo *w, const TensorInfo
 
 std::vector<float> VisionRef::encode(const VisionInput &in) {
     const int M = d_.merge, n = d_.n_embd, H = d_.n_head, hd = d_.head_dim, half = hd / 2, ff = d_.n_ff;
-    const int T = in.n_patches(M), pw = in.gw * M, ph = in.gh * M, pv = d_.patch_values();
-    if (in.patches.size() != (size_t)T * pv) throw std::runtime_error("vision input of the wrong size");
+    const int T = in.n_patches(M), pw = in.gw * M * in.pool, ph = in.gh * M * in.pool, pv = d_.patch_values();
+    const std::vector<float> &second = in.second.empty() ? in.patches : in.second;
+    if (in.patches.size() != (size_t)T * pv || second.size() != in.patches.size()) throw std::runtime_error("vision input of the wrong size");
     trace_.clear();
     std::vector<float> x((size_t)T * n), tmp((size_t)T * n), h((size_t)T * n), qkv((size_t)T * 3 * n), att((size_t)T * n), up((size_t)T * ff);
     // A still image is both frames of the patch convolution.
     linear(d_.patch_w0, d_.patch_b, in.patches.data(), x.data(), T);
-    linear(d_.patch_w1, nullptr, in.patches.data(), tmp.data(), T);
+    linear(d_.patch_w1, nullptr, second.data(), tmp.data(), T);
     const std::vector<float> pos = vision_pos_embd(d_, full(d_.pos_embd), pw, ph);
     for (size_t i = 0; i < x.size(); i++) x[i] = (x[i] + tmp[i]) + pos[i];
     std::vector<float> rot = vision_rotations(d_, pw, ph);
-    const VisionWindows win = vision_windows(d_, in.gw, in.gh);
+    const VisionWindows win = vision_windows(d_, in.gw * in.pool, in.gh * in.pool);
     if (d_.window) {
         win.apply(x, 4 * (size_t)n);
         win.apply(rot, 4 * (size_t)hd);
@@ -518,6 +551,17 @@ std::vector<float> VisionRef::encode(const VisionInput &in) {
     layer_norm(x.data(), d_.post_ln_w, d_.post_ln_b, h.data(), T, n);
     const int Tm = in.n_tokens();
     std::vector<float> mid((size_t)Tm * 4 * n), out((size_t)Tm * d_.out_dim);
+    if (in.pool > 1) {
+        // The four patches of a square averaged; the squares then stand for patches.
+        win.undo(h, 4 * (size_t)n);
+        const std::vector<int> ix = vision_pool_order(in);
+        for (size_t r = 0; r < ix.size(); r++)
+            for (int c = 0; c < n; c++) {
+                const float *four = h.data() + ((size_t)ix[r] * 4) * n + c;
+                tmp[r * n + c] = (four[0] + four[n] + four[2 * n] + four[3 * n]) * 0.25f;
+            }
+        h.swap(tmp);
+    }
     if (d_.muse) {
         // the four values of a channel side by side
         for (int t = 0; t < Tm; t++)
@@ -530,7 +574,7 @@ std::vector<float> VisionRef::encode(const VisionInput &in) {
         linear(d_.mm1_w, nullptr, a.data(), b.data(), Tm);
         for (float &v : b) v = gelu_erf(v);
         linear(d_.mm2_w, nullptr, b.data(), out.data(), Tm);
-        win.undo(out, d_.out_dim);
+        if (in.pool == 1) win.undo(out, d_.out_dim);
         return out;
     }
     linear(d_.mm0_w, d_.mm0_b, h.data(), mid.data(), Tm);
@@ -555,37 +599,47 @@ int ImageStore::add(const uint8_t *data, size_t n) {
         if (!slots_[slot].pixels.rgb.empty() || !slots_[slot].embd.empty()) return slot;
         lock.unlock();   // both let go: the pixels again
         const Image img = decode_image(data, n);
-        int w, h;
-        vision_size(d_, img.w, img.h, max_tokens_, w, h);
-        Image r = resize_bicubic(img, w, h);
+        Image r = fit(d_, img, max_tokens_);
         lock.lock();
         if (slots_[slot].pixels.rgb.empty()) slots_[slot].pixels = std::move(r);
         return slot;
     }
     lock.unlock();
     const Image img = decode_image(data, n);
-    int w, h;
-    vision_size(d_, img.w, img.h, max_tokens_, w, h);
-    Image r = resize_bicubic(img, w, h);
+    Image r = fit(d_, img, max_tokens_);
     lock.lock();
     if (auto it = by_key_.find(key); it != by_key_.end()) return it->second;   // another thread was quicker
     return put(std::move(r), key, true);
 }
 
 int ImageStore::add(const Image &img) {
-    int w, h;
-    vision_size(d_, img.w, img.h, max_tokens_, w, h);
-    Image r = resize_bicubic(img, w, h);
+    Image r = fit(d_, img, max_tokens_);
     std::lock_guard<std::mutex> lock(mu_);
     return put(std::move(r), 0, false);
 }
 
-int ImageStore::put(Image resized, uint64_t key, bool keyed) {
+int ImageStore::add_pair(const Image &first, const Image &second, int slot) {
+    if (!d_.muse) throw std::runtime_error("this vision tower does not read videos here");
+    Image a = fit(d_, first, max_tokens_, d_.k_video_pool), b = fit(d_, second, max_tokens_, d_.k_video_pool);
+    std::lock_guard<std::mutex> lock(mu_);
+    if (slot < 0) return put(std::move(a), 0, false, std::move(b));
+    Entry &e = slots_.at(slot);
+    const int unit = d_.unit() * d_.k_video_pool;
+    if (e.gw != a.w / unit || e.gh != a.h / unit) throw std::runtime_error("internal: a video's size changed");
+    e.pixels = std::move(a);
+    e.second = std::move(b);
+    e.used = ++clock_;
+    return slot;
+}
+
+int ImageStore::put(Image resized, uint64_t key, bool keyed, Image second) {
     if ((int)slots_.size() >= k_media_max_slots) throw std::runtime_error("too many images in one run of the program");
     Entry e;
-    e.gw = resized.w / d_.unit();
-    e.gh = resized.h / d_.unit();
+    const int unit = d_.unit() * (second.rgb.empty() ? 1 : d_.k_video_pool);
+    e.gw = resized.w / unit;
+    e.gh = resized.h / unit;
     e.pixels = std::move(resized);
+    e.second = std::move(second);
     e.used = ++clock_;
     slots_.push_back(std::move(e));
     const int slot = (int)slots_.size() - 1;
@@ -597,7 +651,7 @@ int ImageStore::put(Image resized, uint64_t key, bool keyed) {
 void ImageStore::trim(int keep) {
     for (int pass = 0; pass < 2; pass++) {
         const uint64_t budget = pass == 0 ? cache_bytes_ : source_bytes_;
-        auto size = [&](const Entry &e) { return pass == 0 ? 4ull * e.embd.size() : (uint64_t)e.pixels.rgb.size(); };
+        auto size = [&](const Entry &e) { return pass == 0 ? 4ull * e.embd.size() : (uint64_t)e.bytes(); };
         uint64_t total = 0;
         for (const Entry &e : slots_) total += size(e);
         while (total > budget) {
@@ -607,8 +661,10 @@ void ImageStore::trim(int keep) {
             if (oldest < 0) break;
             total -= size(slots_[oldest]);
             if (pass == 0) std::vector<float>().swap(slots_[oldest].embd);
-            else if (!slots_[oldest].embd.empty()) std::vector<uint8_t>().swap(slots_[oldest].pixels.rgb);
-            else break;   // its pixels are all that is left of it: kept
+            else if (!slots_[oldest].embd.empty()) {
+                std::vector<uint8_t>().swap(slots_[oldest].pixels.rgb);
+                std::vector<uint8_t>().swap(slots_[oldest].second.rgb);
+            } else break;   // its pixels are all that is left of it: kept
         }
     }
 }
@@ -632,6 +688,12 @@ int32_t image_pad_token(const Tokenizer &tok) {
 }
 
 void expand_media(std::vector<int32_t> &ids, int32_t pad, const std::vector<int> &slots, const ImageStore &store) {
+    std::vector<std::vector<int32_t>> media;
+    for (int s : slots) media.push_back(store.tokens(s));
+    expand_media(ids, pad, media);
+}
+
+void expand_media(std::vector<int32_t> &ids, int32_t pad, const std::vector<std::vector<int32_t>> &media) {
     std::vector<int32_t> out;
     size_t next = 0;
     for (int32_t t : ids) {
@@ -639,11 +701,11 @@ void expand_media(std::vector<int32_t> &ids, int32_t pad, const std::vector<int>
             out.push_back(t);
             continue;
         }
-        if (next >= slots.size()) throw std::runtime_error("more <|image_pad|> than images");
-        const std::vector<int32_t> it = store.tokens(slots[next++]);
+        if (next >= media.size()) throw std::runtime_error("more <|image_pad|> than images");
+        const std::vector<int32_t> &it = media[next++];
         out.insert(out.end(), it.begin(), it.end());
     }
-    if (next != slots.size()) throw std::runtime_error("more images than <|image_pad|>");
+    if (next != media.size()) throw std::runtime_error("more images than <|image_pad|>");
     ids.swap(out);
 }
 
@@ -662,7 +724,7 @@ const float *ImageStore::rows(int slot) {
     if (e.embd.empty()) {
         if (e.pixels.rgb.empty()) throw std::runtime_error("an image's pixels are no longer kept; send it again");
         const auto t0 = std::chrono::steady_clock::now();
-        VisionInput in = vision_prepare(d_, e.pixels, max_tokens_);
+        VisionInput in = e.second.rgb.empty() ? vision_prepare(d_, e.pixels, max_tokens_) : vision_prepare_pair(d_, e.pixels, e.second, max_tokens_);
         if (in.gw != e.gw || in.gh != e.gh) throw std::runtime_error("internal: an image's size changed");
         e.embd = encode_(in);
         encode_s_ += std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();

@@ -2115,3 +2115,40 @@ written out in half precision, llama.cpp differed from its own Q8_0 run by 0.28,
 tower here by 0.10 on the CPU and 0.018 on the card. A disturbance of 1e-4 of the pixels moves the
 result by 0.046, so a final difference of a few hundredths says little here; the blocks have to be
 compared one by one (`gfxi test-vision --trace`).
+
+<a id="item-43"></a>
+
+## 43. A drafter in the page pool, and how many of its guesses to check (Muse Glimmer 1.5)
+
+Muse Glimmer's drafter (DFlash2, 1.9 GB) reads the large model's residual stream before five of
+its layers and guesses a block of 15 tokens at once. Each of its five layers keeps keys and
+values of the last 2,048 positions, the same window as the large model's own window layers. So
+they are five more caches in that page pool, and going back, branches and saved contexts needed no code
+of their own: a wrong guess's rows are written again by the pass that takes those positions.
+
+**How many to check.** llama.cpp checks a fixed number: with 7 it leads on text that repeats, with 4 on
+a story, and neither is good at both. The drafter's selector gives each token a probability, and
+the product of them says roughly how many will hold: over four texts the sums were 26, 9 and 26 %
+above what was kept, and 6 % below.
+With the measured time of a pass per length, the best length is the one with the most
+tokens expected per time, chosen anew for each guess.
+
+**Blocks of eight.** Checking up to 8 tokens costs little (25.7 ms against 18.3 for one), 9 to 16
+cost 49. The whole block took 11.4 ms at first, over half of it in ten half-precision
+matrices on the generic kernel; in the native layout it takes 7.6. A block of 8 takes 4.1, and its
+guesses were hardly worse: 105 tok/s against 96 on an explanation. The
+whole block is used after a guess that held to its end. Between 5 and 8 the length of the short
+one made no clear difference.
+
+**Lookup beside it.** On text near by, the drafter is better than what followed the last 4 equal
+tokens. But it does not see past its window: for a copy of a 3,700-token file, lookup after 12
+equal tokens brought 219 tok/s against 193 without.
+
+**A comparison that was not one.** One round had llama.cpp ahead on a story, 104 tok/s against 88. The
+two servers were not writing the same thing: llama.cpp's reasons by default, this one does when the
+client asks. One row gave it away, 136 tokens where the other had 400.
+
+**Videos.** Two frames share one pass through the vision model, whose patch convolution always had two
+frames; a still image was both. Reading that code again showed that images had been resized with
+the bicubic filter in `run` and the server, where this model wants Lanczos. The test did not see
+it, because it prepared its picture by another path than the program does.
