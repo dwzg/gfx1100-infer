@@ -56,13 +56,20 @@ void mxfp4_rows(const uint32_t *w, uint32_t stride, uint32_t n_sb, uint32_t r0, 
                     const __m256i v = _mm256_loadu_si256((const __m256i *)(pl + 8 * g));
                     __m256 a = _mm256_load_ps(acc + 8 * g);
                     // the code's magnitude from the low three bits (the permute reads no others), its sign from bit 3
-#define GFX_NIB(sh, xv)                                                                                                    \
-    {                                                                                                                      \
-        __m256 val = _mm256_permutevar8x32_ps(lut, _mm256_srli_epi32(v, sh));                                              \
-        val = _mm256_xor_ps(val, _mm256_castsi256_ps(_mm256_and_si256(_mm256_slli_epi32(v, 28 - (sh)), sgn)));            \
-        a = _mm256_fmadd_ps(val, xv, a);                                                                                   \
+#define GFX_NIB(sh, xv)                                                                                                                                        \
+    {                                                                                                                                                          \
+        __m256 val = _mm256_permutevar8x32_ps(lut, _mm256_srli_epi32(v, sh));                                                                                  \
+        val = _mm256_xor_ps(val, _mm256_castsi256_ps(_mm256_and_si256(_mm256_slli_epi32(v, 28 - (sh)), sgn)));                                                 \
+        a = _mm256_fmadd_ps(val, xv, a);                                                                                                                       \
     }
-                    GFX_NIB(0, xl0) GFX_NIB(4, xh0) GFX_NIB(8, xl1) GFX_NIB(12, xh1) GFX_NIB(16, xl2) GFX_NIB(20, xh2) GFX_NIB(24, xl3) GFX_NIB(28, xh3)
+                    GFX_NIB(0, xl0)
+                    GFX_NIB(4, xh0)
+                    GFX_NIB(8, xl1)
+                    GFX_NIB(12, xh1)
+                    GFX_NIB(16, xl2)
+                    GFX_NIB(20, xh2)
+                    GFX_NIB(24, xl3)
+                    GFX_NIB(28, xh3)
 #undef GFX_NIB
                     _mm256_store_ps(acc + 8 * g, a);
                 }
