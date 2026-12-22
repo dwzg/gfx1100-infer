@@ -1,0 +1,33 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+// Mistral 5 Nano's indexer, the heads' weights of a token: proj x, times `scale`, for each of the
+// HEADS heads (single-precision weights, [head][n]). Workgroup per token.
+#include "common.glsl"
+layout(local_size_x = 256) in;
+layout(constant_id = 0) const uint HEADS = 4u;
+layout(binding = 0) readonly buffer BX { float x[]; };    // [token][n]
+layout(binding = 1) readonly buffer BP { float pw[]; };   // [head][n]
+layout(binding = 2) writeonly buffer BW { float w[]; };   // [token][HEADS]
+layout(push_constant) uniform PC { uint n; float scale; } pc;
+shared float red[HEADS][32];
+void main() {
+    uint t = gl_WorkGroupID.x, lid = gl_LocalInvocationID.x;
+    float a[HEADS];
+    for (uint h = 0u; h < HEADS; h++) a[h] = 0.0;
+    for (uint i = lid; i < pc.n; i += 256u) {
+        float xv = x[t * pc.n + i];
+        for (uint h = 0u; h < HEADS; h++) a[h] += xv * pw[h * pc.n + i];
+    }
+    for (uint h = 0u; h < HEADS; h++) {
+        float s = subgroupAdd(a[h]);
+        if (gl_SubgroupInvocationID == 0u) red[h][gl_SubgroupID] = s;
+    }
+    barrier();
+    if (lid < HEADS) {
+        float r = 0.0;
+        for (uint i = 0u; i < gl_NumSubgroups; i++) r += red[lid][i];
+        w[t * HEADS + lid] = r * pc.scale;
+    }
+}

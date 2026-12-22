@@ -48,6 +48,9 @@ class ReplyParser {
 
     bool xml_;
     bool inkling_ = false;       // Inkling's typed messages instead of ChatML text with tags
+    bool mistral_ = false;       // Mistral: [THINK]...[/THINK], calls [TOOL_CALLS]name[ARGS]{...} with no closing tag
+    std::string_view think_open_, think_close_, call_open_;   // the markers of the format
+    bool step_mistral_call(std::vector<ReplyEvent> &out, bool final);
     enum class Msg { Outside, Header, Thinking, Text, Tool } msg_ = Msg::Outside;
     std::string msg_name_;       // what follows <|message_model|>: the tool's name, for a call
     const Json tools_;

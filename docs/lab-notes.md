@@ -1926,6 +1926,73 @@ before. The tiny model on both drivers: the logits after 9,733 tokens with the r
 kernel throughout, with two and eight words a lane of the new one, and with
 `q4_idx_pick`.
 
+<a id="item-39"></a>
+
+## 39. Mistral 5 Nano: a 95B mixture of experts on a 24 GB card, with the CPU and moving experts
+
+Mistral 5 Nano (`NemoChonk-Nano-95B-A7B-Preview-UD-Q4_K_XL`, 49.7 GiB) has 40 blocks, 28 of
+them with 512 experts, 10 chosen per token, in a latent space of 768; 47.25 GiB of the file
+are MXFP4 experts. The card holds about 17 GiB of them beside everything else, so 30 GiB stay
+in system memory, in the same buffers by sparse binding (the tail
+of each layer's buffer).
+
+**A single token: the CPU computes the experts in system memory.** Read over the bus by the
+card, a chosen expert in system memory costs its 3.5 MB at about 25 GB/s. The CPU reads its
+own memory faster (48 GB/s plain, 32 to 34 GB/s for the MXFP4 products with 16 threads, AVX2,
+`cpu_experts.cpp`), and it can do so while the card does the attention and the shared expert:
+the route is read back after the router, the CPU starts on its experts, the card computes its
+own (a slot the CPU took reads as `~0` and is skipped), and the sum waits for both. With the
+experts where loading put them, 63% of the picks were the CPU's and generation ran at 33.5
+tok/s on a 600-token story, against llama.cpp's 34.1 (Vulkan, `-ncmoe 25`, its best).
+
+**The experts that are chosen move to the card.** The picks are skewed: over the same story,
+the 195 experts most often chosen per layer would have left the CPU 4.4% of them. The router
+now picks a slot, not an expert (`nm_route_pick` reads a table per layer), and the engine
+counts the choices. After a prompt, up to 512 of the most chosen experts in system memory
+change places with the least chosen ones on the card; during generation, up to 32 every 16
+tokens, for an expert chosen at least 1.5 times as often plus two (so that two of about equal
+use do not go back and forth); the counts decay by a tenth at each round. A swap is three
+copies on the card through a small buffer. The CPU's share fell to 22% overall and 13% over
+the last thousand tokens, and the same story ran at 56.2 tok/s (59.7 at best; every 8 to 64
+tokens and 16 to 128 swaps all gave 56 to 60). After a 3,006-token prompt, 46.0 tok/s against
+llama.cpp's 33.0. A trace of expert choices (`gfxi compare --follow`) switches the moves off,
+so that the slots it reports stay the experts they were. `GFX_NM_NO_MOVE=1` keeps them where
+they are.
+
+**A prompt: the bus decides.** A batch sorts its (token, expert) pairs by expert
+(`ink_group.comp` for 512 experts, two ids a word) and reads each expert once for the tokens
+that chose it, the experts with whole tiles of 16 on the matrix instructions, as Qwen 4's do
+(checked on the device first). A batch of 1,024 takes 1,356 ms, of which the experts are
+three quarters: every expert in system memory is read once a batch, 30 GiB over a bus of 25
+GB/s. On text, 684 tok/s in batches of 1,024 (484 without the matrix instructions); a
+3,006-token prompt took 5.17 s, llama.cpp 15.2 s at its default micro-batch of 512. With
+larger micro-batches llama.cpp reads the bus less often: 410, 646 and 961 tok/s at 1,024,
+2,048 and 4,096. Batches of 2,048 do not fit here (below); a prompt computed layer by layer
+over all its batches would read each expert once per prompt instead of once per batch.
+
+**The system memory the card can map has a limit.** Under Linux it is the kernel's GTT size,
+`ttm.pages_limit`, half the RAM by default: 31.35 GiB on this machine with 62. The first batch
+of 2,048 failed with "Not enough memory for command submission" and no ring reset; later a
+batch of 1,024 with the matrix instructions' buffers did too. Each byte the card uses for
+something else moves a byte of experts there, and 30 GiB of them leave half a GiB. The
+loader now checks it and says so (`Device::host_free`, from the driver's budget), stages the
+experts 64 at a time instead of a whole layer, and the default context (the server's) first
+shrinks the batch, 1,024 to 512 to 256, to make room for 32,768 tokens, and only then the
+context: 24,576 tokens at batches of 256 with the matrix instructions' buffers. A larger
+`ttm.pages_limit` would leave both.
+
+**Loading.** With 30 GiB pinned for the card, the page cache cannot hold the 49.7 GB file:
+every load reads it from the disk, 95 to 110 s, once ten minutes under I/O pressure.
+
+**Checked.** `gfxi compare --follow` on a 175-token text, sorted batch then single tokens on
+the CPU: worst relative error 8.9e-4 with the matrix instructions (6.8e-4 without), the same
+top token in all steps. Greedy text: the same bytes as before the CPU path, the moves and the
+batch changes on a short prompt; on the 3,006-token prompt the text changes from its third
+line, from the half-precision inputs of the matrix instructions. The chat prompts against
+the file's template (36 of 36), the reply parser (`tests/test_reply.py --mistral`), the
+server with reasoning, a tool call and its result, streamed. Qwen 4 Unbound: the same 200
+tokens, 166.5 tok/s.
+
 ## Two rules for measuring on this card
 
 **One submission may not run for two seconds.** amdgpu's `lockup_timeout` resets the GPU

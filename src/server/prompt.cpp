@@ -222,6 +222,14 @@ ChatTemplate ChatTemplate::from_text(const std::string &jinja) {
         t.body_end = "<|content_model_end_sampling|>";
         return t;
     }
+    if (jinja.find("[INST]") != std::string::npos && jinja.find("[/INST]") != std::string::npos && jinja.find("[TOOL_CALLS]") != std::string::npos &&
+        jinja.find("[THINK]") != std::string::npos && jinja.find("[MODEL_SETTINGS]") != std::string::npos) {
+        t.supported = true;
+        t.family = Family::Mistral;
+        t.reasoning = true;
+        t.body_end = "</s>";
+        return t;
+    }
     if (jinja.find("<|im_start|>") == std::string::npos) {
         t.problem = "only ChatML-style chat templates (<|im_start|>role ... <|im_end|>) are supported";
         return t;
@@ -291,6 +299,8 @@ std::string ChatTemplate::describe() const {
     if (!supported) return "unsupported (" + problem + ")";
     if (family == Family::Inkling) return "Inkling messages, tool calls as JSON, reasoning with effort levels";
     if (family == Family::Qwen4) return "Qwen 4 (ChatML with tool turns), tool calls as <function=...> blocks, reasoning with effort levels";
+    if (family == Family::Mistral)
+        return "Mistral ([INST] turns, model settings), tool calls as [TOOL_CALLS] with JSON arguments, reasoning with effort levels";
     std::string d = "ChatML, tool calls as ";
     d += tool_style == ToolStyle::Xml ? "<function=...> blocks" : "JSON";
     d += reasoning ? ", reasoning" : ", no reasoning";
@@ -333,6 +343,20 @@ MarkedText render_assistant_body(const ChatTemplate &t, const Json &content, boo
                 .markup("<|content_invoke_tool_json|>")
                 .quote(inkling_call((*call)["name"].str(), (*call)["input"]))
                 .markup("<|end_message|>");
+        return m.markup(t.body_end);
+    }
+    if (t.family == ChatTemplate::Family::Mistral) {
+        // [THINK]reasoning[/THINK]text[TOOL_CALLS]name[ARGS]{...}..., the end of the turn; text
+        // without reasoning loses its trailing spaces (mistral_common's normaliser).
+        const bool think = with_reasoning && !p.reasoning.empty();
+        if (think) m.markup("[THINK]").quote(p.reasoning).markup("[/THINK]");
+        std::string_view text = p.text;
+        if (!think) text = text.substr(0, text.find_last_not_of(' ') == std::string_view::npos ? 0 : text.find_last_not_of(' ') + 1);
+        m.quote(text);
+        for (const Json *call : p.calls) {
+            const Json &input = (*call)["input"];
+            m.markup("[TOOL_CALLS]").quote((*call)["name"].str()).markup("[ARGS]").quote(input.is_object() ? input.dump(true) : "{}");
+        }
         return m.markup(t.body_end);
     }
     if (t.family == ChatTemplate::Family::Qwen4) {
@@ -624,6 +648,119 @@ static Prompt render_qwen4(const ChatTemplate &t, const Json &req, const RenderO
     return out;
 }
 
+// Mistral (tokenizer v15, as Mistral 5 Nano's template writes it): the system text, then before
+// the first user turn the tool list and the model settings (the reasoning effort: low, high or
+// max), the turns, tool results in the order of the calls they answer. The reply follows the
+// last turn directly and opens its reasoning itself.
+static Prompt render_mistral(const ChatTemplate &t, const Json &req, const RenderOptions &o) {
+    const Json &messages = req["messages"];
+    Prompt out;
+    const std::string &choice = req["tool_choice"]["type"].str();
+    std::vector<std::string> tool_defs;
+    if (choice != "none")
+        for (const Json &tool : req["tools"].items()) {
+            if (!tool["input_schema"].is_object() || tool["name"].str().empty() || tool["defer_loading"].boolean(false)) continue;
+            Json fn = Json::object();
+            fn.set("name", tool["name"]);
+            fn.set("description", tool["description"].is_string() ? tool["description"] : Json(""));
+            fn.set("parameters", tool["input_schema"]);
+            tool_defs.push_back(Json::object().set("type", "function").set("function", std::move(fn)).dump(true));
+        }
+    const bool forced = !tool_defs.empty() && (choice == "any" || choice == "tool");
+    // There is no level without reasoning: with it off, the least.
+    const char *level = !o.thinking || o.effort == "low" ? "low" : o.effort == "xhigh" || o.effort == "max" ? "max" : "high";
+    MarkedText head;
+    head.markup("<s>");
+    const std::string sys = request_system(req);
+    if (!sys.empty()) head.markup("[SYSTEM_PROMPT]").quote(sys).markup("[/SYSTEM_PROMPT]");
+    if (!tool_defs.empty()) {
+        head.markup("[AVAILABLE_TOOLS][");
+        for (size_t i = 0; i < tool_defs.size(); i++) {
+            if (i) head.markup(", ");
+            head.quote(tool_defs[i]);
+        }
+        head.markup("][/AVAILABLE_TOOLS]");
+    }
+    head.markup("[MODEL_SETTINGS]{\"reasoning_effort\": \"").markup(level).markup("\"}[/MODEL_SETTINGS]");
+    out.pieces.push_back({std::move(head), false});
+    out.has_system = true;
+
+    const size_t n = messages.items().size();
+    const bool prefill = messages.items()[n - 1]["role"].str() == "assistant";
+    const Json *calls = nullptr;   // the content of the last assistant message, whose calls the results answer
+    std::string last_role;         // turns of one role in a row are one turn, their texts a blank line apart
+    for (size_t i = 0; i < n; i++) {
+        const Json &msg = messages.items()[i];
+        const std::string &role = msg["role"].str();
+        const Json &content = msg["content"];
+        if (role == "assistant") {
+            if (i == n - 1) break;   // continued below
+            out.pieces.push_back({render_assistant_body(t, content, true), true});
+            calls = &content;
+            last_role = role;
+        } else if (role == "user" || role == "system") {
+            std::vector<std::pair<size_t, const Json *>> results;
+            bool known = true;
+            std::string text;
+            if (content.is_string()) text = content.str();
+            else
+                for (const Json &b : content.items()) {
+                    const std::string &type = b["type"].str();
+                    if (type == "tool_result") {
+                        size_t at = 0, k = 0;
+                        bool found = false;
+                        if (calls)
+                            for (const Json &c : calls->items()) {
+                                if (c["type"].str() != "tool_use") continue;
+                                if (!found && c["id"].str() == b["tool_use_id"].str()) at = k, found = true;
+                                k++;
+                            }
+                        known &= found;
+                        results.emplace_back(at, &b);
+                    } else if (type == "text" || type == "image" || type == "document") {
+                        // a line between texts, as the other formats write them
+                        const std::string piece = type == "text" ? b["text"].str() : unseen(type);
+                        if (piece.empty()) continue;
+                        if (!text.empty()) text += "\n";
+                        text += piece;
+                    }
+                }
+            if (known) std::stable_sort(results.begin(), results.end(), [](const auto &a, const auto &b) { return a.first < b.first; });
+            for (const auto &r : results)
+                out.pieces.push_back(
+                    {MarkedText().markup("[TOOL_RESULTS]").quote(result_text((*r.second)["content"], req["tools"])).markup("[/TOOL_RESULTS]"), false});
+            if (!results.empty()) last_role = "tool";
+            if (!text.empty() || results.empty()) {
+                MarkedText turn;
+                if (last_role == "user" && !out.pieces.empty() && !out.pieces.back().body) {
+                    // the turn before was this role's too: one turn ([INST]a\n\nb[/INST])
+                    MarkedText &prev = out.pieces.back().text;
+                    const std::string close = "[/INST]";
+                    if (prev.s.size() >= close.size() && prev.s.compare(prev.s.size() - close.size(), close.size(), close) == 0) {
+                        prev.s.resize(prev.s.size() - close.size());
+                        prev.quote("\n\n").quote(text).markup(close);
+                        continue;
+                    }
+                }
+                turn.markup("[INST]").quote(text).markup("[/INST]");
+                out.pieces.push_back({std::move(turn), false});
+                last_role = "user";
+            }
+        } else throw std::runtime_error("messages." + std::to_string(i) + ".role: expected \"user\" or \"assistant\"");
+    }
+    if (prefill) {
+        Parts p = split_assistant(messages.items()[n - 1]["content"]);
+        out.reply_prefix.quote(p.text);
+    } else if (forced) {
+        const std::string &name = req["tool_choice"]["name"].str();
+        std::string call = "[TOOL_CALLS]";
+        if (choice == "tool" && !name.empty()) call += name + "[ARGS]";
+        out.reply_prefix.markup(call);
+        out.fed_to_parser = call;
+    }
+    return out;
+}
+
 Prompt render_prompt(const ChatTemplate &t, const Json &req, const RenderOptions &o) {
     if (!t.supported) throw std::runtime_error("chat template not supported: " + t.problem);
     if (!req["messages"].is_array() || req["messages"].items().empty()) throw std::runtime_error("messages: at least one message is required");
@@ -635,6 +772,7 @@ Prompt render_prompt(const ChatTemplate &t, const Json &req, const RenderOptions
                                  " is run by Anthropic's servers, and this server has no such tool (it has no web access and runs no code)");
     if (t.family == ChatTemplate::Family::Inkling) return render_inkling(t, req, o);
     if (t.family == ChatTemplate::Family::Qwen4) return render_qwen4(t, req, o);
+    if (t.family == ChatTemplate::Family::Mistral) return render_mistral(t, req, o);
     const Json &messages = req["messages"];
     if (!messages.is_array() || messages.items().empty()) throw std::runtime_error("messages: at least one message is required");
     const bool xml = t.tool_style == ChatTemplate::ToolStyle::Xml;

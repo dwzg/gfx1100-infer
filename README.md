@@ -42,8 +42,13 @@ prompts, and level at batches of 2 to 8 tokens:
 | The same, each engine at its best batch size | 4,278 (batches of 1,024) | 4,194 (batches of 2,048) |
 | Prompt of 30,000 tokens | 3,711 | 2,812 |
 | Generation where the reply copies from the context (rewriting a file) | 878 with lookup, 184 without, the same text | not measured |
+| **Mistral 5 Nano 95B-A7B** (`UD-Q4_K_XL`, 49.7 GiB: 30 GiB of its experts in system memory) | | |
+| Generation, a 600-token story | 56.2 | 34.1 (`-ncmoe 25`, its best) |
+| Generation after a 3,006-token prompt | 46.0 | 33.0 |
+| A 3,006-token prompt, each engine at its default | 581 | 197 |
+| Prompt on text, batches of 1,024 / llama.cpp's best (micro-batches of 4,096) | 684 | 410 / 961 |
 
-llama.cpp is build b12930 (b13004 for Qwen 4, which older builds do not load), except the load of the first model (b11541). All rows, how they were measured, and the ones at other batch sizes and depths are
+llama.cpp is build b12930 (b13004 for Qwen 4, which older builds do not load; 517de4b from its master branch for Mistral 5 Nano), except the load of the first model (b11541). All rows, how they were measured, and the ones at other batch sizes and depths are
 in [Performance](docs/performance.md).
 
 Two things to know before relying on it:
@@ -61,7 +66,9 @@ Two things to know before relying on it:
 
 - **Models:** Qwen 3.5 / 3.6 / 3.8 (gated delta-net layers and gated attention), Llama-style
   models (`llama`, `qwen2`, `qwen3`), Inkling 2 Mini (a looped mixture of experts), and Qwen 4
-  (Qwen4-35B-A3B: sparse attention, four residual streams, 8 of 256 experts).
+  (Qwen4-35B-A3B: sparse attention, four residual streams, 8 of 256 experts), and Mistral 5
+  Nano (95B, 10 of 512 experts; larger than the card: the experts that do not fit are in system
+  memory, a token's computed there by the CPU, and the ones chosen most often move to the card).
 - **Weights:** fourteen quantised GGUF formats in a native GPU layout (Q3_K to Q8_0, the IQ2,
   IQ3 and IQ4 families, Q4_0, NVFP4); the others as half precision.
 - **Prompts** in batches on the card's matrix instructions, **generation** at the rate the
@@ -80,7 +87,7 @@ Two things to know before relying on it:
 - **Images** for Qwen 4, with its vision tower from the model's mmproj file (`--mmproj`): PNG and
   JPEG in `gfxi run` and in requests to the server, also as a tool's result. A 2,000-token
   picture takes 0.7 s on the card.
-- **Not yet:** chat templates other than ChatML and Inkling's, YaRN context extension,
+- **Not yet:** chat templates other than ChatML, Inkling's and Mistral's, YaRN context extension,
   SentencePiece vocabularies, images for the other models.
 
 The full table is in [What works](docs/status.md).

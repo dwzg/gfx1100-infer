@@ -1,0 +1,34 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+// Mistral 5 Nano's indexer, the keys: a layer norm with bias of each token's key product, into
+// the paged cache of indexer keys at the token's position. Workgroup per token, a lane per
+// dimension (D lanes).
+#include "common.glsl"
+layout(local_size_x_id = 0) in;   // = D
+layout(binding = 0) readonly buffer BCTL { uint pos; } ctl;
+layout(binding = 1) readonly buffer BK { float kraw[]; };   // [token][D]
+layout(binding = 2) readonly buffer BW { float w[]; };
+layout(binding = 3) readonly buffer BB { float bias[]; };
+layout(binding = 4) writeonly buffer BC { float cache[]; }; // [place][D]
+layout(binding = 5) readonly buffer BPT { uint pt[]; };
+layout(push_constant) uniform PC { uint page_shift; float eps; } pc;
+shared float red[32];
+float total(float x) {
+    float t = subgroupAdd(x);
+    if (gl_SubgroupInvocationID == 0u) red[gl_SubgroupID] = t;
+    barrier();
+    float r = 0.0;
+    for (uint i = 0u; i < gl_NumSubgroups; i++) r += red[i];
+    barrier();
+    return r;
+}
+uint place(uint p) { return (pt[p >> pc.page_shift] << pc.page_shift) | (p & ((1u << pc.page_shift) - 1u)); }
+void main() {
+    uint t = gl_WorkGroupID.x, i = gl_LocalInvocationID.x, D = gl_WorkGroupSize.x;
+    float x = kraw[t * D + i];
+    float mean = total(x) / float(D), d = x - mean;
+    float scale = inversesqrt(total(d * d) / float(D) + pc.eps);
+    cache[place(ctl.pos + t) * D + i] = d * scale * w[i] + bias[i];
+}

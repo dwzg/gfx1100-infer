@@ -33,6 +33,7 @@ add_library(gfxcore STATIC
   src/core/model.cpp
   src/core/quant.cpp
   src/core/qwen4.cpp
+  src/core/nemochonk.cpp
   src/core/ref.cpp
   src/core/regex.cpp
   src/core/safetensors.cpp
@@ -58,7 +59,7 @@ foreach(fmt Q4_K Q5_K Q6_K Q8_0 IQ4_XS)
   gfx_shader(matmat6_r2_${fmt_lower} matvec_q.comp FMT_${fmt} BATCH TILEN=6u ROWS=2)
   gfx_shader(matmat7_r2_${fmt_lower} matvec_q.comp FMT_${fmt} BATCH TILEN=7u TODD ROWS=2)
 endforeach()
-foreach(fmt Q4_K Q5_K Q6_K Q3_K IQ4_XS IQ4_NL Q4_0 Q8_0 NVFP4 IQ3_S IQ3_XXS IQ2_S IQ2_XS IQ2_XXS FP16)
+foreach(fmt Q4_K Q5_K Q6_K Q3_K IQ4_XS IQ4_NL Q4_0 Q8_0 NVFP4 MXFP4 IQ3_S IQ3_XXS IQ2_S IQ2_XS IQ2_XXS FP16)
   string(TOLOWER ${fmt} fmt_lower)
   gfx_shader(matvec_${fmt_lower} matvec_q.comp FMT_${fmt})
   gfx_shader(matmat_${fmt_lower} matvec_q.comp FMT_${fmt} BATCH)
@@ -140,6 +141,18 @@ gfx_shader(q4_combine q4_combine.comp)
 gfx_shader(q4_resnorm q4_resnorm.comp)
 gfx_shader(q4_resnorm4 q4_resnorm.comp EL4)
 gfx_shader(q4_route q4_route.comp)
+gfx_shader(nm_read nm_read.comp)
+gfx_shader(nm_layernorm nm_read.comp LAYER)
+gfx_shader(nm_write nm_write.comp)
+gfx_shader(gdp_step gdp_step.comp)
+gfx_shader(gdp_norm gdp_norm.comp)
+gfx_shader(nm_idx_key nm_idx_key.comp)
+gfx_shader(nm_idx_w nm_idx_w.comp)
+gfx_shader(nm_idx_score nm_idx_score.comp)
+gfx_shader(nm_route nm_route.comp)
+gfx_shader(nm_route_pick nm_route_pick.comp)
+gfx_shader(nm_act nm_act.comp)
+gfx_shader(nm_moe_sum nm_moe_sum.comp)
 gfx_shader(q4_route_pick q4_route_pick.comp)
 gfx_shader(q4_route_pick8 q4_route_pick.comp TOP8)
 gfx_shader(q4_ple_gate q4_ple_gate.comp)
@@ -190,6 +203,7 @@ gfx_shader(ink_ctl ink_ctl.comp)
 gfx_shader(ink_conv ink_conv.comp)
 gfx_shader(ink_conv_seq ink_conv_seq.comp)
 gfx_shader(ink_group ink_group.comp)
+gfx_shader(ink_group512 ink_group.comp E512)
 gfx_shader(ink_gather ink_gather.comp)
 gfx_shader(ink_table ink_table.comp)
 gfx_shader(ink_hist ink_hist.comp)
@@ -284,7 +298,7 @@ gfx_shaders_finish()
 
 add_library(gfxgpu STATIC
   src/engine/gpu_model.cpp src/engine/gpu_cache.cpp src/engine/gpu_weights.cpp src/engine/gpu_matmul.cpp
-  src/engine/gpu_program.cpp src/engine/gpu_inkling.cpp src/engine/gpu_qwen4.cpp src/engine/gpu_vision.cpp
+  src/engine/gpu_program.cpp src/engine/gpu_inkling.cpp src/engine/gpu_qwen4.cpp src/engine/gpu_nemochonk.cpp src/engine/cpu_experts.cpp src/engine/gpu_vision.cpp
   src/engine/context.cpp src/engine/pack.cpp
   src/vk/vk.cpp
   src/vk/shaders.cpp)

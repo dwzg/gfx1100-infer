@@ -81,6 +81,11 @@ class Program {
     void split() {
         if (!profile_) next_segment("part");
     }
+    // Ends a submission, as split() does, and runs `fn` on the host before the next one is
+    // submitted: after the work recorded so far has finished if `wait`, otherwise as soon as it
+    // has been submitted (the device works on it meanwhile; what the next submission reads of
+    // host-visible memory `fn` wrote is visible to it).
+    void host_step(std::function<void()> fn, bool wait);
     // Called with the buffers of every step before it is recorded. The engine uses it to emit
     // work it has deferred as soon as a step touches that work's results.
     std::function<void(const std::vector<Binding> &)> before_step;
@@ -105,6 +110,11 @@ class Program {
     bool profile_ = false;
     std::vector<VkCommandBuffer> segs_;
     std::vector<std::string> seg_names_;
+    struct Hook {
+        std::function<void()> fn;
+        bool wait = true;
+    };
+    std::vector<Hook> hooks_;   // per segment (host_step)
     // Timeline: a timestamp before every step, inside the one submission (see Device::set_timeline).
     bool stamps_ = false;
     VkQueryPool stamp_pool_ = VK_NULL_HANDLE;
@@ -137,6 +147,9 @@ class Device {
     // on the card. For data of which a kernel reads little at a time: what is in system memory
     // comes over the bus when it is read.
     Buffer alloc_split(uint64_t size, const std::vector<std::pair<uint64_t, uint64_t>> &host_ranges);
+    // Where the CPU reads byte `offset` of a buffer from alloc_split, if that byte is in one of
+    // its system-memory ranges (mapped on first use); nullptr otherwise.
+    const void *split_host(const Buffer &b, uint64_t offset);
     void upload(const Buffer &dst, const void *data, uint64_t size);
     // The same in two steps, for data that is produced rather than copied: a host-mapped buffer to
     // write `size` bytes to, and their transfer to dst. `sum` is the sum of the words written (the
@@ -155,6 +168,9 @@ class Device {
     // GPU memory this process can still allocate right now, as the driver reports it (it accounts
     // for other programs such as the desktop). Falls back to heap size minus our own use.
     uint64_t vram_free() const;
+    // The same for the system memory the card can map (the GTT on Linux), whose limit is the
+    // kernel's (ttm.pages_limit), not the RAM's.
+    uint64_t host_free() const;
 
     // Compute pipeline for an embedded kernel. `spec` are specialization constants with ids 0, 1, ...
     // `subgroup` (0, 32 or 64) requests a wave size where the driver allows choosing one.
@@ -210,6 +226,8 @@ class Device {
     struct Split {
         VkBuffer buf;
         VkDeviceMemory card, host;
+        std::vector<std::pair<uint64_t, uint64_t>> host_ranges;
+        void *mapped = nullptr;
     };
     std::vector<Split> splits_;
     Buffer staging_, big_staging_;

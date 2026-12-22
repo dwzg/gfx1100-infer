@@ -15,7 +15,7 @@ import gguf
 from gguf import GGMLQuantizationType as QT
 
 COLS = 5120
-TYPES = [QT.Q4_0, QT.Q8_0, QT.Q3_K, QT.Q4_K, QT.Q5_K, QT.Q6_K, QT.IQ2_XXS, QT.IQ2_XS, QT.IQ2_S, QT.IQ3_XXS, QT.IQ3_S, QT.IQ4_NL, QT.IQ4_XS]
+TYPES = [QT.Q4_0, QT.Q8_0, QT.Q3_K, QT.Q4_K, QT.Q5_K, QT.Q6_K, QT.IQ2_XXS, QT.IQ2_XS, QT.IQ2_S, QT.IQ3_XXS, QT.IQ3_S, QT.IQ4_NL, QT.IQ4_XS, QT.MXFP4]
 
 def main():
     out_dir, rows = sys.argv[1], int(sys.argv[2]) if len(sys.argv) > 2 else 64

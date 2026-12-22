@@ -1,0 +1,30 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_clustered : require
+// Mistral 5 Nano's Gated DeltaProduct, the read-out's gate and norm: o * silu(z), RMS-normalised
+// per head of 64 values and times the norm's weights, with its 16-element block sums (the order
+// is the reverse of dn_norm.comp's: the gate before the norm). Workgroup: head, token.
+#include "common.glsl"
+layout(local_size_x = 64) in;
+layout(binding = 0) readonly buffer BO { float o[]; };     // [token][head][64]
+layout(binding = 1) readonly buffer BZ { float z[]; };     // [token][head * 64]
+layout(binding = 2) readonly buffer BW { float g[]; };     // [head * 64]
+layout(binding = 3) writeonly buffer BV { float v[]; };
+layout(binding = 4) writeonly buffer BS { float s[]; };
+layout(push_constant) uniform PC { uint heads; float eps; } pc;
+shared float red[2];
+void main() {
+    uint hh = gl_WorkGroupID.x, t = gl_WorkGroupID.y, j = gl_LocalInvocationID.x, e = (t * pc.heads + hh) * 64u + j;
+    float x = o[e] * silu(z[e]);
+    float ss = subgroupAdd(x * x);
+    if (gl_SubgroupInvocationID == 0u) red[gl_SubgroupID] = ss;
+    barrier();
+    float tot = 0.0;
+    for (uint i = 0u; i < gl_NumSubgroups; i++) tot += red[i];
+    float y = x * inversesqrt(tot / 64.0 + pc.eps) * g[hh * 64u + j];
+    v[e] = y;
+    float bs = subgroupClusteredAdd(y, 16u);
+    if ((j & 15u) == 0u) s[e >> 4] = bs;
+}

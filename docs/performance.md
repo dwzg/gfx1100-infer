@@ -143,6 +143,26 @@ What to know about these numbers:
   which was as much again, keeps a bit per candidate and no longer shows
   ([item 38](lab-notes.md#item-38)).
 
+## Mistral 5 Nano
+
+`NemoChonk-Nano-95B-A7B-Preview-UD-Q4_K_XL` (49.7 GiB; 47.25 GiB of MXFP4 experts, of which
+about 30 GiB are in system memory), card at stock, Ryzen 9 5950X with DDR4-3600 in two
+channels, PCIe 4.0 x16, 2026-12-20. llama.cpp is 517de4b from its master branch (Vulkan,
+flash attention, `-ngl 99`); `-ncmoe 25` was its best of 17 to 28 for both prompt and
+generation ([item 39](lab-notes.md#item-39)).
+
+| | gfxi | llama.cpp, Vulkan (517de4b) |
+|---|---|---|
+| Generation, a 600-token story (`gfxi run`, temperature 0) | 56.2 tok/s (33.5 with the experts left where loading put them, `GFX_NM_NO_MOVE=1`) | 34.1 (35.3 in `llama-bench`, 64 tokens) |
+| A 3,006-token prompt, then 400 tokens | 5.17 s, then 46.0 tok/s | 15.2 s (its default micro-batch of 512), then 33.0 |
+| Prompt on text, 4,096 tokens, batches of 512 / 1,024 | 440 / 684 (without the matrix instructions 357 / 484, and 256 in batches of 256) | 249 / 410 |
+| Prompt, llama.cpp's micro-batches of 2,048 / 4,096 | do not fit (the experts' share of the memory the card can map) | 646 / 961 |
+
+Prompts are bound by the bus: a batch reads every expert in system memory once (1,356 ms of
+a batch of 1,024). The server's default context is 24,576 tokens at batches of 256 on this
+machine: the memory the card can map (the kernel's GTT limit, half the RAM) holds the
+experts with room for little else.
+
 ## Where the limits are
 
 Generation cannot be much faster on this card with any engine: every token reads all 16.5 GB of

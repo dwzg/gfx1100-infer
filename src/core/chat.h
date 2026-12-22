@@ -9,9 +9,10 @@ class GGUF;
 class Json;
 
 struct ChatFormat {
-    bool supported = false;   // only ChatML-style templates (<|im_start|>role ... <|im_end|>) so far
+    bool supported = false;   // ChatML-style templates (<|im_start|>role ... <|im_end|>) and Mistral's
     bool think_tag = false;   // the template opens the reply with <think> (reasoning models)
     bool effort = false;      // Qwen 4: a first system turn sets the reasoning effort; <think> without newlines
+    bool mistral = false;     // Mistral ([INST] turns, model settings with the effort; the reply opens [THINK] itself)
     std::string name;
 
     // What opens a conversation: the reasoning effort, if the format has one, then the system

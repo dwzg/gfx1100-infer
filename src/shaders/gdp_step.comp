@@ -1,0 +1,67 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_clustered : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+// Mistral 5 Nano's Gated DeltaProduct (NemoRef::delta_product): per token and head, R delta-rule
+// updates in turn, each with its own key, value and beta, the decay before the first, and the
+// read-out with the query after the last:
+//   T[i][j] <- decay_r * T[i][j] + delta_j * k_r[i],   delta_j = (v_r[j] - sum_i decay_r*T[i][j]*k_r[i]) * beta_r
+//   out[j]   = sum_i T[i][j] * q[i] / sqrt(K)          (decay_0 from the gate, the others 1)
+// The scheme of dn_step.comp: the state in registers for the whole batch, two lanes per (head,
+// value column j) with half of the column's 128 keys each, and an update's correction applied
+// at the start of the next one. Values are 64 per head: two workgroups of 32 columns per head.
+#include "common.glsl"
+layout(local_size_x = 64) in;
+layout(binding = 0) readonly buffer BQKV { vec4 qkv[]; };    // [token]: q [head][K], k [step][head][K], v [step][head][V]
+layout(binding = 1) readonly buffer BAL { float alpha[]; };  // [token][head]
+layout(binding = 2) readonly buffer BBE { float beta[]; };   // [token][step][head]
+layout(binding = 3) readonly buffer BDT { float dt[]; };
+layout(binding = 4) readonly buffer BA { float a[]; };
+layout(binding = 5) buffer BS { float st[]; };               // [head][i][j]
+layout(binding = 6) writeonly buffer BO { float o[]; };      // [token][head][j]
+layout(push_constant) uniform PC { uint heads; uint n_tokens; uint c_total; uint steps; } pc;
+#define K 128u
+#define V 64u
+#define H 64u
+#define I4(M, i) M(i) M(i + 1) M(i + 2) M(i + 3)
+#define I16(M, i) I4(M, i) I4(M, i + 4) I4(M, i + 8) I4(M, i + 12)
+#define I64(M) I16(M, 0) I16(M, 16) I16(M, 32) I16(M, 48)
+void main() {
+    uint hh = gl_WorkGroupID.x >> 1, j = (gl_WorkGroupID.x & 1u) * 32u + (gl_LocalInvocationID.x >> 1), i0 = (gl_LocalInvocationID.x & 1u) * H;
+    uint HK = pc.heads * K, sb = hh * K * V + i0 * V + j;
+    float m[64];
+#define LOAD(i) m[i] = st[sb + uint(i) * V];
+    I64(LOAD)
+    float dprev = 0.0;
+    uint pkb = (HK + hh * K + i0) >> 2;   // the previous update's key (dprev is 0 before the first)
+    float scale = inversesqrt(float(K));
+    for (uint tk = 0u; tk < pc.n_tokens; tk++) {
+        uint tb = tk * pc.c_total, qb = (tb + hh * K + i0) >> 2;
+        float decay0 = exp(softplus(alpha[tk * pc.heads + hh] + dt[hh]) * a[hh]);
+        for (uint r = 0u; r < pc.steps; r++) {
+            uint kb = (tb + HK + (r * pc.heads + hh) * K + i0) >> 2;
+            uint vi = tb + HK * (1u + pc.steps) + (r * pc.heads + hh) * V + j;
+            float decay = r == 0u ? decay0 : 1.0;
+            float b = sigmoid(beta[(tk * pc.steps + r) * pc.heads + hh]);
+            bool last = r + 1u == pc.steps;
+            float ak = 0.0, aq = 0.0, kq = 0.0;
+#define S1(i, ki, qi, pi) { float t = (m[i] + dprev * (pi)) * decay; m[i] = t; ak += t * (ki); aq += t * (qi); kq += (ki) * (qi); }
+#define S4(i, k, q, p) S1(i, k.x, q.x, p.x) S1(i + 1, k.y, q.y, p.y) S1(i + 2, k.z, q.z, p.z) S1(i + 3, k.w, q.w, p.w)
+#define B16(i) { uint w = uint(i) >> 2; \
+            vec4 k0 = qkv[kb + w], k1 = qkv[kb + w + 1u], k2 = qkv[kb + w + 2u], k3 = qkv[kb + w + 3u]; \
+            vec4 q0 = last ? qkv[qb + w] : vec4(0.0), q1 = last ? qkv[qb + w + 1u] : vec4(0.0), q2 = last ? qkv[qb + w + 2u] : vec4(0.0), q3 = last ? qkv[qb + w + 3u] : vec4(0.0); \
+            vec4 p0 = qkv[pkb + w], p1 = qkv[pkb + w + 1u], p2 = qkv[pkb + w + 2u], p3 = qkv[pkb + w + 3u]; \
+            S4(i, k0, q0, p0) S4(i + 4, k1, q1, p1) S4(i + 8, k2, q2, p2) S4(i + 12, k3, q3, p3) }
+            B16(0) B16(16) B16(32) B16(48)
+            ak = subgroupClusteredAdd(ak, 2u); aq = subgroupClusteredAdd(aq, 2u); kq = subgroupClusteredAdd(kq, 2u);
+            float delta = (qkv[vi >> 2][vi & 3u] - ak) * b;
+            if (last && i0 == 0u) o[(tk * pc.heads + hh) * V + j] = (aq + delta * kq) * scale;
+            dprev = delta; pkb = kb;
+        }
+    }
+#define CORRECT(i) m[i] += dprev * qkv[pkb + (uint(i) >> 2)][uint(i) & 3u];
+    I64(CORRECT)
+#define STORE(i) st[sb + uint(i) * V] = m[i];
+    I64(STORE)
+}

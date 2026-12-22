@@ -19,6 +19,7 @@
 #include "core/chat.h"
 #include "core/gguf.h"
 #include "core/inkling.h"
+#include "core/nemochonk.h"
 #include "core/qwen4.h"
 #include "core/lookup.h"
 #include "core/model.h"
@@ -118,11 +119,15 @@ int cmd_run(int argc, char **argv) {
     if ((!save_path.empty() || !load_path.empty()) && device == "cpu") throw std::runtime_error("saved contexts need the GPU path");
     GGUF g;
     g.open(argv[0]);
-    const bool inkling = is_inkling(g), qwen4 = is_qwen4(g);
+    const bool inkling = is_inkling(g), qwen4 = is_qwen4(g), nemo = is_nemochonk(g);
     ModelDesc desc;
     InklingDesc idesc;
     Qwen4Desc qdesc;
-    if (inkling) {
+    NemoDesc ndesc;
+    if (nemo) {
+        ndesc = describe_nemochonk(g);
+        desc.name = ndesc.name;
+    } else if (inkling) {
         idesc = describe_inkling(g);
         desc.name = idesc.name;
     } else if (qwen4) {
@@ -171,9 +176,17 @@ int cmd_run(int argc, char **argv) {
     std::unique_ptr<RefModel> ref;
     std::unique_ptr<InklingRef> iref;
     std::unique_ptr<Qwen4Ref> qref;
+    std::unique_ptr<NemoRef> nref;
     std::unique_ptr<GpuModel> gpu;
     std::function<const std::vector<float> &(const int32_t *, int)> eval;
-    if (qwen4 && device == "cpu") {
+    if (nemo && device == "cpu") {
+        fprintf(stderr,
+                "[reference CPU path] %s: %d blocks (%d attention, %d with experts), %d residual streams, %d of %d experts per token, %d prompt tokens\n",
+                ndesc.name.c_str(), ndesc.n_layer, ndesc.n_attn_layers(), ndesc.n_moe_layers(), ndesc.n_stream, ndesc.n_expert_used, ndesc.n_expert,
+                (int)ids.size());
+        nref = std::make_unique<NemoRef>(g, ndesc, n_ctx, threads);
+        eval = [&](const int32_t *t, int n) -> const std::vector<float> & { return nref->eval(t, n); };
+    } else if (qwen4 && device == "cpu") {
         fprintf(stderr, "[reference CPU path] %s: %d layers (%d attention), %d residual streams, %d of %d experts per token, %d prompt tokens\n",
                 qdesc.name.c_str(), qdesc.n_layer, qdesc.n_attn_layers(), qdesc.n_stream, qdesc.n_expert_used, qdesc.n_expert, (int)ids.size());
         qref = std::make_unique<Qwen4Ref>(g, qdesc, n_ctx, threads);
@@ -196,6 +209,7 @@ int cmd_run(int argc, char **argv) {
         if (vis) gpu->set_media(vis->store.get());
         if (mtp == GpuModel::k_mtp_on && !gpu->has_draft()) fprintf(stderr, "[--mtp: this model has no multi-token-prediction block]\n");
         if (!gpu->draft_note().empty()) fprintf(stderr, "[%s]\n", gpu->draft_note().c_str());
+        if (!gpu->nm_note().empty()) fprintf(stderr, "[%s]\n", gpu->nm_note().c_str());
         if (gpu->card_ctx() < gpu->n_ctx())
             fprintf(stderr, "[of the context, the caches of %d tokens are on the card (the newest) and of %d in system memory: slower the deeper]\n",
                     gpu->card_ctx(), gpu->n_ctx() - gpu->card_ctx());
@@ -452,7 +466,9 @@ int cmd_chat(int argc, char **argv) {
         std::string pending;
         int n_gen = 0;
         auto t1 = std::chrono::steady_clock::now();
-        // Inkling's reply is a series of typed messages; show their text, with the reasoning marked.
+        // Inkling's reply is a series of typed messages, Mistral's marks its reasoning with control
+        // tokens; show their text, with the reasoning marked.
+        const bool parsed = inkling || cf.mistral;
         ReplyParser parser(tmpl, Json::array(), false);
         std::vector<ReplyEvent> events;
         auto show = [&] {
@@ -469,7 +485,7 @@ int cmd_chat(int argc, char **argv) {
         while (n_gen < n_reply && gpu.n_past() + 1 < gpu.n_ctx()) {
             int32_t t = sampler.sample(logits);
             if (tok.is_eog(t)) break;
-            if (inkling) {
+            if (parsed) {
                 parser.feed(tok.piece(t), events);
                 show();
             } else {
@@ -482,7 +498,7 @@ int cmd_chat(int argc, char **argv) {
             logits = gpu.eval_view(&t, 1);
             n_gen++;
         }
-        if (inkling) {
+        if (parsed) {
             parser.finish(true, events);
             show();
         } else {

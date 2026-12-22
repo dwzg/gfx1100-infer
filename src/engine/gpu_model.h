@@ -12,6 +12,7 @@
 #include "core/env.h"
 #include "core/inkling.h"
 #include "core/model.h"
+#include "core/nemochonk.h"
 #include "core/qwen4.h"
 #include "core/sampler.h"
 #include "core/vision.h"
@@ -40,6 +41,23 @@ class GpuModel {
     GpuModel(Device &dev, const GGUF &g, const Qwen4Desc &desc, int n_ctx, bool kv8 = false, uint64_t reserve_bytes = 256ull << 20, int batch = k_default_batch,
              bool allow_wmma = true, int mtp = k_mtp_off);
     static uint64_t bytes_per_token(const Qwen4Desc &d, bool kv8);
+    // Mistral 5 Nano (gpu_nemochonk.cpp): its experts in system memory as far as the card has no
+    // room for them; a context that would fill the card is k_nm_ctx tokens instead, or as much as
+    // fits beside all the experts if that is more ...
+    GpuModel(Device &dev, const GGUF &g, const NemoDesc &desc, int n_ctx, bool kv8 = false, uint64_t reserve_bytes = 256ull << 20, int batch = k_default_batch,
+             bool allow_wmma = true);
+    static constexpr int k_nm_ctx = 32768;
+    // ... unless the experts the card has no room for then do not fit in the system memory it can
+    // map, with k_nm_host_slack of that left for the rest: then smaller batches first, down to
+    // k_nm_batch_min tokens, and then less context, down to k_nm_ctx_min.
+    static constexpr int k_nm_ctx_min = 8192, k_nm_batch_min = 256;
+    static constexpr uint64_t k_nm_host_slack = 512ull << 20;
+    // Mistral 5 Nano's experts moved to the card at most after a prompt, every k_nm_move_every
+    // single tokens (a story of 600 tokens, every 8 to 64 of them and 16 to 128 moves: 56 to 60
+    // tok/s, without moves 34), and the experts on their way at a time (nm_rebalance).
+    static constexpr int k_nm_moves_batch = 512, k_nm_moves_single = 32, k_nm_move_every = 16, k_nm_move_tmp = 4;
+    // Where its experts went, as a line for the user; empty when they are all on the card.
+    std::string nm_note() const;
     // The experts the last token used, per cache slot (Inkling; for tests).
     std::vector<std::vector<int>> last_experts();
     // Inkling and Qwen 4, for tests: keep the experts every token of a batch is given in every
@@ -155,6 +173,7 @@ class GpuModel {
     // (the block is 0.55 GiB and one more cache; it makes generation a third faster).
     enum { k_mtp_off = 0, k_mtp_on = 1, k_mtp_auto = 2 };
     static constexpr int k_mtp_min_ctx = 40960;
+    static constexpr uint64_t k_offload_margin = 512ull << 20;   // left free on the card when experts go to system memory
     // What k_mtp_auto decided, as a line for the user; empty when it was not asked or the file has no block.
     std::string draft_note() const;
     // Qwen 4: the bytes of the weights on the card, the trunk's or (block) what the prediction block adds.
@@ -179,7 +198,8 @@ class GpuModel {
     std::vector<int32_t> saved_tokens(const std::string &path) const;
     const std::vector<float> &logits();
 
-    uint64_t weight_bytes() const { return weight_bytes_; }
+    uint64_t weight_bytes() const { return weight_bytes_; }   // on the card
+    uint64_t expert_host_bytes() const { return exp_host_done_; }   // experts in system memory (see alloc_experts)
     uint64_t state_bytes() const { return state_bytes_; }
     size_t dispatches_per_token() const;
     size_t barriers_per_token() const;
@@ -194,6 +214,9 @@ class GpuModel {
     // 1,024 and 3,829 at 2,048 (UD-Q4_K_S; the 2-bit file, with half the weights on the card, does 4,416 at 2,048). The working buffers grow
     // with the batch: on 24 GB the 4-bit file has room for 98,000 tokens of context at 256, 90,000 at 512, 76,000 at 1,024 and 47,000 at 2,048.
     static constexpr int k_default_batch_q4 = 512;
+    // For Mistral 5 Nano: most of its experts are in system memory, and a batch reads each of them
+    // over the bus once a layer, however many of its tokens chose it (measured below).
+    static constexpr int k_default_batch_nm = 1024;
     static constexpr uint32_t k_hpad = 64;   // unused elements after each token's row of half-precision activations (H_PAD in common.glsl)
     static constexpr uint32_t k_wmma_group = 128;   // tokens per workgroup of the matrix-instruction kernels (16 * NTT in matvec_q.comp)
 
@@ -310,6 +333,8 @@ class GpuModel {
     std::shared_ptr<Ink> ink_;
     struct Q4;   // everything specific to Qwen 4 models (gpu_qwen4.cpp)
     std::shared_ptr<Q4> q4_;
+    struct Nm;   // everything specific to Mistral 5 Nano (gpu_nemochonk.cpp)
+    std::shared_ptr<Nm> nm_;
     struct Q4Mix;
     bool dn_sigmoid_ = false;   // the delta-net read-out's gate is a sigmoid (Qwen 4), not SiLU
     Buffer mask_sel_;   // the sparse attention's choice of blocks, per query (q4_idx_select.comp)
@@ -353,6 +378,15 @@ class GpuModel {
     void record_output(Pass &pass, bool no_logits);
     void record_inkling(Program &p, uint32_t N, bool all_logits, uint32_t attn_subs);
     void record_qwen4(Program &p, uint32_t N, bool all_logits, uint32_t attn_subs, bool no_logits, bool dense, bool wide, int far);
+    void record_nemo(Program &p, uint32_t N, bool all_logits, uint32_t attn_subs, bool no_logits, bool dense, int far);
+    void nm_layer(Pass &pass, int il);
+    void nm_trace_experts(bool on);
+    void nm_cpu_setup();
+    void nm_after_pass(int n);
+    void nm_rebalance(int budget);
+    std::vector<std::vector<int>> nm_experts_of(int token);
+    bool nm_dense(uint32_t pos0, int n) const;   // whether no query of a Mistral 5 Nano batch sees more positions than the indexer's budget
+    int nm_far(uint32_t pos0, int n) const;   // as q4_far, for its positions
     // One layer of a Qwen 4 pass on the streams `res` (il = n_layer: the prediction block's).
     void q4_layer(Pass &pass, int il, const Buffer &res, bool &normed, const Q4Mix *after);
     void run_draft(int32_t next, int which);
@@ -486,6 +520,16 @@ class GpuModel {
     std::vector<float> logits_;
     uint64_t weight_bytes_ = 0, state_bytes_ = 0;
     uint64_t cache_bytes_ = 0;   // the paged caches, all layers
+    // Experts in system memory, for a model whose weights do not fit on the card. Every layer's
+    // expert buffer keeps its first experts on the card and the rest in system memory (one buffer,
+    // sparse binding), in proportion to its size, so that the kernels stay as they are and read
+    // what is in system memory over the bus when a token picks such an expert.
+    uint64_t exp_total_ = 0, exp_seen_ = 0;   // bytes of all expert buffers, and of those allocated so far
+    uint64_t exp_host_total_ = 0, exp_host_done_ = 0;   // of them to put, and put, in system memory
+    // Sets exp_host_total_ before the experts are loaded: `experts` is their size, `other` what
+    // else must be on the card (the rest of the weights, the context, the reserve).
+    void plan_expert_offload(uint64_t experts, uint64_t other);
+    Buffer alloc_experts(uint64_t bytes);
 };
 
 }   // namespace gfx

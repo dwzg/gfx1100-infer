@@ -29,7 +29,7 @@ if "$PY" -c "import tokenizers" 2>/dev/null; then
 else echo "--- skipping tokenizer test (python package tokenizers not installed)"; fi
 
 # 3. Quantised matvec kernels on raw weight samples.
-for spec in 23:5120 20:5120 11:5120 21:5120 18:5120 22:5120 17:5120 16:5120 40:2304; do
+for spec in 23:5120 20:5120 11:5120 21:5120 18:5120 22:5120 17:5120 16:5120 40:2304 39:5120; do
   t=${spec%%:*}; n=${spec##*:}
   [ -f "$MODELS/samples/q_$t.bin" ] && run "$GFXI" test-matvec "$t" "$MODELS/samples/q_$t.bin" "$n"
 done

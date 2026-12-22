@@ -6,6 +6,7 @@ multi-byte characters get split everywhere) and must always produce the same blo
 events that adds up to those blocks, and - parsed and written back - the text it started as.
 
     tests/test_reply.py <gfxi> <model with <function=...> tool calls> [<model with JSON tool calls> [<Inkling model>]] [--qwen4 <Qwen 4 model>]
+                        [--mistral <Mistral 5 Nano model>]
 """
 import json, os, subprocess, sys, tempfile
 
@@ -69,6 +70,19 @@ QWEN4 = [
      '<think></think>{}'),
 ]
 
+# Mistral 5 Nano: [THINK]reasoning[/THINK]text[TOOL_CALLS]name[ARGS]{json}..., control tokens all.
+M_CALL = '[TOOL_CALLS]Read[ARGS]{"file_path": "/src/main.cpp", "limit": 40}'
+MISTRAL = [
+    ('reasoning, text, call', '[THINK]Let me think.[/THINK]I will read it.' + M_CALL, [],
+     [('thinking', 'Let me think.'), ('text', 'I will read it.'), ('tool_use', ('Read', {'file_path': '/src/main.cpp', 'limit': 40}))], '{}</s>'),
+    ('answer only', 'Plain answer — with “quotes” and 你好.', [], [('text', 'Plain answer — with “quotes” and 你好.')], '{}</s>'),
+    ('two calls, nested JSON with brackets in strings', 'Fixing.' + M_CALL + '[TOOL_CALLS]Edit[ARGS]{"file_path": "/a b.c", "edits": [{"old": "x}", "new": "{y"}], "replace_all": true}', [],
+     [('text', 'Fixing.'), ('tool_use', ('Read', {'file_path': '/src/main.cpp', 'limit': 40})),
+      ('tool_use', ('Edit', {'file_path': '/a b.c', 'edits': [{'old': 'x}', 'new': '{y'}], 'replace_all': True}))], '{}</s>'),
+    ('reasoning never closed', '[THINK]Still thinking', [], [('thinking', 'Still thinking')], False),
+    ('cut off inside a call', 'Go.[TOOL_CALLS]Read[ARGS]{"file_pa', ['--cut'], [('text', 'Go.'), ('tool_use', ('Read', {}))], False),
+]
+
 
 def run(gfxi, model, req, text, flags, chunk):
     with tempfile.NamedTemporaryFile('w', suffix='.json', delete=False) as f: json.dump(req, f)
@@ -124,6 +138,11 @@ def main():
         k = args.index('--qwen4')
         qwen4 = args[k + 1]
         del args[k:k + 2]
+    mistral = None
+    if '--mistral' in args:
+        k = args.index('--mistral')
+        mistral = args[k + 1]
+        del args[k:k + 2]
     gfxi = args[0]
     failed = total = 0
     if len(args) > 1:
@@ -134,6 +153,8 @@ def main():
         f, t = check(gfxi, args[3], INKLING, '<|message_model|><|content_text|>'); failed += f; total += t
     if qwen4:
         f, t = check(gfxi, qwen4, QWEN4); failed += f; total += t
+    if mistral:
+        f, t = check(gfxi, mistral, MISTRAL); failed += f; total += t
     print(f'{total - failed}/{total} reply cases passed')
     sys.exit(1 if failed else 0)
 

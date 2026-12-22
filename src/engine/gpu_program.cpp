@@ -24,9 +24,10 @@ Program &GpuModel::program(int n_tokens, bool all_logits, uint32_t attn_subs, bo
     auto &slot = programs_[n_tokens + (wide ? k_wide : 0) + far * k_far + (dense ? k_dense : 0) + (all_logits ? k_all_logits : 0) +
                            (no_logits ? k_no_logits : 0) + (top_active() && !no_logits ? k_top : 0) + (int64_t)attn_subs * k_attn_subs];
     if (slot) return *slot;
-    if (ink_ || q4_) {
+    if (ink_ || q4_ || nm_) {
         slot = std::make_unique<Program>(dev_);
         if (ink_) record_inkling(*slot, (uint32_t)n_tokens, all_logits, attn_subs);
+        else if (nm_) record_nemo(*slot, (uint32_t)n_tokens, all_logits, attn_subs, no_logits, dense, far);
         else record_qwen4(*slot, (uint32_t)n_tokens, all_logits, attn_subs, no_logits, dense, wide, far);
         slot->finish();
         return *slot;

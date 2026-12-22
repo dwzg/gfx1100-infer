@@ -374,7 +374,7 @@ int cmd_bench(int argc, char **argv) {
     printf("  %-7s | %11s %11s | %11s %11s %11s\n", "format", "1 tok 34816", "1 tok 5120", "32 tok, t=4", "32 tok, t=2", "128 tok, mat");
     printf("  %-7s | %11s %11s | %11s %11s %11s\n", "", "x5120", "x17408", "5120x17408", "5120x17408", "5120x17408");
     for (uint32_t type : {(uint32_t)T_Q4_K, (uint32_t)T_Q5_K, (uint32_t)T_Q6_K, (uint32_t)T_IQ4_XS, (uint32_t)T_Q8_0, (uint32_t)T_Q3_K, (uint32_t)T_IQ4_NL,
-                          (uint32_t)T_NVFP4}) {
+                          (uint32_t)T_NVFP4, (uint32_t)T_MXFP4}) {
         const PackFormat *pf = pack_format(type);
         std::string base = pf->kernel + 6;
         auto one = [&](Shape sh, uint32_t segs = 1) {

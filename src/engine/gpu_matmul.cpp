@@ -81,7 +81,7 @@ void GpuModel::dispatch_batched(Program &p, const Matrix &m, size_t c, uint32_t 
     // The columns are split as for a single token: a few tokens over a matrix with few
     // rows are otherwise a few dozen waves (60 ms for a batch of 2 to 8 tokens of a 27B
     // model, three times a single token).
-    const bool lut = m.fmt->type == T_IQ4_XS || m.fmt->type == T_IQ4_NL || m.fmt->type == T_NVFP4;
+    const bool lut = m.fmt->type == T_IQ4_XS || m.fmt->type == T_IQ4_NL || m.fmt->type == T_NVFP4 || m.fmt->type == T_MXFP4;
     // With 8 or 16 tokens per workgroup a wave computes longer between its loads, and it takes
     // more of them to keep the memory busy: 8 tokens of a 27B model in 38.1 ms from 320 waves,
     // 32.8 from 1,280 (and no less from 2,560); 11 tokens in 63.8 and 49.1.
@@ -140,7 +140,7 @@ void GpuModel::matmul(Program &p, const Matrix &m, const Vec &x, const Buffer &y
     uint32_t segs = 1, seg_sb = 0;
     Buffer part;
     if (seg_ && !batched && m.fmt && m.chunks.size() == 1) {
-        const bool lut = m.fmt->type == T_IQ4_XS || m.fmt->type == T_IQ4_NL || m.fmt->type == T_NVFP4;
+        const bool lut = m.fmt->type == T_IQ4_XS || m.fmt->type == T_IQ4_NL || m.fmt->type == T_NVFP4 || m.fmt->type == T_MXFP4;
         const bool q8 = m.fmt->type == T_Q8_0;
         uint32_t target = lut ? 1024 : q8 ? seg_target_q8_ : 320;
         if (const char *e = env(Env::SEG_TARGET)) target = (uint32_t)atoi(e) * (lut ? 3 : 1);
