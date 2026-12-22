@@ -78,8 +78,9 @@ double rational(const std::string &s) {
 VideoInfo probe_video(const std::string &path) {
     std::vector<std::string> args = {"ffprobe", "-v", "error"};
     args.insert(args.end(), k_input.begin(), k_input.end());
-    for (const char *a : {"-select_streams", "v:0", "-show_entries", "stream=width,height,sample_aspect_ratio,r_frame_rate,nb_frames,duration:stream_side_data=rotation:format=duration",
-                          "-of", "default=noprint_wrappers=1"})
+    for (const char *a : {"-select_streams", "v:0", "-show_entries",
+                          "stream=width,height,sample_aspect_ratio,r_frame_rate,nb_frames,duration:stream_side_data=rotation:format=duration", "-of",
+                          "default=noprint_wrappers=1"})
         args.push_back(a);
     args.push_back("file:" + path);
     std::map<std::string, std::string> v;
@@ -90,7 +91,8 @@ VideoInfo probe_video(const std::string &path) {
             std::string s = line;
             while (!s.empty() && (s.back() == '\n' || s.back() == '\r')) s.pop_back();
             const size_t eq = s.find('=');
-            if (eq != std::string::npos && s.substr(eq + 1) != "N/A") v.emplace(s.substr(0, eq), s.substr(eq + 1));   // the first of two durations: the stream's
+            if (eq != std::string::npos && s.substr(eq + 1) != "N/A")
+                v.emplace(s.substr(0, eq), s.substr(eq + 1));   // the first of two durations: the stream's
         }
     }
     VideoInfo o;
@@ -136,8 +138,9 @@ int read_video(const std::string &path, const VideoInfo &v, const std::vector<in
         vf += ",format=rgb24,scale=" + std::to_string(v.w) + ":" + std::to_string(v.h) + ":flags=bicubic+accurate_rnd+full_chroma_int:param0=0:param1=0.5";
     std::vector<std::string> args = {"ffmpeg", "-nostdin", "-v", "error"};
     args.insert(args.end(), k_input.begin(), k_input.end());
-    for (const std::string &a : {std::string("-i"), "file:" + path, std::string("-map"), std::string("0:v:0"), std::string("-vf"), vf, std::string("-fps_mode"),
-                                 std::string("passthrough"), std::string("-f"), std::string("rawvideo"), std::string("-pix_fmt"), std::string("rgb24"), std::string("pipe:1")})
+    for (const std::string &a :
+         {std::string("-i"), "file:" + path, std::string("-map"), std::string("0:v:0"), std::string("-vf"), vf, std::string("-fps_mode"),
+          std::string("passthrough"), std::string("-f"), std::string("rawvideo"), std::string("-pix_fmt"), std::string("rgb24"), std::string("pipe:1")})
         args.push_back(a);
     Child c(args);
     Image img;
@@ -169,7 +172,8 @@ std::vector<int32_t> video_tokens(const std::string &path, const Tokenizer &tok,
         char t[48];
         snprintf(t, sizeof t, "Time: %.1fs", at[i] / v.fps);
         if (i > 0) ids.push_back(sep);
-        const std::vector<int32_t> time = tok.encode(t, false, false), media = store.tokens(store.add_pair(a, b, (size_t)i / 2 < slots.size() ? slots[i / 2] : -1));
+        const std::vector<int32_t> time = tok.encode(t, false, false),
+                                   media = store.tokens(store.add_pair(a, b, (size_t)i / 2 < slots.size() ? slots[i / 2] : -1));
         ids.insert(ids.end(), time.begin(), time.end());
         ids.insert(ids.end(), media.begin(), media.end());
     };
