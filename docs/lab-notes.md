@@ -2095,3 +2095,23 @@ everything lost again (26.3 ms). What won keeps two streaming passes: the score 
 softmax of its own 128 positions and writes weights in half precision, relative to their own
 maximum, and the value sum scales the pieces as it adds them up (`attn_weigh1`, `attn_vsum1_s`):
 24.1 ms, and one step less per layer at every depth.
+
+<a id="item-42"></a>
+
+## 42. A vision model that waits in system memory (Muse Glimmer 1.5)
+
+Muse Glimmer's vision model has 1.9 billion weights: 3.8 GB in half precision, the room of about
+300,000 tokens of context. An image needs every weight once, so they do not have to be on the card.
+They stay in pinned system memory as the file has them (Q8_0, 2 GB), and `vis_unpack` reads each
+block over the bus and unpacks it into the one block's room there is on the card, in the same
+submission that computes it. The card keeps 223 MiB for up to 1,024 tokens an image, and the
+largest context goes from 559,104 to 543,744 tokens. A picture of 294 tokens takes 0.21 s, one of
+984 tokens 0.59 s; the first one of a run about 0.3 s more.
+
+**A noisy reference.** The first comparison with llama.cpp was off by 0.34 (relative rms), most
+tokens the same and a few far away. Its CPU path rounds the activations to 8 bits too where the
+weights are Q8_0, and this tower has patches with very large activations. With the same weights
+written out in half precision, llama.cpp differed from its own Q8_0 run by 0.28, and from the
+tower here by 0.10 on the CPU and 0.018 on the card. A disturbance of 1e-4 of the pixels moves the
+result by 0.046, so a final difference of a few hundredths says little here; the blocks have to be
+compared one by one (`gfxi test-vision --trace`).
