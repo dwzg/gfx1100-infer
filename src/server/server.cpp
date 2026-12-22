@@ -10,6 +10,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <cmath>
 #include <atomic>
 #include <chrono>
 #include <cstdarg>
@@ -564,8 +565,9 @@ class Service {
                     }
                 events.clear();
             };
+            const bool muse = tmpl_.family == ChatTemplate::Family::Muse;
             if (!b.prompt.fed_to_parser.empty()) {
-                parser.feed(b.prompt.fed_to_parser, events);
+                parser.feed(muse ? ReplyParser::marked(b.prompt.fed_to_parser) : b.prompt.fed_to_parser, events);
                 deliver();
             }
 
@@ -585,6 +587,14 @@ class Service {
             int n_reasoning = 0;
             bool think_closed = false;
             std::deque<int32_t> forced;
+            // tool_choice "any": the names the reply may start with, as tokens, of which those that
+            // still fit what is written stay.
+            std::vector<std::vector<int32_t>> starts;
+            for (const std::string &r : b.prompt.recipients) {
+                starts.push_back(tok_.encode(r, false, false));
+                for (int32_t t : tok_.encode(b.prompt.recipient_end, false, true)) starts.back().push_back(t);
+            }
+            size_t n_start = 0;
             auto step = [&](const LogitView &logits) -> int32_t {
                 if (cancelled) return -1;
                 if (n_out >= max_tokens) {
@@ -599,6 +609,13 @@ class Service {
                     think_closed = true;
                     token = think_close_ids_[0];
                     forced.assign(think_close_ids_.begin() + 1, think_close_ids_.end());
+                } else if (!starts.empty()) {
+                    token = starts[0][n_start];
+                    float best = -INFINITY;
+                    for (const auto &s : starts)
+                        if (const float v = logit_of(logits, s[n_start]); v > best) best = v, token = s[n_start];
+                    std::erase_if(starts, [&](const auto &s) { return s[n_start] != token; });
+                    if (++n_start == starts[0].size()) starts.clear();
                 } else token = sampler.sample(logits);
                 if (tok_.is_eog(token)) {
                     complete = true;
@@ -606,7 +623,7 @@ class Service {
                 }
                 n_out++;
                 raw.push_back(token);
-                parser.feed(tok_.piece(token), events);
+                parser.feed(muse && tok_.is_control(token) ? ReplyParser::marked(tok_.piece(token)) : tok_.piece(token), events);
                 n_reasoning += parser.reasoning();
                 deliver();
                 if (parser.stopped()) {
@@ -631,7 +648,8 @@ class Service {
             int run_len = 4, n_guesses = 0, n_guessed = 0, n_right = 0, n_drafts = 0, n_drafts_right = 0;
             std::vector<int32_t> followed;
             if (!canned.empty()) {
-                parser.feed((parser.reasoning() ? tmpl_.think_end : std::string()) + tmpl_.text_open + canned, events);
+                const std::string open = (parser.reasoning() ? tmpl_.think_end : std::string()) + tmpl_.text_open;
+                parser.feed((muse ? ReplyParser::marked(open) : open) + canned, events);
                 deliver();
                 complete = true;
                 n_out = (int)tok_.encode(canned, false, false).size();

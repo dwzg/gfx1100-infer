@@ -128,6 +128,17 @@ bool ReplyParser::step_mistral_call(std::vector<ReplyEvent> &out, bool final) {
 
 bool ReplyParser::reasoning() const { return muse_ ? msg_ == Msg::Thinking : state_ == State::Reasoning; }
 
+std::string ReplyParser::marked(std::string_view text) {
+    std::string out;
+    for (size_t i = 0; i < text.size(); i++) {
+        if (text[i] == '<')
+            for (std::string_view m : {"<|start|>", "<|message|>", "<|eom|>", "<|eot|>"})
+                if (starts_with(text.substr(i), m)) out += '\x01';
+        out += text[i];
+    }
+    return out;
+}
+
 void ReplyParser::feed(std::string_view text, std::vector<ReplyEvent> &out) {
     if (stopped_) return;
     buf_ += text;
@@ -475,8 +486,8 @@ bool ReplyParser::muse_call(std::string_view body, std::vector<ReplyEvent> &out)
         if (q == std::string_view::npos) break;
         start_tool(muse_unescape(body.substr(at, q - at)), out);
         std::string json = "{";
-        // One parameter after the other: a value is text as it is and may itself contain any tag
-        // but the one that closes it, so the end of the call is only looked for between them.
+        // One parameter after the other: a value is text as it is and may itself contain any tag,
+        // so the end of the call is only looked for between them.
         for (at = q + 2;;) {
             at = std::min(body.find_first_not_of(k_ws, at), body.size());
             if (!starts_with(body.substr(at), k_par)) break;
@@ -484,7 +495,16 @@ bool ReplyParser::muse_call(std::string_view body, std::vector<ReplyEvent> &out)
             const size_t pq = body.find("\">", at);
             if (pq == std::string_view::npos) break;
             arg_name_ = muse_unescape(body.substr(at, pq - at));
-            const size_t end = body.find(k_par_end, pq + 2);   // without one the turn ended inside the value: what is there
+            // The value may contain the closing tag itself: it ends at the first one that another
+            // parameter or the end of the call follows.
+            size_t end = body.find(k_par_end, pq + 2);
+            for (size_t e = end; e != std::string_view::npos; e = body.find(k_par_end, e + 1)) {
+                const size_t next = body.find_first_not_of(k_ws, e + k_par_end.size());
+                if (next != std::string_view::npos && !starts_with(body.substr(next), k_par) && !starts_with(body.substr(next), "</atem:invoke>")) continue;
+                end = e;
+                break;
+            }
+            // without one the turn ended inside the value: what is there
             Json v = typed_value(arg_name_, body.substr(pq + 2, std::min(end, body.size()) - pq - 2));
             if (n_args_++) json += ",";
             json_quote(json, arg_name_);
@@ -504,7 +524,7 @@ bool ReplyParser::muse_call(std::string_view body, std::vector<ReplyEvent> &out)
 // (the first header's start is in the prompt; <|eot|> ends the turn and is not seen here). "self"
 // is reasoning, "commentary" and "user" are text, anything else is a tool and the message a call.
 void ReplyParser::step_muse(std::vector<ReplyEvent> &out, bool final) {
-    static const std::string_view k_start = "<|start|>", k_msg = "<|message|>", k_eom = "<|eom|>", k_eot = "<|eot|>";
+    static const std::string_view k_start = "\x01<|start|>", k_msg = "\x01<|message|>", k_eom = "\x01<|eom|>", k_eot = "\x01<|eot|>";
     for (;;) {
         if (stopped_) return;
         if (msg_ == Msg::Outside) {

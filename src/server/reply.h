@@ -22,7 +22,10 @@ class ReplyParser {
     // tools: the request's tool definitions (their schemas decide whether an argument written by
     // the model is a string or JSON). in_reasoning: the reply starts inside <think>.
     ReplyParser(const ChatTemplate &t, const Json &tools, bool in_reasoning, std::vector<std::string> stop_sequences = {});
+    // Muse: a message ends at a control token, not at the same characters written as text (a reply
+    // may well quote them), so feed() takes the control tokens as marked() gives them.
     void feed(std::string_view text, std::vector<ReplyEvent> &out);
+    static std::string marked(std::string_view text);   // with a mark before each of Muse's message tokens
     // End of generation. complete: the model ended its turn itself (as opposed to being cut off).
     void finish(bool complete, std::vector<ReplyEvent> &out);
 

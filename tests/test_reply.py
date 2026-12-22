@@ -111,6 +111,9 @@ MUSE = [
     ('a value that contains the tags of a call', ' to=Edit<|message|><atem:function_calls>\n<atem:invoke name="Edit">\n<atem:parameter name="new_string">a</atem:invoke>\n'
      '<atem:parameter name="x">b\n</atem:function_calls></atem:parameter>\n<atem:parameter name="replace_all">false</atem:parameter>\n</atem:invoke>\n</atem:function_calls>', [],
      [('tool_use', ('Edit', {'new_string': 'a</atem:invoke>\n<atem:parameter name="x">b\n</atem:function_calls>', 'replace_all': False}))], False),
+    ('a value that contains its own closing tag', ' to=Edit<|message|><atem:function_calls>\n<atem:invoke name="Edit">\n<atem:parameter name="new_string">["</atem:parameter>"]\n</atem:parameter>\n'
+     '<atem:parameter name="replace_all">true</atem:parameter>\n</atem:invoke>\n</atem:function_calls>', [],
+     [('tool_use', ('Edit', {'new_string': '["</atem:parameter>"]\n', 'replace_all': True}))], False),
     ('cut off inside a header', ' to=self<|message|>Hm.<|eom|><|start|>assistant to=us', ['--cut'], [('thinking', 'Hm.')], False),
 ]
 

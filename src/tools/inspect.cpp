@@ -415,6 +415,7 @@ int cmd_parse_reply(int argc, char **argv) {
     std::string text = read_arg_text((std::string("@") + argv[2]).c_str());
     std::vector<std::string> stops;
     for (const Json &s : req["stop_sequences"].items()) stops.push_back(s.str());
+    if (tmpl.family == ChatTemplate::Family::Muse) text = ReplyParser::marked(text);
     ReplyParser parser(tmpl, req["tools"], reasoning, stops);
     std::vector<ReplyEvent> ev;
     for (size_t i = 0; i < text.size() && !parser.stopped(); i += chunk) parser.feed(std::string_view(text).substr(i, chunk), ev);

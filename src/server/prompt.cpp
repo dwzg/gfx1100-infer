@@ -346,20 +346,13 @@ static std::string inkling_call(const std::string &name, const Json &input) {
     return out + "}}";
 }
 
-// Muse's template breaks "<|" in text it is given (every special token starts so) and the media
-// placeholders; a header has no line breaks; an attribute has its markup characters escaped.
-static std::string muse_esc(std::string_view s) {
-    std::string out;
-    out.reserve(s.size());
-    for (size_t i = 0; i < s.size(); i++) {
-        out += s[i];
-        if (s[i] == '<' && i + 1 < s.size() && s[i + 1] == '|') out += ' ';
-        else if (s[i] == '<' && (s.compare(i + 1, 6, "image>") == 0 || s.compare(i + 1, 6, "video>") == 0)) out += ' ';
-    }
-    return out;
-}
+// Muse's template breaks "<|" and the media placeholders in the text it is given ("< |"), because
+// it makes one string of everything. Here quoted text is tokenised as plain text and cannot become
+// a control token, so it stays as it is: with the space, the model saw and wrote a file's "<|"
+// wrong, and its edits did not match. A header has no line breaks; an attribute has its markup
+// characters escaped.
 static std::string muse_esc_header(std::string_view s) {
-    std::string out = muse_esc(s);
+    std::string out(s);
     for (char &c : out)
         if (c == '\r' || c == '\n') c = ' ';
     return out;
@@ -386,8 +379,8 @@ static void muse_call(MarkedText &m, const std::string &name, const Json &input)
         const Json &v = a.second;
         if (v.is_bool()) m.quote(v.boolean() ? "true" : "false");
         else if (v.is_null()) m.quote("null");
-        else if (v.is_string()) m.quote(muse_esc(v.str()));
-        else m.quote(muse_esc(v.dump(!v.is_number())));
+        else if (v.is_string()) m.quote(v.str());
+        else m.quote(v.dump(!v.is_number()));
         m.markup("</atem:parameter>\n");
     }
     m.markup("</atem:invoke>\n</atem:function_calls>");
@@ -408,12 +401,12 @@ MarkedText render_assistant_body(const ChatTemplate &t, const Json &content, boo
         const bool think = with_reasoning && !p.reasoning.empty();
         if (think) {
             open("self");
-            m.quote(muse_esc(p.reasoning)).markup("<|eom|>");
+            m.quote(p.reasoning).markup("<|eom|>");
         }
         if (!p.calls.empty()) {
             if (!p.text.empty()) {
                 open("commentary");
-                m.quote(muse_esc(p.text)).markup("<|eom|>");
+                m.quote(p.text).markup("<|eom|>");
             }
             for (size_t i = 0; i < p.calls.size(); i++) {
                 open((*p.calls[i])["name"].str());
@@ -422,7 +415,7 @@ MarkedText render_assistant_body(const ChatTemplate &t, const Json &content, boo
             }
         } else if (!p.text.empty() || !think) {
             open("user");
-            m.quote(muse_esc(p.text));
+            m.quote(p.text);
         } else {
             // reasoning alone: that message ends the turn (the template would end it with <|eom|>)
             m.s.resize(m.s.size() - strlen("<|eom|>"));
@@ -900,7 +893,7 @@ static Prompt render_muse(const ChatTemplate &t, const Json &req, const RenderOp
         for (const Json &tool : req["tools"].items())
             if (tool["input_schema"].is_object() && !tool["name"].str().empty() && !tool["defer_loading"].boolean(false)) tools.push_back(&tool);
 
-    std::string sys = muse_esc(request_system(req));
+    std::string sys = request_system(req);
     for (auto [from, to] : {std::pair{"Reasoning effort", "Reasoning strength"},
                             {"Reasoning Effort", "Reasoning Strength"},
                             {"reasoning effort", "reasoning strength"},
@@ -918,9 +911,9 @@ static Prompt render_muse(const ChatTemplate &t, const Json &req, const RenderOp
                 params = schema.dump(true);
                 if (!schema.has("additionalProperties")) params.insert(params.size() - 1, ", \"additionalProperties\": false");
             }
-            defs += "\n{\"name\": " + muse_esc(Json((*tool)["name"].str()).dump(true)) +
-                    ", \"description\": " + muse_esc(Json((*tool)["description"].is_string() ? (*tool)["description"].str() : "").dump(true)) +
-                    ", \"parameters\": " + muse_esc(params) + "}";
+            defs += "\n{\"name\": " + Json((*tool)["name"].str()).dump(true) +
+                    ", \"description\": " + Json((*tool)["description"].is_string() ? (*tool)["description"].str() : "").dump(true) +
+                    ", \"parameters\": " + params + "}";
         }
         defs = std::string(strip(defs + k_muse_tools_tail));
     }
@@ -965,7 +958,7 @@ static Prompt render_muse(const ChatTemplate &t, const Json &req, const RenderOp
                         const std::string name = name_of(b["tool_use_id"].str());
                         MarkedText r;
                         r.markup("<|start|>tool ").quote(muse_esc_header(name)).markup("<|message|><tool_output name=\"").quote(muse_esc_attr(name));
-                        r.markup("\">\n").quote(muse_esc(result_text(b["content"], req["tools"]))).markup("\n</tool_output><|eot|>");
+                        r.markup("\">\n").quote(result_text(b["content"], req["tools"])).markup("\n</tool_output><|eot|>");
                         out.pieces.push_back({std::move(r), false});
                         results = true;
                     } else if (type == "text" || type == "image" || type == "document") {
@@ -977,7 +970,7 @@ static Prompt render_muse(const ChatTemplate &t, const Json &req, const RenderOp
                 }
             if (!text.empty() || !results) {
                 MarkedText turn;
-                turn.markup(role == "system" ? "<|start|>system<|message|>" : "<|start|>user<|message|>").quote(muse_esc(text)).markup("<|eot|>");
+                turn.markup(role == "system" ? "<|start|>system<|message|>" : "<|start|>user<|message|>").quote(text).markup("<|eot|>");
                 out.pieces.push_back({std::move(turn), false});
             }
         } else throw std::runtime_error("messages." + std::to_string(i) + ".role: expected \"user\" or \"assistant\"");
@@ -986,7 +979,7 @@ static Prompt render_muse(const ChatTemplate &t, const Json &req, const RenderOp
     out.pieces.back().text.markup("<|start|>assistant");
     if (prefill) {
         Parts p = split_assistant(messages.items()[n - 1]["content"]);
-        out.reply_prefix.markup(t.text_open).quote(muse_esc(p.text));
+        out.reply_prefix.markup(t.text_open).quote(p.text);
         out.fed_to_parser = t.text_open;
     } else if (choice == "tool" && !tools.empty() && !req["tool_choice"]["name"].str().empty()) {
         const std::string &name = req["tool_choice"]["name"].str();
@@ -998,6 +991,12 @@ static Prompt render_muse(const ChatTemplate &t, const Json &req, const RenderOp
             .markup("\">\n");
         out.fed_to_parser = call.s;
         out.reply_prefix = std::move(call);
+    } else if (choice == "any" && !tools.empty()) {
+        // The reply goes to one of the tools; which one, the server lets the model choose.
+        out.reply_prefix.markup(" to=");
+        out.fed_to_parser = " to=";
+        for (const Json *tool : tools) out.recipients.push_back((*tool)["name"].str());
+        out.recipient_end = "<|message|>";
     }
     return out;
 }

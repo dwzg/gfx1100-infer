@@ -163,6 +163,10 @@ def main():
         # What the template itself does with reasoning from earlier turns, and whether it has effort levels.
         keeps = 'preserve_thinking' in text
         # (thinking, effort, keep the reasoning of earlier replies)
+        # Muse's template breaks "<|" and media placeholders in text with a space; gfxi tokenises
+        # quoted text as plain text instead and leaves it as it is
+        if muse:
+            for a in ('<|', '<image>', '<video>'): text = re.sub(r"\s*\|\s*replace\('" + re.escape(a) + r"',[^)]*\)", '', text)
         kept = keeps or muse   # Muse's template always writes the reasoning of earlier replies
         modes = [(False, None, kept), (True, None, kept)]
         if 'reasoning_effort' in text: modes += [(True, 'low', kept), (True, 'medium', kept)]

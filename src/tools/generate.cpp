@@ -486,7 +486,7 @@ int cmd_chat(int argc, char **argv) {
             int32_t t = sampler.sample(logits);
             if (tok.is_eog(t)) break;
             if (parsed) {
-                parser.feed(tok.piece(t), events);
+                parser.feed(tmpl.family == ChatTemplate::Family::Muse && tok.is_control(t) ? ReplyParser::marked(tok.piece(t)) : tok.piece(t), events);
                 show();
             } else {
                 pending += tok.piece(t);

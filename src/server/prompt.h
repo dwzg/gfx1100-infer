@@ -98,6 +98,9 @@ struct Prompt {
     size_t mark_pieces = 0;         // the ends of this many leading pieces are worth a checkpoint (Inkling: tools, system text)
     MarkedText reply_prefix;        // how the reply's body starts (already part of the prompt)
     std::string fed_to_parser;      // the part of reply_prefix the reply parser must see (a forced tool call)
+    // The reply starts with one of these and then recipient_end (Muse, tool_choice "any").
+    std::vector<std::string> recipients;
+    std::string recipient_end;
     bool starts_reasoning = false;  // the reply starts inside <think>
     std::string text() const;
 };
