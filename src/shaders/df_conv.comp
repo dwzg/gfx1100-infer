@@ -1,0 +1,28 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+// DFlash2's convolution over a block of tokens: every row and the one before it (none before the
+// first), each times weights of its own: the base's plus, per group of 16 channels, what the
+// layer's projection made of the token (core/dflash.h). `side` 0: before a layer's part, 1: after
+// it. A lane does one group. x = groups / 64, y = token.
+#include "common.glsl"
+layout(local_size_x = 64) in;
+layout(binding = 0) readonly buffer BX { vec4 x[]; };
+layout(binding = 1) readonly buffer BD { float dyn[]; };    // [token][side][tap][group]
+layout(binding = 2) readonly buffer BB { vec4 base[]; };    // [side][tap][n]
+layout(binding = 3) writeonly buffer BY { vec4 y[]; };
+layout(binding = 4) writeonly buffer BS { float s[]; };     // sums over blocks of 16
+layout(push_constant) uniform PC { uint n; uint side; } pc;
+void main() {
+    const uint G = pc.n / 16u, g = gl_GlobalInvocationID.x, t = gl_WorkGroupID.y;
+    if (g >= G) return;
+    const uint row = pc.n / 4u, at = t * row + g * 4u, d = (t * 4u + pc.side * 2u) * G + g, w = pc.side * 2u * row + g * 4u;
+    const float d0 = dyn[d], d1 = dyn[d + G];
+    vec4 sum = vec4(0.0);
+    for (uint i = 0u; i < 4u; i++) {
+        vec4 v = x[at + i] * (base[w + i] + d0);
+        if (t > 0u) v += x[at - row + i] * (base[w + row + i] + d1);
+        y[at + i] = v;
+        sum += v;
+    }
+    s[at >> 2] = sum.x + sum.y + sum.z + sum.w;
+}

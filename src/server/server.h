@@ -29,7 +29,11 @@ struct ServerOptions {
     std::string dump_dir;             // if set, every /v1/messages request body is written there (for debugging a client)
     ContextCache::Options cache;
     bool mtp = false;   // speculative decoding: where lookup has no guess, the first choice of the model's multi-token-prediction block (Qwen 4)
-    int lookup = 4;   // speculative decoding: guess the next tokens where the last `lookup` repeat something in the context (0: off)
+    bool drafter = false;   // the same with a DFlash2 drafter's guesses, several tokens long (Muse Glimmer)
+    // Speculative decoding: guess the next tokens where the last `lookup` repeat something in the
+    // context (0: off). -1: 4, or 12 beside a drafter, whose guesses are better than what follows
+    // a short match, but which sees only the end of the context.
+    int lookup = -1;
     // Reasoning tokens after which the server writes the end of the reasoning itself, so that the reply's answer still
     // fits: three quarters of the request's max_tokens, at most this many if positive; 0: never. A request's own thinking budget lowers it.
     int think_budget = -1;

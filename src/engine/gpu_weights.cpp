@@ -45,6 +45,40 @@ Buffer GpuModel::load_transposed(const TensorInfo *t) {
     return b;
 }
 
+// The gate and up projections of a feed-forward part as one matrix with their rows interleaved,
+// if they are in the same native format, so that a kernel can apply the activation itself.
+GpuModel::Matrix GpuModel::load_pair(const TensorInfo *gate, const TensorInfo *up) {
+    const PackFormat *pf = force_fp16_ ? nullptr : pack_format(gate->type);
+    if (!pf || gate->type != up->type || gate->dim(0) != up->dim(0) || gate->dim(1) != up->dim(1) || gate->dim(0) % pf->sb_cols || gate->dim(1) % 16 ||
+        env(Env::NO_PAIR))
+        return {};
+    const TypeInfo *ti = type_info(gate->type);
+    const uint64_t row_bytes = gate->dim(0) / ti->block_elems * ti->block_bytes, rows = gate->dim(1);
+    std::vector<uint8_t> both(2 * rows * row_bytes);
+    for (uint64_t r = 0; r < rows; r++) {
+        memcpy(&both[2 * r * row_bytes], gate->data + r * row_bytes, row_bytes);
+        memcpy(&both[(2 * r + 1) * row_bytes], up->data + r * row_bytes, row_bytes);
+    }
+    TensorInfo t = *gate;
+    t.name += " + up";
+    t.dims = {gate->dim(0), 2 * rows};
+    t.data = both.data();
+    t.nbytes = both.size();
+    t.nelems = 2 * gate->nelems;
+    return load_matrix(&t);
+}
+
+// The weights of the queries' norm, then of the keys'.
+Buffer GpuModel::load_qk_norm(const TensorInfo *q, const TensorInfo *k) {
+    const size_t hd = q->nelems;
+    std::vector<float> both(2 * hd);
+    dequantize(q->type, q->data, both.data(), hd);
+    dequantize(k->type, k->data, both.data() + hd, hd);
+    Buffer b = dev_.alloc(both.size() * 4);
+    dev_.upload(b, both.data(), both.size() * 4);
+    return b;
+}
+
 // Upload a matrix. Encodings with a native layout keep their exact bits (see pack.h); anything else
 // is stored as half-precision rows. Either way the matrix is split into row chunks that fit the
 // device's storage-binding limit.

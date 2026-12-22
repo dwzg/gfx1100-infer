@@ -51,6 +51,7 @@ int cmd_bench(int argc, char **argv) {
     bool kv8 = false, no_wmma = false, profile = false, wmma_sweep = false, shapes = false, each_logits = false;
     int guess = 0;
     bool mtp = false, timeline = false;
+    std::string draft_file;
     int top = -1;
     for (int i = 0; i < argc; i++) {
         std::string a = argv[i];
@@ -73,6 +74,7 @@ int cmd_bench(int argc, char **argv) {
         else if (a == "--each-logits") each_logits = true;
         else if (a == "--guess" && i + 1 < argc) guess = atoi(argv[++i]);   // the time of a guess of N tokens (eval_guess), all right and wrong from the second
         else if (a == "--mtp") mtp = true;   // Qwen 4: with the model's prediction block loaded, which every pass then runs too
+        else if (a == "--draft") draft_file = next();   // Muse Glimmer: with a DFlash2 drafter, which every pass then feeds
         else if (a == "--blocks") blocks = true;   // Qwen 4: how far the queries of the last batch agree on the blocks they attend to
         else if (a == "--ctx") n_ctx_opt = atoi(next());
         else if (a == "--skip") skip = atoi(next());
@@ -87,11 +89,12 @@ int cmd_bench(int argc, char **argv) {
     const DeviceCaps &c = dev.caps();
     printf("device %s (driver %s), kernels built for wave size %s\n", c.name.c_str(), c.driver.c_str(), wave ? std::to_string(wave).c_str() : "default");
     if (!model.empty()) {
-        GGUF g;
+        GGUF g, draft_g;
         g.open(model);
+        if (!draft_file.empty()) draft_g.open(draft_file);
         int n_ctx = n_ctx_opt > 0 ? n_ctx_opt : skip + 4 * n_tokens + 2 * batch + 64;
         auto t0 = std::chrono::steady_clock::now();
-        std::unique_ptr<GpuModel> engine = make_engine(dev, g, n_ctx, kv8, 0.25, batch, !no_wmma, mtp);
+        std::unique_ptr<GpuModel> engine = make_engine(dev, g, n_ctx, kv8, 0.25, batch, !no_wmma, mtp, draft_file.empty() ? nullptr : &draft_g);
         GpuModel &gpu = *engine;
         if (top > gpu.top_max()) throw std::runtime_error("--top: this model's passes send at most " + std::to_string(gpu.top_max()) + " blocks of logits");
         gpu.top_blocks(top < 0 ? std::min(1, gpu.top_max()) : top);
@@ -226,16 +229,33 @@ int cmd_bench(int argc, char **argv) {
                 printf("the block's guess%s: %.2f ms\n", whole ? ", from the whole projection" : "", sum / rounds * 1e3);
             }
         }
+        if (gpu.has_drafter()) {
+            for (int brief = 0; brief < 2; brief++) {
+                const int rounds = 64;
+                double sum = 0;
+                for (int r = -8; r < rounds; r++) {
+                    auto t1 = std::chrono::steady_clock::now();
+                    (void)gpu.draft_lattice(toks[(r + 8) % (int)toks.size()], brief);
+                    const double a = seconds_since(t1);
+                    if (r >= 0) sum += a;
+                }
+                printf("a drafter's %s block: %.2f ms\n", brief ? "short" : "whole", sum / rounds * 1e3);
+            }
+        }
         if (profile) {
             // Every dispatch as its own submission, timed until it has finished.
-            auto run_profile = [&](const char *what, int n_eval, int n_each) {
+            auto run_profile = [&](const char *what, int n_eval, int n_each, bool draft = false) {
                 dev.set_profile(!timeline);
                 dev.set_timeline(timeline);
                 gpu.clear_programs();
                 dev.profile_clear();
-                gpu.eval_view(toks.data(), n_each);
+                auto one = [&](int i) {
+                    if (draft) (void)gpu.draft_lattice(toks[i]);
+                    else gpu.eval_view(toks.data() + i * n_each % std::max(1, n_tokens - n_each), n_each);
+                };
+                one(0);
                 dev.profile_clear();
-                for (int i = 0; i < n_eval; i++) gpu.eval_view(toks.data() + i * n_each % std::max(1, n_tokens - n_each), n_each);
+                for (int i = 0; i < n_eval; i++) one(i);
                 dev.set_profile(false);
                 dev.set_timeline(false);
                 gpu.clear_programs();
@@ -256,6 +276,7 @@ int cmd_bench(int argc, char **argv) {
                 }
             };
             run_profile("generation (one token)", 8, 1);
+            if (gpu.has_drafter()) run_profile("a drafter's block", 8, 1, true);
             if (gpu.batch() > 1 && gpu.batch() <= n_tokens) {
                 gpu.reset();
                 if (skip > 0) gpu.skip_to(skip);

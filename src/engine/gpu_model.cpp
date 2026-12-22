@@ -34,7 +34,8 @@ uint64_t GpuModel::bytes_per_token(const ModelDesc &d, bool kv8) {
     return (uint64_t)n_attn * 2 * 4 * d.n_head_kv * words + (attn_w ? 6ull * 16 * d.n_head : 0);
 }
 
-GpuModel::GpuModel(Device &dev, const GGUF &g, const ModelDesc &desc, int n_ctx, bool force_fp16, bool kv8, uint64_t reserve_bytes, int batch, bool allow_wmma)
+GpuModel::GpuModel(Device &dev, const GGUF &g, const ModelDesc &desc, int n_ctx, bool force_fp16, bool kv8, uint64_t reserve_bytes, int batch, bool allow_wmma,
+                   const DflashDesc *drafter)
     : dev_(dev), g_(g), d_(desc), n_ctx_(n_ctx), force_fp16_(force_fp16), kv8_(kv8) {
     load_mark("model constructor entered");
     dev_.note_uploads(!env(Env::NO_VERIFY));
@@ -60,24 +61,8 @@ GpuModel::GpuModel(Device &dev, const GGUF &g, const ModelDesc &desc, int n_ctx,
         l.ffn_down = load_matrix(ld.ffn_down);
         // The gate and up projections become one matrix with their rows interleaved when they
         // can (same native format), so that the kernel can apply the activation itself.
-        const PackFormat *pf = force_fp16_ ? nullptr : pack_format(ld.ffn_gate->type);
-        if (pf && ld.ffn_gate->type == ld.ffn_up->type && ld.ffn_gate->dim(0) == ld.ffn_up->dim(0) && ld.ffn_gate->dim(1) == ld.ffn_up->dim(1) &&
-            ld.ffn_gate->dim(0) % pf->sb_cols == 0 && ld.ffn_gate->dim(1) % 16 == 0 && !env(Env::NO_PAIR)) {
-            const TypeInfo *ti = type_info(ld.ffn_gate->type);
-            const uint64_t row_bytes = ld.ffn_gate->dim(0) / ti->block_elems * ti->block_bytes, rows = ld.ffn_gate->dim(1);
-            std::vector<uint8_t> both(2 * rows * row_bytes);
-            for (uint64_t r = 0; r < rows; r++) {
-                memcpy(&both[2 * r * row_bytes], ld.ffn_gate->data + r * row_bytes, row_bytes);
-                memcpy(&both[(2 * r + 1) * row_bytes], ld.ffn_up->data + r * row_bytes, row_bytes);
-            }
-            TensorInfo t = *ld.ffn_gate;
-            t.name += " + up";
-            t.dims = {ld.ffn_gate->dim(0), 2 * rows};
-            t.data = both.data();
-            t.nbytes = both.size();
-            t.nelems = 2 * ld.ffn_gate->nelems;
-            l.ffn_gu = load_matrix(&t);
-        } else {
+        l.ffn_gu = load_pair(ld.ffn_gate, ld.ffn_up);
+        if (l.ffn_gu.chunks.empty()) {
             l.ffn_gate = load_matrix(ld.ffn_gate);
             l.ffn_up = load_matrix(ld.ffn_up);
         }
@@ -121,13 +106,7 @@ GpuModel::GpuModel(Device &dev, const GGUF &g, const ModelDesc &desc, int n_ctx,
             l.wv = load_matrix(ld.wv, ld.bv);
             l.wo = load_matrix(ld.wo, ld.bo);
             l.has_qk_norm = ld.q_norm && ld.k_norm;
-            if (l.has_qk_norm) {
-                std::vector<float> both(2 * (size_t)d_.head_dim);
-                dequantize(ld.q_norm->type, ld.q_norm->data, both.data(), d_.head_dim);
-                dequantize(ld.k_norm->type, ld.k_norm->data, both.data() + d_.head_dim, d_.head_dim);
-                l.qk_norm = dev_.alloc(both.size() * 4);
-                dev_.upload(l.qk_norm, both.data(), both.size() * 4);
-            }
+            if (l.has_qk_norm) { l.qk_norm = load_qk_norm(ld.q_norm, ld.k_norm); }
             l.window = (uint32_t)ld.window;
             l.rope = ld.rope;
             if (l.window && window_ && l.window != window_) throw std::runtime_error("sliding windows of different lengths are not supported");
@@ -150,6 +129,7 @@ GpuModel::GpuModel(Device &dev, const GGUF &g, const ModelDesc &desc, int n_ctx,
     }
     output_norm_ = load_vector(d_.output_norm);
     output_ = load_matrix(d_.output);
+    if (drafter) df_load(*drafter);
 
     // act_.post (Muse Glimmer) with its half copy: about 7 bytes an element
     const uint64_t post_bytes = d_.layers.empty() || !d_.layers[0].attn_post_norm ? 0 : 7ull * batch_cap_ * d_.n_embd;
@@ -160,16 +140,16 @@ GpuModel::GpuModel(Device &dev, const GGUF &g, const ModelDesc &desc, int n_ctx,
     if (n_win) {
         // The window layers' pool, before the context gets the rest. A context that was asked for
         // comes first: the pool then takes what is left, down to what two conversations need.
-        const uint64_t per_pos = 8ull * d_.n_head_kv * kv_words_, least = 2ull * (window_ + batch_cap_ + 3 * k_page);
-        wpool_ = k_window_pool;
+        const uint64_t per_full = 8ull * d_.n_head_kv * kv_words_, per_win = window_bytes_per_pos(), least = 2ull * (window_ + batch_cap_ + 3 * k_page);
+        wpool_ = df_ ? k_window_pool_df : k_window_pool;
         if (n_ctx_ > 0) {
             const uint64_t freeb = dev_.vram_free();
-            const uint64_t taken = reserve_bytes + fixed + first_use_bytes() + (uint64_t)n_ctx_ * (per_pos * n_full + attn_bytes_per_pos());
-            wpool_ = std::min<uint64_t>(wpool_, freeb > taken ? (freeb - taken) / (per_pos * n_win) : 0);
+            const uint64_t taken = reserve_bytes + fixed + first_use_bytes() + (uint64_t)n_ctx_ * (per_full * n_full + attn_bytes_per_pos());
+            wpool_ = std::min<uint64_t>(wpool_, freeb > taken ? (freeb - taken) / per_win : 0);
         }
         wpool_ = std::max(wpool_, least);
         if (const char *e = env(Env::WINDOW_POOL)) wpool_ = strtoull(e, nullptr, 10);   // testing aid
-        fixed += (n_ctx_ > 0 ? std::min<uint64_t>(wpool_, n_ctx_) : wpool_) * per_pos * n_win;
+        fixed += (n_ctx_ > 0 ? std::min<uint64_t>(wpool_, n_ctx_) : wpool_) * per_win;
     }
     init_context(reserve_bytes, fixed, n_full);
     if (n_win) init_window_cache();

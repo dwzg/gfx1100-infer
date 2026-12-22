@@ -54,6 +54,7 @@ Program &GpuModel::program(int n_tokens, bool all_logits, uint32_t attn_subs, bo
         Layer &l = layers_[il];
         p.label("norm");
         if (!record_norm(pass, a.x, il > 0 ? part_out() : Buffer{}, l.attn_norm, Buffer{}, a.h, n, N, pass.halves) && pass.halves) to_half(p, a.h, n, pass.n16);
+        df_tap(pass, il);
         if (l.recurrent) record_delta_net(pass, l);
         else record_attention(pass, l);
         if (l.attn_post.valid()) record_post_norm(pass, l.attn_post);
@@ -61,6 +62,7 @@ Program &GpuModel::program(int n_tokens, bool all_logits, uint32_t attn_subs, bo
         if (l.ffn_post.valid()) record_post_norm(pass, l.ffn_post);
     }
     record_output(pass, no_logits);
+    df_inject(pass);
     p.finish();
     seg_ = false;
     p.before_step = nullptr;

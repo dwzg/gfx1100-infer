@@ -322,6 +322,13 @@ int32_t ContextCache::draft_top(int32_t token) {
     return m_.draft_top(token);
 }
 
+int ContextCache::draft_tokens(int32_t token, int32_t *out) {
+    const int room = m_.n_ctx() - (int)cur_->tokens.size() - 1;
+    return m_.has_drafter() && room > 0 ? m_.draft_tokens(token, out, room) : 0;
+}
+
+void ContextCache::draft_result(int right, int checked) { m_.draft_result(right, checked); }
+
 bool ContextCache::push_guess(const int32_t *tokens, int n, const std::function<int32_t(const LogitView &)> &next, std::vector<int32_t> &out) {
     const int len = (int)cur_->tokens.size();
     if (len + 1 > m_.n_ctx()) return false;

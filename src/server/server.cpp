@@ -645,7 +645,7 @@ class Service {
             const bool guessing = opt_.lookup > 0;
             if (guessing)
                 for (int32_t t : b.ids) lookup.push(t);
-            int run_len = 4, n_guesses = 0, n_guessed = 0, n_right = 0, n_drafts = 0, n_drafts_right = 0;
+            int run_len = 4, n_guesses = 0, n_guessed = 0, n_right = 0, n_drafts = 0, n_drafted = 0, n_drafts_right = 0;
             std::vector<int32_t> followed;
             if (!canned.empty()) {
                 const std::string open = (parser.reasoning() ? tmpl_.think_end : std::string()) + tmpl_.text_open;
@@ -676,6 +676,13 @@ class Service {
                         if (from_block) n = 2;
                     }
                 }
+                // Or a drafter's.
+                if (n == 1 && opt_.drafter) {
+                    n += cache_.draft_tokens(token, group + 1);
+                    for (int i = 1; i < n; i++)
+                        if (tok_.is_eog(group[i])) n = i;
+                    from_block = n > 1;
+                }
                 followed.clear();
                 if (!cache_.push_guess(group, n, step, followed)) {
                     stop_reason = "max_tokens";
@@ -684,6 +691,8 @@ class Service {
                 const int kept = (int)followed.size();
                 if (from_block) {
                     n_drafts++;
+                    n_drafted += n - 1;
+                    if (opt_.drafter) cache_.draft_result(kept - 1, n - 1);
                     n_drafts_right += kept - 1;
                 } else if (n > 1) {
                     n_guesses++;
@@ -700,7 +709,7 @@ class Service {
                 token = followed.back();
             }
             if (n_guesses) logf("lookup: %d guesses of %d tokens in all, %d right", n_guesses, n_guessed, n_right);
-            if (n_drafts) logf("mtp: %d guesses, %d right", n_drafts, n_drafts_right);
+            if (n_drafts) logf("%s: %d guesses of %d tokens in all, %d right", opt_.drafter ? "draft" : "mtp", n_drafts, n_drafted, n_drafts_right);
             if (repeat.times >= 2 && (!noted.is_null() || stop_repeat))
                 logf("the last %d step(s) of the conversation, %d times over: %s", repeat.period, repeat.times,
                      stop_repeat ? "answered in the model's place (--repeat-stop)" : "the model is told (--repeat-note)");
