@@ -89,7 +89,7 @@ Two things to know before relying on it:
   memory, at 137 tok/s 245,000 tokens deep.
 - **A Messages API server** with streaming, tool calls, reasoning blocks and token counting,
   which drives the Claude Code CLI.
-- **Images** for Qwen 4, with its vision tower from the model's mmproj file (`--mmproj`): PNG and
+- **Images** for Qwen 4 and Muse Glimmer 1.5, with the vision tower from the model's mmproj file (`--mmproj`): PNG and
   JPEG in `gfxi run` and in requests to the server, also as a tool's result. A 2,000-token
   picture takes 0.7 s on the card.
 - **Not yet:** chat templates other than ChatML, Inkling's, Mistral's and Muse's, YaRN context extension,

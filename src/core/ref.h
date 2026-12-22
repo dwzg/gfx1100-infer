@@ -9,6 +9,7 @@
 #include <vector>
 
 #include "model.h"
+#include "vision.h"
 
 namespace gfx {
 
@@ -29,6 +30,8 @@ class RefModel {
         for (auto &c : v_cache_) std::fill(c.begin(), c.end(), 0.0f);
         n_past_ = n;
     }
+    // Where image tokens are looked up (as GpuModel::set_media).
+    void set_media(MediaSource *m) { media_ = m; }
     // Process tokens at the next positions. Returns the logits for the last one.
     const std::vector<float> &eval(const int32_t *tokens, int n);
 
@@ -46,6 +49,7 @@ class RefModel {
     void eval_one(int32_t token);
 
     ModelDesc d_;
+    MediaSource *media_ = nullptr;
     int n_ctx_, n_past_ = 0;
     bool stream_ = false;                          // decode matrix rows on use instead of keeping them (large models)
     std::unique_ptr<ThreadPool> pool_;

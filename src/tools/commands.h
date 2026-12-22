@@ -55,7 +55,12 @@ struct VisionSide {
     std::unique_ptr<gfx::ImageStore> store;
     ~VisionSide();
 };
-constexpr int k_default_image_tokens = 2048;
+constexpr int k_default_image_tokens = 0;   // the tower's own: Qwen 4 2048, Muse Glimmer 1024
+// Models that see images, given their vision file.
+inline bool sees_images(const gfx::GGUF &g) { return g.architecture == "muse-glimmer" || gfx::is_qwen4(g); }
+// What a prompt has for an image, and whether one says where its images go.
+std::string image_markup(const gfx::Tokenizer &tok);
+bool has_image_place(const std::string &prompt);
 // dev null: on the CPU. n_embd: the language model's width, which the tower must produce.
 // min_tokens > 0: images smaller than that many tokens are enlarged to it (the model's processor: 64).
 std::unique_ptr<VisionSide> load_vision(const std::string &path, gfx::Device *dev, int max_tokens, int threads, int n_embd, int min_tokens = 0);

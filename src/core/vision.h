@@ -1,4 +1,4 @@
-// Qwen 4's vision tower: what turns an image into the embeddings the language model reads in
+// The vision towers of Qwen 4 and Muse Glimmer 1.5: what turns an image into the embeddings the language model reads in
 // place of its image tokens, and how those tokens are placed.
 //
 // The tower comes in a file of its own (a "projector" GGUF, as llama.cpp's converter writes it,
@@ -18,7 +18,20 @@
 // The patches are kept in the merger's order throughout (each 2 x 2 square's four in a row,
 // squares row by row), so the merger's input is consecutive rows.
 //
-// In the token stream an image is <|vision_start|>, one token per embedding, <|vision_end|>. The
+// Muse Glimmer 1.5's tower ("muse-glimmer-1.5") differs in this:
+//   - Patches of 14 x 14 pixels; the image is stretched to a whole number of 28-pixel squares, at
+//     most 1,024 of them unless asked for more, and never enlarged (Lanczos).
+//   - 50 blocks, after a layer norm of the patches. Three of four attend only within windows of
+//     32 x 32 patches; every fourth and the last to the whole image. The rotary encoding turns
+//     neighbouring values (2i, 2i + 1) of a head, its first half by the patch's column, its second
+//     by the row, both counted from 1. GELU is the exact one.
+//   - The position embedding is a 32 x 32 grid, resampled with pixel centres aligned.
+//   - The merger puts the four patches' values of a channel side by side, and has three maps
+//     without a bias.
+//   - An image's tokens are ordinary positions of the text (<|image_start|>, tokens, <|image_end|>).
+// The towers keep its patches window by window (vision_windows), so a window's are consecutive.
+//
+// In Qwen 4's token stream an image is <|vision_start|>, one token per embedding, <|vision_end|>. The
 // language model's rotary encoding has three positions per token (time, row, column, "M-RoPE"):
 // text has the same number in all three, an image's tokens share the time of its first token and
 // count rows and columns from it, and the text after an image continues at the largest of them
@@ -42,11 +55,17 @@ class ThreadPool;
 
 struct VisionLayer {
     const TensorInfo *ln1_w = nullptr, *ln1_b = nullptr, *ln2_w = nullptr, *ln2_b = nullptr;
+    const TensorInfo *q_w = nullptr, *q_b = nullptr, *k_w = nullptr, *k_b = nullptr, *v_w = nullptr, *v_b = nullptr;   // Muse: apart
     const TensorInfo *qkv_w = nullptr, *qkv_b = nullptr, *out_w = nullptr, *out_b = nullptr;
     const TensorInfo *up_w = nullptr, *up_b = nullptr, *down_w = nullptr, *down_b = nullptr;
 };
 
 struct VisionDesc {
+    bool muse = false;          // Muse Glimmer 1.5's tower
+    int window = 0;             // the side of an attention window in patches (0: every block attends to the whole image)
+    int default_tokens = 2048;  // most tokens per image unless told otherwise
+    // Whether block il attends to the whole image.
+    bool global(int il) const { return !window || (il + 1) % 4 == 0 || il + 1 == n_layer; }
     int n_embd = 0, n_head = 0, head_dim = 0, n_ff = 0, n_layer = 0;
     int patch = 0, merge = 0, out_dim = 0, pos_side = 0;   // pos_side: the learned position grid is pos_side x pos_side
     float eps = 1e-6f;
@@ -55,6 +74,7 @@ struct VisionDesc {
     // Pixel limits of the resize (the model's image processor: 65,536 to 16,777,216).
     int64_t min_pixels = 65536, max_pixels = 16777216;
     const TensorInfo *patch_w0 = nullptr, *patch_w1 = nullptr, *patch_b = nullptr, *pos_embd = nullptr;
+    const TensorInfo *pre_ln_w = nullptr, *pre_ln_b = nullptr, *mm1_w = nullptr;   // Muse
     const TensorInfo *post_ln_w = nullptr, *post_ln_b = nullptr;
     const TensorInfo *mm0_w = nullptr, *mm0_b = nullptr, *mm2_w = nullptr, *mm2_b = nullptr;
     std::vector<VisionLayer> layers;
@@ -79,18 +99,27 @@ struct VisionInput {
     int n_tokens() const { return gw * gh; }
     int n_patches(int merge) const { return n_tokens() * merge * merge; }
 };
-// Resize (bicubic, as PIL resamples), normalise and cut into patches.
+// Resize (bicubic, Muse: Lanczos, as PIL resamples), normalise and cut into patches.
 VisionInput vision_prepare(const VisionDesc &d, const Image &img, int max_tokens);
-// Bicubic resampling of 8-bit RGB as PIL does it (its fixed-point coefficients, horizontal pass
+// Bicubic (or Lanczos) resampling of 8-bit RGB as PIL does it (its fixed-point coefficients, horizontal pass
 // first, each pass rounded to 8 bits); exposed for tests.
-Image resize_bicubic(const Image &src, int w, int h);
+Image resize_bicubic(const Image &src, int w, int h, bool lanczos = false);
 
 // The learned position embedding resampled to a grid of pw x ph patches (bilinear, corners
 // aligned), in the merger's order: [pw * ph][n_embd]. `table` is the pos_side^2 x n_embd grid.
 std::vector<float> vision_pos_embd(const VisionDesc &d, const float *table, int pw, int ph);
 // The rotary angles of every patch, in the merger's order: [n_patches][head_dim / 2] as
-// (cos, sin) pairs, for pairs (i, i + head_dim / 2) of a head.
+// (cos, sin) pairs, for pairs (i, i + head_dim / 2) of a head (Muse: 2i, 2i + 1).
 std::vector<float> vision_rotations(const VisionDesc &d, int pw, int ph);
+// The order in which a tower with windows keeps an image's 2 x 2 squares: window after window.
+struct VisionWindows {
+    std::vector<int> square;           // place in that order -> place in the merger's order
+    std::vector<int> first, last;      // per place: the squares [first, last) of its window
+    // Rows of `per` values per square, from the merger's order into this one, and back.
+    void apply(std::vector<float> &rows, size_t per) const;
+    void undo(std::vector<float> &rows, size_t per) const;
+};
+VisionWindows vision_windows(const VisionDesc &d, int gw, int gh);
 
 // The tower on the CPU: scalar, single precision, for checking the GPU's (and for machines
 // without one). Weights are decoded from the file once, on first use.
@@ -186,6 +215,9 @@ class ImageStore : public MediaSource {
     mutable std::mutex mu_;
 };
 
+class Tokenizer;
+// What a prompt has where an image goes: <|image_pad|> (Qwen 4) or <|patch|> (Muse Glimmer); -1: neither.
+int32_t image_pad_token(const Tokenizer &tok);
 // Each `pad` of ids, in order, becomes the tokens of the next of `slots`; throws if the counts differ.
 void expand_media(std::vector<int32_t> &ids, int32_t pad, const std::vector<int> &slots, const ImageStore &store);
 

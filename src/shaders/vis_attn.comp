@@ -6,7 +6,8 @@
 // kept running, rescaled every 16 keys. Q, K, V per head, `stride` tokens of HD values each, half
 // precision (vis_rope.comp); O per token, the heads side by side. Groups: x 64 queries, y heads.
 // Keys past `n` (the padding of the last chunk) are skipped, not weighted by zero: what the
-// padding rows hold is never used.
+// padding rows hold is never used. WINDOWS: a query sees only the keys of its window, which are
+// consecutive; R has per query the window's keys (first, last) and those of all the group's windows.
 #extension GL_EXT_control_flow_attributes : require
 #include "common.glsl"
 layout(local_size_x = 64) in;
@@ -18,6 +19,9 @@ layout(binding = 0) readonly buffer BQ { f16vec4 q[]; };
 layout(binding = 1) readonly buffer BK { f16vec4 k[]; };
 layout(binding = 2) readonly buffer BV { f16vec4 v[]; };
 layout(binding = 3) writeonly buffer BO { f16vec4 o[]; };
+#ifdef WINDOWS
+layout(binding = 4) readonly buffer BR { uvec4 range[]; };
+#endif
 layout(push_constant) uniform PC { uint n; uint stride; uint heads; float scale; } pc;
 shared f16vec4 ks[64 * H4], vs[64 * H4];
 
@@ -30,7 +34,16 @@ void main() {
         acc[e] = vec4(0.0);
     }
     float m = -1e30, sum = 0.0;
-    for (uint k0 = 0u; k0 < pc.n; k0 += 64u) {
+#ifdef WINDOWS
+    const uint lo = range[qi].x, hi = range[qi].y;
+    const uvec4 group = range[gl_WorkGroupID.x * 64u];
+    const uint from = group.z & ~63u, to = group.w;
+#define SEEN(j) (k0 + (j) >= lo && k0 + (j) < hi)
+#else
+    const uint from = 0u, to = pc.n;
+#define SEEN(j) ((j) < kn)
+#endif
+    for (uint k0 = from; k0 < to; k0 += 64u) {
         barrier();
         // The chunk's 64 rows are consecutive: one block of 64 * H4 vectors, read lane by lane.
         [[unroll]] for (uint e = 0; e < H4; e++) {
@@ -38,7 +51,7 @@ void main() {
             vs[e * 64u + l] = v[hb + k0 * H4 + e * 64u + l];
         }
         barrier();
-        const uint kn = min(64u, pc.n - k0);
+        const uint kn = min(64u, to - k0);
         for (uint j0 = 0u; j0 < kn; j0 += 16u) {
             float s[16];
             float mx = m;
@@ -46,14 +59,14 @@ void main() {
                 float d = 0.0;
                 [[unroll]] for (uint e = 0; e < H4; e++) d += dot(qv[e], vec4(ks[(j0 + j) * H4 + e]));
                 s[j] = d;
-                if (j0 + j < kn) mx = max(mx, d);
+                if (SEEN(j0 + j)) mx = max(mx, d);
             }
             const float c = exp(m - mx);
             sum *= c;
             [[unroll]] for (uint e = 0; e < H4; e++) acc[e] *= c;
             m = mx;
             [[unroll]] for (uint j = 0; j < 16u; j++) {
-                if (j0 + j < kn) {   // the same for every lane
+                if (SEEN(j0 + j)) {
                     const float p = exp(s[j] - mx);
                     sum += p;
                     [[unroll]] for (uint e = 0; e < H4; e++) acc[e] += p * vec4(vs[(j0 + j) * H4 + e]);

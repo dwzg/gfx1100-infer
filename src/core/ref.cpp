@@ -244,13 +244,15 @@ void RefModel::linear_attention(int il, int slot, const float *h, float *out) {
 }
 
 void RefModel::eval_one(int32_t token) {
-    if (token < 0 || token >= d_.n_vocab) throw std::runtime_error("token id out of range");
+    const bool media = is_media(token) && media_;
+    if (!media && (token < 0 || token >= d_.n_vocab)) throw std::runtime_error("token id out of range");
     if (n_past_ >= n_ctx_) throw std::runtime_error("context is full");
     int n = d_.n_embd;
     {   // embedding row
         const TypeInfo *ti = type_info(d_.tok_embd->type);
         if ((size_t)n % ti->block_elems) throw std::runtime_error("embedding rows are not block aligned");
-        if (!dequantize(d_.tok_embd->type, d_.tok_embd->data + (size_t)token * (n / ti->block_elems) * ti->block_bytes, x_.data(), n))
+        if (media) memcpy(x_.data(), media_->rows(media_slot(token)) + (size_t)media_index(token) * n, 4 * (size_t)n);
+        else if (!dequantize(d_.tok_embd->type, d_.tok_embd->data + (size_t)token * (n / ti->block_elems) * ti->block_bytes, x_.data(), n))
             throw std::runtime_error("no decoder for the embedding table");
         if (d_.embd_norm) rms_norm(x_.data(), nullptr, x_.data(), n);
     }

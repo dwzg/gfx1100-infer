@@ -288,6 +288,13 @@ gfx_shader(vis_linear_add vis_linear.comp OUT=2)
 foreach(k norm rope attn)
   gfx_shader(vis_${k} vis_${k}.comp)
 endforeach()
+# Muse Glimmer 1.5's: heads of 96, windows, neighbouring values rotated, weights unpacked from system memory
+gfx_shader(vis_norm_f32 vis_norm.comp YT=float)
+gfx_shader(vis_rope_pairs vis_rope.comp PAIRS)
+gfx_shader(vis_attn_96 vis_attn.comp HD=96)
+gfx_shader(vis_attn_96_win vis_attn.comp HD=96 WINDOWS)
+gfx_shader(vis_unpack_q8 vis_unpack.comp)
+gfx_shader(vis_unpack_f16 vis_unpack.comp F16)
 gfx_shader(vid_peak_f16 vid_peak.comp ELEM=float16_t SUM=float)
 gfx_shader(vid_peak_f16h vid_peak.comp ELEM=float16_t SUM=float16_t)
 # A measurement only (gfxv bench). The glslang of Ubuntu 24.04 does not know the type yet.

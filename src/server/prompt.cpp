@@ -126,6 +126,7 @@ std::string tool_definition(const Json &tool) {
 }
 
 const char *k_image_markup = "<|vision_start|><|image_pad|><|vision_end|>";
+const char *k_muse_image_markup = "<|image_start|><|patch|><|image_end|>";
 
 // Content blocks as the model reads them: text blocks a line apart, as quoted text, and with
 // `images` an image where it is (the official encoding puts it between the texts as it is,
@@ -133,6 +134,7 @@ const char *k_image_markup = "<|vision_start|><|image_pad|><|vision_end|>";
 struct ContentWriter {
     MarkedText out;
     std::vector<const Json *> *images;
+    const char *markup = k_image_markup;
     bool text_last = false;
     void text(std::string_view t) {
         if (text_last) out.quote("\n");
@@ -147,7 +149,7 @@ struct ContentWriter {
             const Json &src = b["source"];
             const std::string &mt = src["media_type"].str();
             if (src["type"].str() == "base64" && (mt == "image/png" || mt == "image/jpeg" || mt == "image/jpg")) {
-                out.markup(k_image_markup);
+                out.markup(markup);
                 images->push_back(&b);
                 text_last = false;
             } else
@@ -161,8 +163,8 @@ struct ContentWriter {
 
 // Text of a tool result. A result can name tools whose definitions were held back until now
 // (deferred loading); their definitions are written out, since this is where the model learns them.
-MarkedText result_marked(const Json &content, const Json &tools, std::vector<const Json *> *images) {
-    ContentWriter w{MarkedText(), images};
+MarkedText result_marked(const Json &content, const Json &tools, std::vector<const Json *> *images, const char *markup = k_image_markup) {
+    ContentWriter w{MarkedText(), images, markup};
     if (content.is_string()) {
         w.out.quote(content.str());
         return w.out;
@@ -948,30 +950,30 @@ static Prompt render_muse(const ChatTemplate &t, const Json &req, const RenderOp
             out.pieces.push_back({render_assistant_body(t, content, o.keep_thinking), true});
             calls = &content;
         } else if (role == "user" || role == "system") {
-            std::string text;
+            Prompt::Piece turn;
+            ContentWriter text{MarkedText(), o.images ? &turn.images : nullptr, k_muse_image_markup};
             bool results = false;
-            if (content.is_string()) text = content.str();
+            if (content.is_string()) text.text(content.str());
             else
                 for (const Json &b : content.items()) {
                     const std::string &type = b["type"].str();
                     if (type == "tool_result") {
+                        Prompt::Piece piece;
                         const std::string name = name_of(b["tool_use_id"].str());
                         MarkedText r;
                         r.markup("<|start|>tool ").quote(muse_esc_header(name)).markup("<|message|><tool_output name=\"").quote(muse_esc_attr(name));
-                        r.markup("\">\n").quote(result_text(b["content"], req["tools"])).markup("\n</tool_output><|eot|>");
-                        out.pieces.push_back({std::move(r), false});
+                        r.markup("\">\n").append(result_marked(b["content"], req["tools"], o.images ? &piece.images : nullptr, k_muse_image_markup));
+                        r.markup("\n</tool_output><|eot|>");
+                        piece.text = std::move(r);
+                        out.pieces.push_back(std::move(piece));
                         results = true;
                     } else if (type == "text" || type == "image" || type == "document") {
-                        const std::string piece = type == "text" ? b["text"].str() : unseen(type);
-                        if (piece.empty()) continue;
-                        if (!text.empty()) text += "\n";
-                        text += piece;
+                        if (type != "text" || !b["text"].str().empty()) text.block(b);
                     }
                 }
-            if (!text.empty() || !results) {
-                MarkedText turn;
-                turn.markup(role == "system" ? "<|start|>system<|message|>" : "<|start|>user<|message|>").quote(text).markup("<|eot|>");
-                out.pieces.push_back({std::move(turn), false});
+            if (!text.out.s.empty() || !results) {
+                turn.text.markup(role == "system" ? "<|start|>system<|message|>" : "<|start|>user<|message|>").append(text.out).markup("<|eot|>");
+                out.pieces.push_back(std::move(turn));
             }
         } else throw std::runtime_error("messages." + std::to_string(i) + ".role: expected \"user\" or \"assistant\"");
     }

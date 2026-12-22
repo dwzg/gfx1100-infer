@@ -416,8 +416,11 @@ uint32_t GpuModel::prep_batch(const int32_t *tokens, int n, uint32_t pos0) {
     float *rot = (float *)((char *)ctl_.mapped + k_ctl_header);
     for (int t = 0; t < n; t++) {
         float *row = (float *)embd_.mapped + (size_t)t * d_.n_embd;
-        if (is_media(tokens[t]) && q4_) {
-            // An image token: its row of the image's embeddings (batch_rope has checked the slot).
+        if (is_media(tokens[t]) && media_) {
+            // An image token: its row of the image's embeddings.
+            int gw = 0, gh = 0;
+            if (!media_->grid(media_slot(tokens[t]), gw, gh) || media_index(tokens[t]) >= gw * gh)
+                throw std::runtime_error("an image token of an unknown image");
             memcpy(row, media_->rows(media_slot(tokens[t])) + (size_t)media_index(tokens[t]) * d_.n_embd, 4ull * d_.n_embd);
         } else {
             if (tokens[t] < 0 || tokens[t] >= d_.n_vocab) throw std::runtime_error("token id out of range");

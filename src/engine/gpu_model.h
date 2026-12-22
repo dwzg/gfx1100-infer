@@ -139,7 +139,6 @@ class GpuModel {
     // embeddings in place of a token's, and their positions make the rotations three-dimensional
     // (M-RoPE). Without a source an image token is an error. The source must outlive the engine's use of it.
     void set_media(MediaSource *m) { media_ = m; }
-    bool takes_media() const { return q4_ != nullptr; }
     // The logits' way to the host in parts. With top_blocks(k), k > 0, a pass sends, instead of
     // each position's logits (a megabyte across the bus, 52 us, and as much again for the host to
     // read), the k blocks of 64 logits that hold its largest (LogitView), chosen on the card: for

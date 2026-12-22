@@ -264,7 +264,7 @@ class Service {
         if (tmpl.reasoning && tmpl.family != ChatTemplate::Family::Inkling) think_close_ids_ = tok.encode(tmpl.think_end, false, true);
         if (const auto ids = tok.encode(mistral ? "[TOOL_CALLS]" : "<tool_call>", false, true); ids.size() == 1 && tmpl.family != ChatTemplate::Family::Inkling)
             call_open_id_ = ids[0];
-        if (opt.images && tmpl.family == ChatTemplate::Family::Qwen4) image_pad_ = tok.find("<|image_pad|>");
+        if (opt.images) image_pad_ = image_pad_token(tok);
     }
 
     void handle(Conn &c, const HttpRequest &req) {

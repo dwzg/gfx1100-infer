@@ -56,6 +56,7 @@ def run_template(text, messages, tools, bos_token='<s>', **kw):
 
 
 IMAGE = '<|vision_start|><|image_pad|><|vision_end|>'
+MUSE_IMAGE = '<|image_start|><|patch|><|image_end|>'
 
 
 def content_parts(blocks):
@@ -198,7 +199,10 @@ def main():
                 cmd = [gfxi, 'render', model, f.name] + (['--think'] if think else []) + (['--effort', effort] if effort else []) + ([] if keep else ['--drop-thinking'])
                 got = subprocess.run(cmd + (['--images'] if images else []), capture_output=True)
                 os.unlink(f.name)
-                if images and IMAGE not in got.stdout.decode(): continue   # a model that does not see images (only Qwen 4 does)
+                if images and muse:   # the template writes the place only, the model's processor what is around it
+                    assert MUSE_IMAGE in got.stdout.decode()
+                    got.stdout = got.stdout.replace(MUSE_IMAGE.encode(), b'<|patch|>')
+                elif images and IMAGE not in got.stdout.decode(): continue   # a model that does not see images (only Qwen 4 does)
                 total += 1
                 if got.returncode != 0 or got.stdout.decode() != want:
                     failed += 1

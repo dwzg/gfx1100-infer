@@ -28,8 +28,8 @@ build/gfxi run   qwen4.gguf --mmproj mmproj-F16.gguf --image photo.jpg --chat -p
 build/gfxi serve qwen4.gguf --mmproj mmproj-F16.gguf       # requests with images (PNG, JPEG)
 ```
 
-Images, for Qwen 4: `--mmproj` names the vision tower's file, as llama.cpp's converter writes it
-(`mmproj-*.gguf` beside the model, projector type `qwen3vl_merger`). `run --image FILE` (several
+Images, for Qwen 4 and Muse Glimmer 1.5: `--mmproj` names the vision tower's file, as llama.cpp's converter writes it
+(`mmproj-*.gguf` beside the model, projector type `qwen3vl_merger` or `muse-glimmer-1.5`). `run --image FILE` (several
 allowed) puts the pictures before the prompt's text, or where the prompt writes
 `<|vision_start|><|image_pad|><|vision_end|>`. An image is resized as the model's processor does:
 sides a multiple of 32 pixels, at least 64 and at most `--image-tokens` tokens (default 2,048; a
@@ -41,6 +41,10 @@ picture; other formats and images by URL get the note that the model cannot see 
 file that does not decode is a 400 error. A conversation's images come again with each request:
 they are recognised and their tokens reused, but a context with an image is never written to the
 prompt cache on disk.
+
+Muse Glimmer's images take at most 1,024 tokens each unless `--image-tokens` says otherwise, and
+small ones are not enlarged. Its vision model is large (1.9 billion weights), so it stays in system
+memory, 2 GB with the `Q8_0` file, read at the first image; the card keeps 0.22 GiB of room for it.
 
 `run` defaults to greedy decoding; add `--temp 0.7 --top-k 20 --top-p 0.8` to sample.
 `--device cpu` uses the slow scalar reference path. `GFX_DEVICE=<index|name>` picks a Vulkan device.
@@ -168,7 +172,7 @@ Limits to know about:
   system prompt, the end of each request); a request that diverges from a conversation elsewhere
   reprocesses from the nearest earlier copy. For Qwen 3.8 27B a copy is about 150 MiB of main
   memory, and up to 8 conversations x 5 copies are kept (`--conversations`, `--checkpoints`).
-- Not implemented: documents, images other than Qwen 4's with `--mmproj` (above), structured-output
+- Not implemented: documents, images other than Qwen 4's and Muse Glimmer's with `--mmproj` (above), structured-output
   schemas (not enforced), tools that Anthropic's servers run (web search, web fetch, code
   execution), and `tool_choice` beyond forcing a call. The server says so where silence would
   mislead. In place of a picture it cannot show or a document the model reads a note that it
